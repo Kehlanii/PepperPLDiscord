@@ -320,6 +320,13 @@ class Sim:
         target = self.now.astimezone(datetime.timezone.utc) + datetime.timedelta(seconds=total)
         self.run_until(target)
 
+    def skip_to(self, when: str | datetime.datetime, fold: int = 0) -> None:
+        target = as_local(when, fold)
+        if target.timestamp() <= self.now.timestamp():
+            raise ValueError("cannot skip to a time that is not later")
+        self.kill()
+        self.boot(target)
+
     def say(
         self,
         user_id: int,

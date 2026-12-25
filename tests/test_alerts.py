@@ -1,19 +1,15 @@
 from __future__ import annotations
 
 import datetime
-from typing import Any
 
 import pytest
 from support.clock import local
+from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
 
 PUBLISHED = "2027-01-12 08:20"
 LONG_PHRASE = ("ryzen " * 42).strip()
-
-
-def failing(reason: str) -> Any:
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
 
 
 def make_deal(
@@ -205,22 +201,10 @@ def test_failed_delivery_is_retried(sim: Sim, fault: tuple[str, int, int, str] |
     if fault is not None:
         sim.discord.fail(*fault)
     sim.run_until("2027-01-12 08:50")
-    sim.discord.heal()
     if fault is not None:
-        kind, status, _, _ = fault
-        if kind == "send":
-            require(
-                any(entry["status"] == status for entry in sim.discord.refused),
-                f"no message was refused with status {status}",
-            )
-        else:
-            require(
-                any(
-                    "Could not fetch user" in record.getMessage()
-                    for record in sim.logged("WARNING")
-                ),
-                "the user lookup failure was not logged",
-            )
+        kind = fault[0]
+        require(kind in sim.discord.fault_hits, f"no {kind} request hit the planned fault")
+    sim.discord.heal()
     sim.run_until("2027-01-12 12:00")
     got = sim.discord.delivered(target, user=2)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"

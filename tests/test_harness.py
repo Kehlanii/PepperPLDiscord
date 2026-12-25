@@ -342,6 +342,19 @@ def test_site_order_and_visibility(sim: Sim) -> None:
     assert later[0]["link"] == future.url
 
 
+def test_group_page_visibility_during_repeated_hour(sim: Sim) -> None:
+    sim.boot("2027-10-31 01:30")
+    sim.run_until("2027-10-31 02:29", fold=1)
+    from utils.scraper import PepperScraper
+
+    deal = Deal(id=3000, title="Okazja w powtorzonej godzinie", published="2027-10-31 02:45")
+    sim.site.add(deal)
+    status, text = fetch(sim, "/grupa/podzespoly-komputerowe")
+    assert status == 200
+    found = PepperScraper(None)._extract_deals(text)
+    assert [entry["link"] for entry in found] == [deal.url]
+
+
 def test_watch_delivers_once(sim: Sim) -> None:
     sim.boot()
     sim.say(3, "p watch:ryzen")

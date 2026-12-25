@@ -228,6 +228,7 @@ class FakeDiscord:
         self.sim = sim
         self.messages: list[Message] = []
         self.refused: list[dict[str, Any]] = []
+        self.fault_hits: list[str] = []
         self.commands: list[dict[str, Any]] = []
         self.guild_available = True
         self._faults: list[_Fault] = []
@@ -517,6 +518,7 @@ class FakeDiscord:
     ) -> tuple[int, Any]:
         fault = self._fault_for("send", user=user_id, channel=channel_id)
         if fault is not None:
+            self.fault_hits.append("send")
             self._refuse(fault.status, fault.code, body)
             return fault.status, {"code": fault.code, "message": fault.message}
         invalid = self._validate_message(body)
@@ -599,6 +601,7 @@ class FakeDiscord:
         recipient = int(body.get("recipient_id", 0))
         fault = self._fault_for("open_dm", user=recipient, channel=None)
         if fault is not None:
+            self.fault_hits.append("open_dm")
             return fault.status, {"code": fault.code, "message": fault.message}
         channel_id = DM_CHANNEL_BASE + recipient
         self._dm_channels[channel_id] = recipient
@@ -612,6 +615,7 @@ class FakeDiscord:
             return self._unknown("GET", path)
         fault = self._fault_for("fetch_user", user=user_id, channel=None)
         if fault is not None:
+            self.fault_hits.append("fetch_user")
             return fault.status, {"code": fault.code, "message": fault.message}
         return 200, _user_payload(user_id)
 
@@ -757,6 +761,7 @@ class FakeDiscord:
         if len(parts) == 2 and method == "GET":
             fault = self._fault_for("fetch_channel", user=None, channel=channel_id)
             if fault is not None:
+                self.fault_hits.append("fetch_channel")
                 return fault.status, {"code": fault.code, "message": fault.message}
             info = self._channel_info(channel_id)
             if info is None:

@@ -142,8 +142,8 @@ class FakePepper:
         return base - datetime.timedelta(hours=1)
 
     def _visible(self) -> list[Deal]:
-        now = self.sim.now
-        return [deal for deal in self.deals if self._published_at(deal) <= now]
+        now = self.sim.now.timestamp()
+        return [deal for deal in self.deals if self._published_at(deal).timestamp() <= now]
 
     def _thread(self, deal: Deal) -> dict[str, Any]:
         thread: dict[str, Any] = copy.deepcopy(TEMPLATE)
