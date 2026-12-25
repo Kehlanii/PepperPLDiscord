@@ -19,6 +19,17 @@ dev = [
     "pytest-asyncio>=0.23.0",
 ]
 
+# Not named "dev": uv installs that group by default, also on the production host
+[dependency-groups]
+test = [
+    "pytest>=8.0.0",
+    "time-machine>=2.16.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+xfail_strict = true
+
 [tool.ruff]
 target-version = "py310"
 line-length = 100
