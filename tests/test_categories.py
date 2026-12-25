@@ -8,6 +8,7 @@ from support.clock import WARSAW, local
 from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
+from support.steps import add_schedule, try_add_schedule
 
 SLUG = "podzespoly-komputerowe"
 CHANNEL = 1001
@@ -41,16 +42,6 @@ def boot_sim(sim: Sim, when: str = "2027-01-12 08:00") -> Deal:
     return old
 
 
-def try_add_schedule(sim: Sim, text: str) -> bool:
-    mark = len(sim.discord.messages)
-    sim.say(2, f"p cat add:{text}", admin=True)
-    return any("Added" in message.text for message in sim.discord.messages[mark:])
-
-
-def add_schedule(sim: Sim, text: str) -> None:
-    require(try_add_schedule(sim, text), f"schedule {text!r} was not accepted")
-
-
 def skip_to(sim: Sim, when: str) -> None:
     if local(when) > sim.now:
         sim.skip_to(when)
@@ -72,6 +63,17 @@ def test_daily_digest_delivers_deal_once(sim: Sim) -> None:
     sim.site.add(target)
     for day in ("2027-01-12", "2027-01-13", "2027-01-14"):
         visit(sim, day)
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+@pytest.mark.parametrize("time", ["00:00", "23:59"])
+def test_daily_schedule_across_midnight_delivers_once(sim: Sim, time: str) -> None:
+    boot_sim(sim, "2027-01-12 23:00")
+    add_schedule(sim, f"{SLUG} daily {time} <#{CHANNEL}>")
+    target = make_deal(published="2027-01-12 22:00")
+    sim.site.add(target)
+    sim.run_until("2027-01-13 00:30")
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
 
@@ -431,9 +433,9 @@ def test_monthly_schedule_never_skips_a_month(sim: Sim, day_of_month: int) -> No
     sim.site.add(*deals)
     visits: list[date] = []
     for month in range(1, 5):
-        for day in (28, 29, 30, 31):
+        for day_number in (28, 29, 30, 31):
             try:
-                visits.append(date(2027, month, day))
+                visits.append(date(2027, month, day_number))
             except ValueError:
                 pass
         visits.append(date(2027, month + 1, 1))

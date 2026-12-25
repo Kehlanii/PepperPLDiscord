@@ -4,6 +4,7 @@ import pytest
 from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
+from support.steps import add_schedule
 
 CHANNEL = 1001
 FLIGHT_CHANNEL = 1002
@@ -40,15 +41,6 @@ def flight_deal(deal_id: int = 1400001) -> Deal:
 def boot_sim(sim: Sim) -> None:
     sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
     sim.boot("2027-01-12 12:00")
-
-
-def add_schedule(sim: Sim, text: str) -> None:
-    mark = len(sim.discord.messages)
-    sim.say(ADMIN, f"p cat add:{text}", admin=True)
-    require(
-        any("Added" in message.text for message in sim.discord.messages[mark:]),
-        f"schedule {text!r} was not accepted",
-    )
 
 
 def scheduled_digest(sim: Sim) -> Deal:

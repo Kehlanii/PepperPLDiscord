@@ -71,8 +71,7 @@ class Message:
         return "\n".join(parts)
 
     def shows(self, deal: Deal | int) -> bool:
-        raw = getattr(deal, "id", deal)
-        deal_id = int(raw)
+        deal_id = deal if isinstance(deal, int) else deal.id
         return re.search(rf"(?<!\d){deal_id}(?!\d)", self.text) is not None
 
 

@@ -140,7 +140,7 @@ class Clock:
     def _connect(self, database: str | Any, **kwargs: Any) -> sqlite3.Connection:
         options = dict(kwargs)
         options["check_same_thread"] = False
-        conn = real_connect(database, **options)
+        conn: sqlite3.Connection = real_connect(database, **options)
         helper = real_connect(":memory:", check_same_thread=False)
 
         def make(name: str) -> Any:

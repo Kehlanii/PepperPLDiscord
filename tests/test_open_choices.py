@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from support.pepper import Deal
 from support.sim import Sim, require
+from support.steps import add_schedule, watch
 
 SLUG = "podzespoly-komputerowe"
 FLIGHT_SLUG = "bilety-lotnicze"
@@ -19,34 +20,12 @@ DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
 
 
-def watch(sim: Sim, query: str = "ryzen") -> None:
-    mark = len(sim.discord.messages)
-    sim.say(USER, f"p watch:{query}")
-    require(
-        any(
-            "Watching" in message.text
-            for message in sim.discord.messages[mark:]
-            if message.kind == "reply"
-        ),
-        f"user {USER} was not told the bot watches {query!r}",
-    )
-
-
 def unwatch(sim: Sim, query: str = "ryzen") -> None:
     mark = len(sim.discord.messages)
     sim.say(USER, f"p unwatch:{query}")
     require(
         any("Stopped watching" in message.text for message in sim.discord.messages[mark:]),
         f"user {USER} could not stop watching {query!r}",
-    )
-
-
-def add_schedule(sim: Sim, text: str) -> None:
-    mark = len(sim.discord.messages)
-    sim.say(USER, f"p cat add:{text}", admin=True)
-    require(
-        any("Added" in message.text for message in sim.discord.messages[mark:]),
-        f"schedule {text!r} was not accepted",
     )
 
 
@@ -104,11 +83,12 @@ def crash_during_first_send(sim: Sim, path: str, accepted: bool) -> int:
         pytest.param("flight", 1, id="flight"),
     ],
 )
-def test_crash_after_accepted_message_counts_as_sent(sim: Sim, path: str, expected: int) -> None:
+def test_deliveries_after_a_crash_behind_the_accepted_message(
+    sim: Sim, path: str, expected: int
+) -> None:
     got = crash_during_first_send(sim, path, accepted=True)
     assert got == expected, (
-        f"a message accepted before the crash counted as sent on the {path} path, "
-        f"deal shown {got} times, expected {expected}"
+        f"deal {DEAL_ID} shown {got} times on the {path} path, expected {expected}"
     )
 
 
@@ -120,11 +100,12 @@ def test_crash_after_accepted_message_counts_as_sent(sim: Sim, path: str, expect
         pytest.param("flight", 0, id="flight"),
     ],
 )
-def test_crash_before_accepted_message_counts_as_sent(sim: Sim, path: str, expected: int) -> None:
+def test_deliveries_after_a_crash_before_the_message_is_accepted(
+    sim: Sim, path: str, expected: int
+) -> None:
     got = crash_during_first_send(sim, path, accepted=False)
     assert got == expected, (
-        f"a message never accepted before the crash was treated as sent on the {path} path, "
-        f"deal shown {got} times, expected {expected}"
+        f"deal {DEAL_ID} shown {got} times on the {path} path, expected {expected}"
     )
 
 

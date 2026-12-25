@@ -9,6 +9,7 @@ from support.clock import local
 from support.marks import failing
 from support.pepper import Deal, group_page
 from support.sim import Sim, require
+from support.steps import add_schedule, watch
 
 SLUG = "podzespoly-komputerowe"
 FLIGHT_SLUG = "bilety-lotnicze"
@@ -35,28 +36,6 @@ X3 = "X3: a changed field type is swallowed without a record"
 X4 = "X4: one broken component hides the rest of the page"
 X5 = "X5: one deal without a title stops the whole message"
 X6 = "X6: an edited title makes a deal new again"
-
-
-def watch(sim: Sim, query: str = "ryzen") -> None:
-    mark = len(sim.discord.messages)
-    sim.say(USER, f"p watch:{query}")
-    require(
-        any(
-            "Watching" in message.text
-            for message in sim.discord.messages[mark:]
-            if message.kind == "reply"
-        ),
-        f"user {USER} was not told the bot watches {query!r}",
-    )
-
-
-def add_schedule(sim: Sim, text: str) -> None:
-    mark = len(sim.discord.messages)
-    sim.say(USER, f"p cat add:{text}", admin=True)
-    require(
-        any("Added" in message.text for message in sim.discord.messages[mark:]),
-        f"schedule {text!r} was not accepted",
-    )
 
 
 def setup_path(sim: Sim, path: str, when: str = f"{DAY_ONE} 07:30") -> Deal:
@@ -116,9 +95,9 @@ def test_morning_delivers_the_deal_on_every_path(sim: Sim, path: str) -> None:
 @pytest.mark.parametrize(
     "path",
     [
-        pytest.param("category", id="control"),
-        pytest.param("alert", marks=failing(X1), id="alert"),
-        pytest.param("flight", marks=failing(X1), id="flight"),
+        pytest.param("category", id="category-control"),
+        pytest.param("alert", marks=failing(X1), id="alert-outage"),
+        pytest.param("flight", marks=failing(X1), id="flight-outage"),
     ],
 )
 def test_day_long_outage_is_logged_as_an_error(sim: Sim, path: str) -> None:
@@ -144,14 +123,14 @@ def test_day_long_outage_is_logged_as_an_error(sim: Sim, path: str) -> None:
 @pytest.mark.parametrize(
     ("path", "fault"),
     [
-        pytest.param("alert", None, id="control"),
-        pytest.param("category", None, id="control"),
-        pytest.param("flight", None, id="control"),
-        pytest.param("alert", "bot_check", marks=failing(X2), id="bot_check"),
-        pytest.param("category", "bot_check", marks=failing(X2), id="bot_check"),
-        pytest.param("flight", "bot_check", marks=failing(X2), id="bot_check"),
-        pytest.param("category", "new_layout", marks=failing(X2), id="new_layout"),
-        pytest.param("flight", "new_layout", marks=failing(X2), id="new_layout"),
+        pytest.param("alert", None, id="alert-control"),
+        pytest.param("category", None, id="category-control"),
+        pytest.param("flight", None, id="flight-control"),
+        pytest.param("alert", "bot_check", marks=failing(X2), id="alert-bot_check"),
+        pytest.param("category", "bot_check", marks=failing(X2), id="category-bot_check"),
+        pytest.param("flight", "bot_check", marks=failing(X2), id="flight-bot_check"),
+        pytest.param("category", "new_layout", marks=failing(X2), id="category-new_layout"),
+        pytest.param("flight", "new_layout", marks=failing(X2), id="flight-new_layout"),
     ],
 )
 def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, fault: str | None) -> None:
@@ -182,12 +161,12 @@ def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, fault: str | No
 @pytest.mark.parametrize(
     ("path", "broken"),
     [
-        pytest.param("alert", False, id="control"),
-        pytest.param("category", False, id="control"),
-        pytest.param("flight", False, id="control"),
-        pytest.param("alert", True, marks=failing(X3), id="temperature_object"),
-        pytest.param("category", True, marks=failing(X3), id="temperature_object"),
-        pytest.param("flight", True, marks=failing(X3), id="temperature_object"),
+        pytest.param("alert", False, id="alert-control"),
+        pytest.param("category", False, id="category-control"),
+        pytest.param("flight", False, id="flight-control"),
+        pytest.param("alert", True, marks=failing(X3), id="alert-temperature_object"),
+        pytest.param("category", True, marks=failing(X3), id="category-temperature_object"),
+        pytest.param("flight", True, marks=failing(X3), id="flight-temperature_object"),
     ],
 )
 def test_changed_temperature_type_is_reported(sim: Sim, path: str, broken: bool) -> None:
@@ -222,12 +201,12 @@ def test_changed_temperature_type_is_reported(sim: Sim, path: str, broken: bool)
 @pytest.mark.parametrize(
     ("path", "broken"),
     [
-        pytest.param("alert", False, id="control"),
-        pytest.param("category", False, id="control"),
-        pytest.param("flight", False, id="control"),
-        pytest.param("alert", True, marks=failing(X4), id="null_props"),
-        pytest.param("category", True, marks=failing(X4), id="null_props"),
-        pytest.param("flight", True, marks=failing(X4), id="null_props"),
+        pytest.param("alert", False, id="alert-control"),
+        pytest.param("category", False, id="category-control"),
+        pytest.param("flight", False, id="flight-control"),
+        pytest.param("alert", True, marks=failing(X4), id="alert-null_props"),
+        pytest.param("category", True, marks=failing(X4), id="category-null_props"),
+        pytest.param("flight", True, marks=failing(X4), id="flight-null_props"),
     ],
 )
 def test_broken_component_does_not_hide_the_deal(sim: Sim, path: str, broken: bool) -> None:
@@ -245,12 +224,12 @@ def test_broken_component_does_not_hide_the_deal(sim: Sim, path: str, broken: bo
 @pytest.mark.parametrize(
     ("path", "patch"),
     [
-        pytest.param("alert", {}, id="control"),
-        pytest.param("category", {}, id="control"),
-        pytest.param("flight", {}, id="control"),
-        pytest.param("alert", {"title": None}, marks=failing(X5), id="no_title"),
-        pytest.param("category", {"title": None}, marks=failing(X5), id="no_title"),
-        pytest.param("flight", {"title": None}, marks=failing(X5), id="no_title"),
+        pytest.param("alert", {}, id="alert-control"),
+        pytest.param("category", {}, id="category-control"),
+        pytest.param("flight", {}, id="flight-control"),
+        pytest.param("alert", {"title": None}, marks=failing(X5), id="alert-no_title"),
+        pytest.param("category", {"title": None}, marks=failing(X5), id="category-no_title"),
+        pytest.param("flight", {"title": None}, marks=failing(X5), id="flight-no_title"),
     ],
 )
 def test_deal_without_title_does_not_stop_the_message(
@@ -279,13 +258,13 @@ def test_deal_without_title_does_not_stop_the_message(
 @pytest.mark.parametrize(
     ("path", "case"),
     [
-        pytest.param("alert", "control", id="control"),
-        pytest.param("category", "control", id="control"),
-        pytest.param("flight", "control", id="control"),
-        pytest.param("alert", "retitle", marks=failing(X6), id="retitle"),
-        pytest.param("category", "retitle", marks=failing(X6), id="retitle"),
-        pytest.param("flight", "retitle", marks=failing(X6), id="retitle"),
-        pytest.param("alert", "no_slug", marks=failing(X6), id="no_slug"),
+        pytest.param("alert", "control", id="alert-control"),
+        pytest.param("category", "control", id="category-control"),
+        pytest.param("flight", "control", id="flight-control"),
+        pytest.param("alert", "retitle", marks=failing(X6), id="alert-retitle"),
+        pytest.param("category", "retitle", marks=failing(X6), id="category-retitle"),
+        pytest.param("flight", "retitle", marks=failing(X6), id="flight-retitle"),
+        pytest.param("alert", "no_slug", marks=failing(X6), id="alert-no_slug"),
     ],
 )
 def test_edited_title_does_not_deliver_the_deal_again(sim: Sim, path: str, case: str) -> None:

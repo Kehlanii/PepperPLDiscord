@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RESERVED_ENV = ("FLIGHT_CHANNEL_ID", "FLIGHT_SCHEDULE_HOUR", "DISCORD_BOT_TOKEN")
 
 
-def require(condition: bool, message: str) -> None:
+def require(condition: object, message: str) -> None:
     if not condition:
         pytest.fail(message)
 
@@ -206,9 +206,9 @@ class Sim:
         if self.alive:
             self.kill()
         if self._clock is None:
-            start = as_local(when) if when is not None else DEFAULT_START
-            self._clock = Clock(self.monkeypatch, start)
-            self.site.first_boot = start
+            boot_at = as_local(when) if when is not None else DEFAULT_START
+            self._clock = Clock(self.monkeypatch, boot_at)
+            self.site.first_boot = boot_at
             if not self._patched_http:
                 self._patched_http = True
                 self._install_http()
@@ -359,7 +359,8 @@ class Sim:
             (entry for entry in self.discord.commands if entry.get("name") == top_name),
             None,
         )
-        require(top is not None, f"unknown slash command: {command}")
+        if top is None:
+            pytest.fail(f"unknown slash command: {command}")
         default_permissions = top.get("default_member_permissions")
         if default_permissions:
             needed = int(default_permissions)
@@ -384,7 +385,8 @@ class Sim:
                     (option for option in candidates if option.get("name") == name),
                     None,
                 )
-            require(found is not None, f"unknown slash command: {command}")
+            if found is None:
+                pytest.fail(f"unknown slash command: {command}")
             chain.append(found)
             current = found
         leaf_definitions = (chain[-1].get("options", []) if chain else top.get("options", [])) or []
@@ -495,7 +497,7 @@ class Sim:
         tasks = list(asyncio.all_tasks(loop))
         for task in tasks:
             with suppress(Exception):
-                task._log_destroy_pending = False
+                task._log_destroy_pending = False  # type: ignore[attr-defined]
         if self._clock is not None:
             for conn in list(self._clock.aio_connections):
                 self._stop_aiosqlite(conn, loop)

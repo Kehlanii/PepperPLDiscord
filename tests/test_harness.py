@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import datetime
 import time
-from typing import Any
+from typing import Any, cast
 from xml.etree import ElementTree
 
+import aiohttp
 import discord
 import pytest
 from support.clock import local
@@ -33,12 +34,12 @@ def test_real_library_errors(sim: Sim) -> None:
 
     sim.discord.fail("send", 503)
 
-    async def webhook_send(bot: discord.Client) -> object:
+    async def webhook_send(bot: discord.Client) -> None:
         hook = discord.Webhook.from_state(
             {"id": 900, "type": 3, "token": "fault-token", "channel_id": 1001},
             bot._connection,
         )
-        return await hook.send("hello")
+        await hook.send("hello")
 
     virtual_before = sim.now
     real_before = time.perf_counter()
@@ -104,7 +105,7 @@ def test_category_digest_and_sql_clock(sim: Sim) -> None:
     assert rows[0][0] == expected
     assert expected.startswith("2027-01-05 ")
 
-    async def sql_clock(bot: discord.Client) -> tuple[str, str]:
+    async def sql_clock(bot: Any) -> tuple[str, str]:
         async with bot.db.conn.execute("SELECT DATE('now'), datetime('now', '-30 days')") as cursor:
             row = await cursor.fetchone()
         return row[0], row[1]
@@ -153,7 +154,7 @@ def test_crash_after_accepted_send(sim: Sim) -> None:
     sim.discord.crash_on_send(accepted=True)
     after_send: list[bool] = []
 
-    async def send_then_mark(bot: discord.Client) -> None:
+    async def send_then_mark(bot: Any) -> None:
         await bot.get_channel(1001).send("crash")
         after_send.append(True)
 
@@ -172,7 +173,7 @@ def test_crash_before_send_recorded(sim: Sim) -> None:
     sim.boot()
     sim.discord.crash_on_send(accepted=False)
 
-    async def send(bot: discord.Client) -> None:
+    async def send(bot: Any) -> None:
         await bot.get_channel(1001).send("crash")
 
     sim.call(send)
@@ -195,7 +196,7 @@ def test_death_does_not_run_bot_tasks(sim: Sim) -> None:
     sim.call(schedule)
     sim.discord.crash_on_send(accepted=True)
 
-    async def send(bot: discord.Client) -> None:
+    async def send(bot: Any) -> None:
         await bot.get_channel(1001).send("crash")
 
     sim.call(send)
@@ -209,7 +210,7 @@ def test_death_does_not_run_bot_tasks(sim: Sim) -> None:
 def test_kill_discards_open_transaction(sim: Sim) -> None:
     sim.boot()
 
-    async def open_transaction(bot: discord.Client) -> None:
+    async def open_transaction(bot: Any) -> None:
         await bot.db.conn.execute("INSERT INTO sent_deals (deal_id) VALUES (?)", ("first",))
         await bot.db.conn.commit()
         await bot.db.conn.execute("INSERT INTO sent_deals (deal_id) VALUES (?)", ("second",))
@@ -242,7 +243,7 @@ def test_fixture_page_and_deal_page(sim: Sim) -> None:
     sim.boot()
     from utils.scraper import PepperScraper
 
-    scraper = PepperScraper(None)
+    scraper = PepperScraper(cast(aiohttp.ClientSession, None))
     fixture_deals = scraper._extract_deals(group_page())
     assert len(fixture_deals) == 4
     assert [deal["price"] for deal in fixture_deals] == [
@@ -262,19 +263,22 @@ def test_fixture_page_and_deal_page(sim: Sim) -> None:
 
 
 def fetch(sim: Sim, path: str, params: dict[str, str] | None = None) -> tuple[int, str]:
-    async def request(bot: discord.Client) -> tuple[int, str]:
+    async def request(bot: Any) -> tuple[int, str]:
         url = f"https://www.pepper.pl{path}"
         async with bot.session.get(url, params=params) as response:
-            return response.status, await response.text()
+            status: int = response.status
+            text: str = await response.text()
+            return status, text
 
-    return sim.call(request)
+    result: tuple[int, str] = sim.call(request)
+    return result
 
 
 def test_site_order_and_visibility(sim: Sim) -> None:
     sim.boot()
     from utils.scraper import PepperScraper
 
-    scraper = PepperScraper(None)
+    scraper = PepperScraper(cast(aiohttp.ClientSession, None))
     group = [
         Deal(id=2000 + index, title=f"Okazja {index}", temperature=index) for index in range(1, 36)
     ]
@@ -351,7 +355,7 @@ def test_group_page_visibility_during_repeated_hour(sim: Sim) -> None:
     sim.site.add(deal)
     status, text = fetch(sim, "/grupa/podzespoly-komputerowe")
     assert status == 200
-    found = PepperScraper(None)._extract_deals(text)
+    found = PepperScraper(cast(aiohttp.ClientSession, None))._extract_deals(text)
     assert [entry["link"] for entry in found] == [deal.url]
 
 
@@ -367,9 +371,10 @@ def test_watch_delivers_once(sim: Sim) -> None:
 def test_unknown_host_is_recorded(sim: Sim) -> None:
     sim.boot()
 
-    async def fetch_unknown(bot: discord.Client) -> int:
+    async def fetch_unknown(bot: Any) -> int:
         async with bot.session.get("https://example.com/") as response:
-            return response.status
+            status: int = response.status
+            return status
 
     assert sim.call(fetch_unknown) == 404
     assert any("unknown host" in fault for fault in sim.faults)
@@ -385,9 +390,10 @@ def test_site_fault_is_recorded(sim: Sim) -> None:
 
     sim.site.thread_filters.append(broken)
 
-    async def fetch_hot(bot: discord.Client) -> int:
+    async def fetch_hot(bot: Any) -> int:
         async with bot.session.get("https://www.pepper.pl/") as response:
-            return response.status
+            status: int = response.status
+            return status
 
     assert sim.call(fetch_hot) == 500
     assert any("KeyError" in fault for fault in sim.faults)

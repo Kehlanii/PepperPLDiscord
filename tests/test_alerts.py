@@ -7,6 +7,7 @@ from support.clock import local
 from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
+from support.steps import try_watch, watch
 
 PUBLISHED = "2027-01-12 08:20"
 LONG_PHRASE = ("ryzen " * 42).strip()
@@ -29,20 +30,6 @@ def make_deal(
         published=published,
         expired=expired,
     )
-
-
-def try_watch(sim: Sim, query: str, *, user: int = 2) -> bool:
-    mark = len(sim.discord.messages)
-    sim.say(user, f"p watch:{query}")
-    return any(
-        "Watching" in message.text
-        for message in sim.discord.messages[mark:]
-        if message.kind == "reply"
-    )
-
-
-def watch(sim: Sim, query: str = "ryzen", *, user: int = 2) -> None:
-    require(try_watch(sim, query, user=user), f"user {user} was not told the bot watches {query!r}")
 
 
 def elapsed(moment: datetime.datetime, other: datetime.datetime) -> datetime.timedelta:
