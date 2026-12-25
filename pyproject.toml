@@ -23,6 +23,7 @@ dev = [
 [dependency-groups]
 test = [
     "pytest>=8.0.0",
+    "pytest-xdist>=3.5.0",
     "time-machine>=2.16.0",
 ]
 
