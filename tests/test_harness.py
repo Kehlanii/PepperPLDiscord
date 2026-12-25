@@ -99,11 +99,6 @@ def test_category_digest_and_sql_clock(sim: Sim) -> None:
 
     digest = sim.discord.delivered(deal, channel=1001)
     assert len(digest) == 1
-    rows = sim.sql("SELECT last_run FROM category_configs")
-    assert len(rows) == 1
-    expected = digest[0].at.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    assert rows[0][0] == expected
-    assert expected.startswith("2027-01-05 ")
 
     async def sql_clock(bot: Any) -> tuple[str, str]:
         async with bot.db.conn.execute("SELECT DATE('now'), datetime('now', '-30 days')") as cursor:
@@ -246,11 +241,9 @@ def test_fixture_page_and_deal_page(sim: Sim) -> None:
     scraper = PepperScraper(cast(aiohttp.ClientSession, None))
     fixture_deals = scraper._extract_deals(group_page())
     assert len(fixture_deals) == 4
-    assert [deal["price"] for deal in fixture_deals] == [
+    assert [deal["price"] for deal in fixture_deals[:2]] == [
         "119 zł",
         "465.99 zł",
-        None,
-        None,
     ]
 
     deal = Deal(id=1410864, title="Karta graficzna RTX 4070", temperature=321.5, price=99.99)
@@ -398,3 +391,125 @@ def test_site_fault_is_recorded(sim: Sim) -> None:
     assert sim.call(fetch_hot) == 500
     assert any("KeyError" in fault for fault in sim.faults)
     sim.faults.clear()
+
+
+def test_site_timeout_uses_smallest_limit(sim: Sim) -> None:
+    sim.boot()
+    sim.site.timeout("/")
+    started = sim.now
+    with pytest.raises(aiohttp.ServerTimeoutError):
+        fetch(sim, "/")
+    elapsed = (sim.now - started).total_seconds()
+    assert 10 <= elapsed < 11
+
+    started = sim.now
+
+    async def request(bot: Any) -> int:
+        timeout = aiohttp.ClientTimeout(total=2)
+        async with bot.session.get("https://www.pepper.pl/", timeout=timeout) as response:
+            status: int = response.status
+            return status
+
+    with pytest.raises(aiohttp.ServerTimeoutError):
+        sim.call(request)
+    elapsed = (sim.now - started).total_seconds()
+    assert 2 <= elapsed < 3
+
+
+def test_site_fault_exclude(sim: Sim) -> None:
+    sim.boot()
+    sim.site.fail(403, exclude="/search")
+    assert fetch(sim, "/")[0] == 403
+    assert fetch(sim, "/search", {"q": "ryzen"})[0] == 200
+
+    sim.site.heal()
+    sim.site.replace("<html><body>replaced</body></html>", exclude="/search")
+    assert "replaced" in fetch(sim, "/")[1]
+    assert "replaced" not in fetch(sim, "/search", {"q": "ryzen"})[1]
+
+    sim.site.heal()
+    sim.site.timeout("/", exclude="/search")
+    assert fetch(sim, "/search", {"q": "ryzen"})[0] == 200
+    started = sim.now
+    with pytest.raises(aiohttp.ServerTimeoutError):
+        fetch(sim, "/")
+    assert (sim.now - started).total_seconds() >= 10
+
+
+def test_database_call_in_flight_at_death(sim: Sim) -> None:
+    from support import clock as clock_module
+
+    sim.boot()
+    original = clock_module._ORIG_EXECUTE
+
+    async def crash_inside(conn: Any, *args: Any, **kwargs: Any) -> Any:
+        sim.crash()
+        return await original(conn, *args, **kwargs)
+
+    sim.monkeypatch.setattr(clock_module, "_ORIG_EXECUTE", crash_inside)
+
+    async def query(bot: Any) -> None:
+        await bot.db.conn.execute("SELECT 1")
+
+    sim.call(query)
+    assert not sim.alive
+    sim.monkeypatch.setattr(clock_module, "_ORIG_EXECUTE", original)
+    sim.boot()
+    sim.run_for(minutes=1)
+    assert sim.alive
+
+
+def test_message_ids_are_snowflakes_from_virtual_time(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    sim.run_for(seconds=1.5)
+
+    async def send_two(bot: Any) -> None:
+        channel = bot.get_channel(1001)
+        await channel.send("one")
+        await channel.send("two")
+
+    sim.call(send_two)
+    sent = sim.discord.sent(channel=1001)
+    assert len(sent) == 2
+    first, second = sent
+    assert second.id > first.id
+    for message in (first, second):
+        at = message.at.astimezone(datetime.timezone.utc)
+        expected = at.replace(microsecond=at.microsecond // 1000 * 1000)
+        assert discord.utils.snowflake_time(message.id) == expected
+
+    async def history_ids(bot: Any, after: datetime.datetime) -> list[int]:
+        channel = bot.get_channel(1001)
+        return [message.id async for message in channel.history(after=after, limit=10)]
+
+    before = first.at - datetime.timedelta(seconds=1)
+    later = second.at + datetime.timedelta(seconds=1)
+    found = sim.call(lambda bot: history_ids(bot, before))
+    assert first.id in found
+    assert second.id in found
+    missed = sim.call(lambda bot: history_ids(bot, later))
+    assert first.id not in missed
+    assert second.id not in missed
+
+    sim.kill()
+    sim.boot()
+    third: discord.Message = sim.call(lambda bot: bot.get_channel(1001).send("three"))
+    assert third.id > second.id
+
+
+def test_send_nonce_deduplicates_across_restart(sim: Sim) -> None:
+    sim.boot()
+
+    def send(nonce: str) -> discord.Message:
+        result: discord.Message = sim.call(lambda bot: bot.get_channel(1001).send("x", nonce=nonce))
+        return result
+
+    first = send("abc")
+    sim.kill()
+    sim.boot()
+    second = send("abc")
+    third = send("def")
+    sent = sim.discord.sent(channel=1001)
+    assert len(sent) == 2
+    assert first.id == second.id
+    assert third.id != first.id

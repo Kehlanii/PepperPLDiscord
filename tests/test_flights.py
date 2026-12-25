@@ -254,18 +254,26 @@ def test_flight_settings_are_read_from_the_env_file(sim: Sim, source: str) -> No
 def test_failed_morning_is_made_up_same_day(sim: Sim, case: str) -> None:
     """F6: a flight morning lost to an outage is still delivered that day."""
     sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
+    sim.boot("2027-01-11 07:20")
+    first = flight_deal(1400001, published="2027-01-11 06:00")
+    sim.site.add(first)
+    sim.run_until("2027-01-11 10:30")
+    require(
+        len(sim.discord.delivered(first, channel=FLIGHT_CHANNEL)) == 1,
+        "the deal was not delivered on the successful morning",
+    )
+    target = flight_deal(1400002, title="Lot do Paryza", published="2027-01-12 06:00")
+    sim.site.add(target)
     if case == "channel_unavailable":
         sim.discord.guild_available = False
         sim.discord.fail("fetch_channel", 503)
-    sim.boot("2027-01-12 07:20")
-    target = flight_deal()
-    sim.site.add(target)
     if case == "site_403":
         sim.site.fail(403)
+    sim.kill()
     if case == "down":
-        sim.kill()
         sim.boot("2027-01-12 10:40")
     else:
+        sim.boot("2027-01-12 07:20")
         sim.run_until("2027-01-12 10:40")
         if case == "site_403":
             require(
@@ -329,6 +337,13 @@ def test_delivered_flight_deal_is_not_sent_again(sim: Sim, later: str) -> None:
         len(sim.discord.delivered(target, channel=FLIGHT_CHANNEL)) == 1,
         "the deal was not delivered on the first morning",
     )
+    between: tuple[str, ...]
+    if later == "2027-02-13":
+        between = ("2027-01-19", "2027-01-26", "2027-02-02", "2027-02-05", "2027-02-09")
+    else:
+        between = ("2027-01-19", "2027-01-26", "2027-02-02")
+    for day in between:
+        visit(sim, day)
     visit(sim, later)
     got = sim.discord.delivered(target, channel=FLIGHT_CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"

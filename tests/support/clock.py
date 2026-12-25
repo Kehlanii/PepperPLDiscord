@@ -75,11 +75,16 @@ def response(
     return result
 
 
+class Busy:
+    def __init__(self) -> None:
+        self.count = 0
+
+
 class Clock:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, start: datetime.datetime) -> None:
         self.monkeypatch = monkeypatch
         self.mono = 0.0
-        self.busy = 0
+        self.busy = Busy()
         self.raw_connections: list[sqlite3.Connection] = []
         self.helpers: list[sqlite3.Connection] = []
         self.aio_connections: list[aiosqlite.Connection] = []
@@ -119,18 +124,20 @@ class Clock:
         clock = self
 
         async def wrapped_execute(conn: aiosqlite.Connection, *args: Any, **kwargs: Any) -> Any:
-            clock.busy += 1
+            busy = clock.busy
+            busy.count += 1
             try:
                 return await _ORIG_EXECUTE(conn, *args, **kwargs)
             finally:
-                clock.busy -= 1
+                busy.count -= 1
 
         async def wrapped_connect(conn: aiosqlite.Connection) -> aiosqlite.Connection:
-            clock.busy += 1
+            busy = clock.busy
+            busy.count += 1
             try:
                 connected = await _ORIG_CONNECT(conn)
             finally:
-                clock.busy -= 1
+                busy.count -= 1
             clock.aio_connections.append(conn)
             return connected
 
@@ -182,7 +189,7 @@ class Selector(selectors.DefaultSelector):
         if timeout is not None and timeout <= 0:
             self.clock.advance(ZERO_TIMEOUT_ADVANCE)
             return super().select(0)
-        if self.clock.busy:
+        if self.clock.busy.count:
             events = super().select(5)
             if not events:
                 raise RuntimeError("sqlite worker thread stuck")

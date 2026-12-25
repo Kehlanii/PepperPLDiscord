@@ -184,3 +184,27 @@ def test_manual_category_run_is_not_recorded(sim: Sim) -> None:
         f"deal {deal.id} shown {len(got)} times after a manual run and the scheduled "
         "digest, expected 2"
     )
+
+
+def test_deal_refused_by_a_closed_dm_is_not_sent_later(sim: Sim) -> None:
+    sim.boot(f"{DAY_ONE} 08:00")
+    watch(sim)
+    sim.run_until(f"{DAY_ONE} 08:10")
+    target = Deal(
+        DEAL_ID,
+        "Procesor Ryzen 7",
+        published=f"{DAY_ONE} 06:00",
+        temperature=300,
+        groups=(SLUG,),
+    )
+    sim.site.add(target)
+    sim.run_until(f"{DAY_ONE} 08:12")
+    sim.discord.fail("send", 403, 50007, "Cannot send messages to this user")
+    sim.run_until(f"{DAY_ONE} 08:50")
+    require("send" in sim.discord.fault_hits, "the closed DM fault was never hit")
+    sim.discord.heal()
+    sim.run_until(f"{DAY_ONE} 12:00")
+    got = sim.discord.delivered(target, user=USER)
+    assert len(got) == 0, (
+        f"deal {target.id} delivered {len(got)} times after the DM was open again, expected 0"
+    )

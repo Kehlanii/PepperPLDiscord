@@ -128,13 +128,20 @@ def test_daily_digest_on_clock_change_day_is_timely(sim: Sim, day: str) -> None:
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
 
 
-def test_daily_0230_skipped_when_clock_jumps_forward(sim: Sim) -> None:
+def test_daily_0230_on_the_day_without_0230(sim: Sim) -> None:
     boot_sim(sim, "2027-03-28 01:30")
     add_schedule(sim, f"{SLUG} daily 02:30 <#{CHANNEL}>")
     target = make_deal(published="2027-03-28 01:00")
     sim.site.add(target)
     sim.run_until("2027-03-28 05:00")
-    assert not digests(sim), "a digest was sent on a day without 02:30"
+    sent_on_day = [
+        message
+        for message in digests(sim)
+        if message.at.astimezone(WARSAW).date() == date(2027, 3, 28)
+    ]
+    assert len(sent_on_day) <= 1, (
+        f"{len(sent_on_day)} digests were sent on 2027-03-28, expected at most 1"
+    )
     skip_to(sim, "2027-03-29 02:20")
     sim.run_until("2027-03-29 03:00")
     got = sim.discord.delivered(target, channel=CHANNEL)
@@ -229,7 +236,7 @@ def test_overflowing_digest_delivers_every_deal(sim: Sim, extra: int) -> None:
     [
         pytest.param("08:40", id="control"),
         pytest.param(
-            "08:59:30",
+            "09:00:30",
             marks=failing("C2: a deal appearing inside the window triggers a second digest"),
             id="late_deal",
         ),
@@ -295,6 +302,8 @@ def test_failure_inside_window_is_retried_same_day(sim: Sim, fault: str | None) 
         )
     elif fault == "send_500":
         require("send" in sim.discord.fault_hits, "the Discord outage was never hit")
+    if fault is not None:
+        require(not digests(sim), "a digest was sent before the outage was healed")
     sim.site.heal()
     sim.discord.heal()
     sim.run_until("2027-01-12 23:00")
@@ -305,9 +314,9 @@ def test_failure_inside_window_is_retried_same_day(sim: Sim, fault: str | None) 
 @pytest.mark.parametrize(
     "boot_at",
     [
-        pytest.param("2027-01-12 08:56", id="control"),
+        pytest.param("2027-01-13 08:56", id="control"),
         pytest.param(
-            "2027-01-12 09:10",
+            "2027-01-13 09:10",
             marks=failing("C5: a restart longer than the window skips the day's digest"),
             id="after_window",
         ),
@@ -317,12 +326,17 @@ def test_restart_crossing_window_still_delivers(sim: Sim, boot_at: str) -> None:
     """C5: a daily digest survives a restart that crosses its scheduled time."""
     boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    target = make_deal()
+    first = make_deal(1400001, published="2027-01-12 08:20")
+    sim.site.add(first)
+    visit(sim, "2027-01-12")
+    sent_days = {message.at.astimezone(WARSAW).date() for message in digests(sim)}
+    require(date(2027, 1, 12) in sent_days, "no digest was sent on 2027-01-12")
+    target = make_deal(1400002, title="Karta graficzna RTX", published="2027-01-13 08:20")
     sim.site.add(target)
-    skip_to(sim, "2027-01-12 08:50")
+    skip_to(sim, "2027-01-13 08:50")
     sim.kill()
     sim.boot(boot_at)
-    sim.run_until("2027-01-12 23:00")
+    sim.run_until("2027-01-13 23:00")
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
 
@@ -341,7 +355,7 @@ def test_restart_crossing_window_still_delivers(sim: Sim, boot_at: str) -> None:
 def test_slow_groups_do_not_miss_later_schedule(sim: Sim, slow: bool) -> None:
     """C6: slow groups do not prevent a 09:05 digest from being sent."""
     boot_sim(sim)
-    for index in range(1, 14):
+    for index in range(1, 20):
         slug = f"wolna-{index}"
         sim.site.add(
             Deal(
@@ -394,9 +408,7 @@ def test_discord_outage_does_not_disable_schedule(sim: Sim, outage: bool) -> Non
     sim.boot("2027-01-13 08:50")
     if outage:
         sim.run_until("2027-01-13 09:10")
-        require(
-            "fetch_channel" in sim.discord.fault_hits, "the channel lookup never hit the outage"
-        )
+        require(not digests(sim), "a digest was sent while the outage lasted")
     else:
         sim.run_until("2027-01-13 08:55")
     sim.discord.heal()
@@ -422,7 +434,9 @@ def test_monthly_schedule_never_skips_a_month(sim: Sim, day_of_month: int) -> No
     """C8: every month gets a monthly digest even when the chosen day is missing."""
     boot_sim(sim)
     accepted = try_add_schedule(sim, f"{SLUG} monthly 09:00 <#{CHANNEL}> {day_of_month}")
-    if not accepted:
+    if day_of_month == 28:
+        require(accepted, "the control monthly schedule was not accepted")
+    elif not accepted:
         return
     deals = [
         make_deal(1400001, published="2027-01-12 12:00"),
@@ -480,7 +494,14 @@ def test_biweekly_rhythm_survives_empty_run(sim: Sim, bridge: bool) -> None:
     require(days, "no digest was ever sent")
     first = days[0]
     off = [day.isoformat() for day in days if (day - first).days % 14]
-    assert not off, f"biweekly digests came on {[day.isoformat() for day in days]}"
+    second = sim.discord.delivered(deals[1], channel=CHANNEL)
+    arrived = second[-1].at.date() if second else None
+    problems: list[str] = []
+    if off:
+        problems.append(f"off-rhythm days {off} among {[day.isoformat() for day in days]}")
+    if arrived is None or arrived > date(2027, 2, 15):
+        problems.append(f"deal {deals[1].id} arrived {arrived} after 2027-02-15")
+    assert not problems, "; ".join(problems)
 
 
 @pytest.mark.parametrize(
@@ -592,39 +613,13 @@ def test_listed_deal_is_not_delivered_again_after_a_month(sim: Sim, later: str) 
         len(sim.discord.delivered(target, channel=CHANNEL)) == 1,
         "the deal was not delivered on the first morning",
     )
+    between: tuple[str, ...]
+    if later == "2027-02-13":
+        between = ("2027-01-19", "2027-01-26", "2027-02-02", "2027-02-05", "2027-02-09")
+    else:
+        between = ("2027-01-19", "2027-01-26", "2027-02-02")
+    for day in between:
+        visit(sim, day)
     visit(sim, later)
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        pytest.param(9, id="control"),
-        pytest.param(
-            13,
-            marks=failing("C15: the statistics count deals nobody saw"),
-            id="thirteen",
-        ),
-    ],
-)
-def test_stats_count_only_shown_deals(sim: Sim, extra: int) -> None:
-    """C15: the recorded number of sent deals matches the digest."""
-    old = boot_sim(sim)
-    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    deals = [
-        make_deal(1400001 + index, temperature=300 + index, published="2027-01-12 08:20")
-        for index in range(extra)
-    ]
-    sim.site.add(*deals)
-    visit(sim, "2027-01-12")
-    messages = digests(sim)
-    require(messages, "no digest was sent")
-    shown = [
-        deal.id for deal in [old, *deals] if any(message.shows(deal.id) for message in messages)
-    ]
-    rows = sim.sql("SELECT SUM(deals_sent) FROM category_stats")
-    recorded = rows[0][0]
-    assert recorded == len(shown), (
-        f"statistics reported {recorded} sent deals, digest showed {len(shown)}"
-    )

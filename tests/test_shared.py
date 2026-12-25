@@ -19,6 +19,9 @@ USER = 2
 OLD_ID = 1400000
 MAIN_ID = 1400001
 OTHER_ID = 1400002
+FLIGHT_ID = 1400003
+NO_MATCH = "smartfon"
+EXCLUDE_FLIGHT = f"/grupa/{FLIGHT_SLUG}"
 DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
 MORNING_END = "10:30"
@@ -38,25 +41,40 @@ X5 = "X5: one deal without a title stops the whole message"
 X6 = "X6: an edited title makes a deal new again"
 
 
+def groups_for(path: str) -> tuple[str, ...]:
+    return (SLUG, FLIGHT_SLUG) if path == "flight" else (SLUG,)
+
+
 def setup_path(sim: Sim, path: str, when: str = f"{DAY_ONE} 07:30") -> Deal:
     sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
     sim.boot(when)
     booted = local(when)
+    long_ago = (booted - datetime.timedelta(days=10)).strftime("%Y-%m-%d %H:%M")
     old = Deal(
         OLD_ID,
         "Stary zasilacz",
-        published=(booted - datetime.timedelta(days=10)).strftime("%Y-%m-%d %H:%M"),
+        published=long_ago,
         temperature=900,
-        groups=(SLUG, FLIGHT_SLUG),
+        groups=groups_for(path),
     )
     deal = Deal(
         MAIN_ID,
         "Procesor Ryzen 7",
         published=f"{booted:%Y-%m-%d} 06:00",
         temperature=300,
-        groups=(SLUG, FLIGHT_SLUG),
+        groups=groups_for(path),
     )
     sim.site.add(old, deal)
+    if path != "flight":
+        sim.site.add(
+            Deal(
+                FLIGHT_ID,
+                "Lot do Rzymu",
+                published=long_ago,
+                temperature=400,
+                groups=(FLIGHT_SLUG,),
+            )
+        )
     if path == "alert":
         watch(sim)
     elif path == "category":
@@ -73,6 +91,9 @@ def delivered(sim: Sim, path: str, deal: Deal) -> list[Any]:
 
 
 def wrap_temperature(thread: dict[str, Any]) -> dict[str, Any]:
+    main_group = thread.get("mainGroup")
+    if isinstance(main_group, dict) and main_group.get("threadGroupUrlName") == FLIGHT_SLUG:
+        return thread
     wrapped = dict(thread)
     wrapped["temperature"] = {"value": thread["temperature"]}
     return wrapped
@@ -102,16 +123,10 @@ def test_morning_delivers_the_deal_on_every_path(sim: Sim, path: str) -> None:
 )
 def test_day_long_outage_is_logged_as_an_error(sim: Sim, path: str) -> None:
     """X1: a whole day of HTTP 403 from the site leaves an ERROR record."""
-    if path == "alert":
-        setup_path(sim, path, f"{DAY_ONE} 07:30")
-        sim.run_until(f"{DAY_ONE} 10:45")
-        until = f"{DAY_TWO} 07:20"
-    else:
-        setup_path(sim, path, f"{DAY_ONE} 07:20")
-        until = f"{DAY_ONE} 10:45"
+    setup_path(sim, path, f"{DAY_ONE} 07:20")
     fault_at = sim.now
-    sim.site.fail(403)
-    sim.run_until(until)
+    sim.site.fail(403, exclude=None if path == "flight" else EXCLUDE_FLIGHT)
+    sim.run_until(f"{DAY_TWO} 07:20")
     require(
         any(request.status == 403 for request in sim.site.requests),
         "the site never answered 403 during the outage",
@@ -121,11 +136,12 @@ def test_day_long_outage_is_logged_as_an_error(sim: Sim, path: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "fault"),
+    ("path", "case"),
     [
         pytest.param("alert", None, id="alert-control"),
         pytest.param("category", None, id="category-control"),
         pytest.param("flight", None, id="flight-control"),
+        pytest.param("alert", "no_match", id="alert-no_match"),
         pytest.param("alert", "bot_check", marks=failing(X2), id="alert-bot_check"),
         pytest.param("category", "bot_check", marks=failing(X2), id="category-bot_check"),
         pytest.param("flight", "bot_check", marks=failing(X2), id="flight-bot_check"),
@@ -133,9 +149,11 @@ def test_day_long_outage_is_logged_as_an_error(sim: Sim, path: str) -> None:
         pytest.param("flight", "new_layout", marks=failing(X2), id="flight-new_layout"),
     ],
 )
-def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, fault: str | None) -> None:
+def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, case: str | None) -> None:
     """X2: a page without any deal the bot can read is reported as a WARNING."""
     deal = setup_path(sim, path, f"{DAY_ONE} 07:30")
+    if case == "no_match":
+        watch(sim, NO_MATCH)
     sim.run_until(f"{DAY_ONE} {MORNING_END}")
     require(
         len(delivered(sim, path, deal)) == 1,
@@ -143,14 +161,15 @@ def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, fault: str | No
     )
     sim.skip_to(f"{DAY_TWO} 07:20")
     fault_at = sim.now
-    if fault == "bot_check":
-        sim.site.replace(BOT_CHECK_HTML)
-    elif fault == "new_layout":
-        sim.site.replace(NEW_LAYOUT_HTML)
+    exclude = None if path == "flight" else EXCLUDE_FLIGHT
+    if case == "bot_check":
+        sim.site.replace(BOT_CHECK_HTML, exclude=exclude)
+    elif case == "new_layout":
+        sim.site.replace(NEW_LAYOUT_HTML, exclude=exclude)
     sim.run_until(f"{DAY_TWO} 10:45")
     warnings = sim.logged("WARNING", since=fault_at)
-    label = fault or "control"
-    broken = fault is not None
+    label = case or "control"
+    broken = case in ("bot_check", "new_layout")
     wanted = "at least one" if broken else "none"
     assert bool(warnings) == broken, (
         f"the {path} path logged {len(warnings)} WARNING or higher records "
@@ -187,14 +206,15 @@ def test_changed_temperature_type_is_reported(sim: Sim, path: str, broken: bool)
             "Karta graficzna RTX",
             published=f"{DAY_TWO} 07:00",
             temperature=400,
-            groups=(SLUG, FLIGHT_SLUG),
+            groups=groups_for(path),
         )
     )
     sim.run_until(f"{DAY_TWO} {MORNING_END}")
-    errors = sim.logged("ERROR", since=since)
+    warnings = sim.logged("WARNING", since=since)
     want = "at least one" if broken else "none"
-    assert bool(errors) == broken, (
-        f"the {path} path logged {len(errors)} ERROR records on the second morning, expected {want}"
+    assert bool(warnings) == broken, (
+        f"the {path} path logged {len(warnings)} WARNING or higher records "
+        f"on the second morning, expected {want}"
     )
 
 
@@ -243,7 +263,7 @@ def test_deal_without_title_does_not_stop_the_message(
             "Procesor Ryzen bez nazwy",
             temperature=500,
             patch=patch,
-            groups=(SLUG, FLIGHT_SLUG),
+            groups=groups_for(path),
         )
     )
     sim.run_until(f"{DAY_ONE} {MORNING_END}")
@@ -278,6 +298,10 @@ def test_edited_title_does_not_deliver_the_deal_again(sim: Sim, path: str, case:
     if case == "no_slug":
         sim.run_until(f"{DAY_ONE} 10:45")
         sim.site.thread_filters.append(drop_title_slug)
+        deal.title = EDITED_TITLE
+        sim.run_until(f"{DAY_ONE} 13:00")
+    elif case == "retitle" and path == "alert":
+        sim.run_until(f"{DAY_ONE} 10:45")
         deal.title = EDITED_TITLE
         sim.run_until(f"{DAY_ONE} 13:00")
     else:

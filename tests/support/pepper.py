@@ -104,6 +104,7 @@ class _Fault:
     path: str
     status: int = 200
     body: str = ""
+    exclude: str | None = None
 
 
 class FakePepper:
@@ -123,14 +124,14 @@ class FakePepper:
         ids = {deal.id for deal in deals}
         self.deals = [deal for deal in self.deals if deal.id not in ids]
 
-    def fail(self, status: int, path: str = "/") -> None:
-        self._faults.append(_Fault("fail", path, status=status))
+    def fail(self, status: int, path: str = "/", *, exclude: str | None = None) -> None:
+        self._faults.append(_Fault("fail", path, status=status, exclude=exclude))
 
-    def timeout(self, path: str = "/") -> None:
-        self._faults.append(_Fault("timeout", path))
+    def timeout(self, path: str = "/", *, exclude: str | None = None) -> None:
+        self._faults.append(_Fault("timeout", path, exclude=exclude))
 
-    def replace(self, html_text: str, path: str = "/") -> None:
-        self._faults.append(_Fault("replace", path, body=html_text))
+    def replace(self, html_text: str, path: str = "/", *, exclude: str | None = None) -> None:
+        self._faults.append(_Fault("replace", path, body=html_text, exclude=exclude))
 
     def heal(self) -> None:
         self._faults.clear()
@@ -264,6 +265,8 @@ class FakePepper:
 
     def _match_fault(self, path: str) -> _Fault | None:
         for fault in reversed(self._faults):
+            if fault.exclude is not None and path.startswith(fault.exclude):
+                continue
             if fault.path == "/" or path.startswith(fault.path):
                 return fault
         return None
@@ -271,16 +274,32 @@ class FakePepper:
     def _record(self, url: URL, status: int) -> None:
         self.requests.append(Request(self.sim.now, url.path_qs, status))
 
+    def _timeout_seconds(
+        self, session: aiohttp.ClientSession, timeout: aiohttp.ClientTimeout | float | None
+    ) -> float:
+        effective: aiohttp.ClientTimeout | float | None = (
+            session.timeout if timeout is None else timeout
+        )
+        if effective is None:
+            return 300.0
+        if not isinstance(effective, aiohttp.ClientTimeout):
+            effective = aiohttp.ClientTimeout(total=float(effective))
+        limits = [value for value in (effective.total, effective.sock_read) if value is not None]
+        return min(limits) if limits else 300.0
+
     async def handle(
-        self, session: aiohttp.ClientSession, method: str, url: URL
+        self,
+        session: aiohttp.ClientSession,
+        method: str,
+        url: URL,
+        timeout: aiohttp.ClientTimeout | float | None = None,
     ) -> tuple[int, bytes, str]:
         path = url.path
         fault = self._match_fault(path)
         if fault is not None:
             if fault.kind == "timeout":
                 self._record(url, 0)
-                timeout = getattr(session.timeout, "total", None) or 300
-                await asyncio.sleep(timeout)
+                await asyncio.sleep(self._timeout_seconds(session, timeout))
                 raise aiohttp.ServerTimeoutError("pepper request timed out")
             if fault.kind == "replace":
                 self._record(url, 200)

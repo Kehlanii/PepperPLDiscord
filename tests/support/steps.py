@@ -6,6 +6,11 @@ from .sim import Sim, require
 DEFAULT_USER = 2
 
 
+def _phrase_prefix(query: str) -> str:
+    phrase = query.split("<", 1)[0].strip() if "<" in query else query.strip()
+    return phrase[:20]
+
+
 def try_watch(
     sim: Sim,
     query: str,
@@ -13,13 +18,13 @@ def try_watch(
     user: int = DEFAULT_USER,
     channel: int = DEALS_CHANNEL_ID,
 ) -> bool:
-    mark = len(sim.discord.messages)
+    expected = _phrase_prefix(query)
+    if not expected:
+        return False
     sim.say(user, f"p watch:{query}", channel=channel)
-    return any(
-        "Watching" in message.text
-        for message in sim.discord.messages[mark:]
-        if message.kind == "reply"
-    )
+    mark = len(sim.discord.messages)
+    sim.say(user, "p alerts", channel=channel)
+    return any(expected in message.text for message in sim.discord.messages[mark:])
 
 
 def watch(
@@ -42,9 +47,14 @@ def try_add_schedule(
     user: int = DEFAULT_USER,
     channel: int = DEALS_CHANNEL_ID,
 ) -> bool:
-    mark = len(sim.discord.messages)
+    parts = text.split()
+    if not parts:
+        return False
+    slug = parts[0].lower()
     sim.say(user, f"p cat add:{text}", admin=True, channel=channel)
-    return any("Added" in message.text for message in sim.discord.messages[mark:])
+    mark = len(sim.discord.messages)
+    sim.say(user, "p cat list", admin=True, channel=channel)
+    return any(slug in message.text for message in sim.discord.messages[mark:])
 
 
 def add_schedule(

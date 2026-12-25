@@ -129,17 +129,23 @@ def test_restart_does_not_repeat_delivery(sim: Sim) -> None:
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times after restart, expected 1"
 
 
-def test_closed_dm_does_not_stop_other_user(sim: Sim) -> None:
+@pytest.mark.parametrize("closed_user", [2, 3])
+def test_closed_dm_does_not_stop_other_user(sim: Sim, closed_user: int) -> None:
+    other = 3 if closed_user == 2 else 2
     sim.boot("2027-01-12 08:00")
     watch(sim, user=2)
     watch(sim, user=3)
-    sim.discord.fail("send", 403, 50007, "Cannot send messages to this user", user=3)
+    sim.discord.fail("send", 403, 50007, "Cannot send messages to this user", user=closed_user)
     target = make_deal()
     sim.site.add(target)
     sim.run_until("2027-01-12 10:00")
-    require(not sim.discord.delivered(target, user=3), "user 3 had a closed DM yet was delivered")
-    got = sim.discord.delivered(target, user=2)
-    assert len(got) == 1, f"deal {target.id} delivered to user 2 {len(got)} times, expected 1"
+    require("send" in sim.discord.fault_hits, "the closed DM fault was never hit")
+    require(
+        not sim.discord.delivered(target, user=closed_user),
+        f"user {closed_user} had a closed DM yet was delivered",
+    )
+    got = sim.discord.delivered(target, user=other)
+    assert len(got) == 1, f"deal {target.id} delivered to user {other} {len(got)} times, expected 1"
 
 
 @pytest.mark.parametrize(
@@ -168,11 +174,6 @@ A1_REASON = "A1: marked as seen before Discord accepts the message"
     "fault",
     [
         pytest.param(None, id="control"),
-        pytest.param(
-            ("send", 403, 50007, "Cannot send messages to this user"),
-            marks=failing(A1_REASON),
-            id="closed_dm",
-        ),
         pytest.param(("send", 500, 0, ""), marks=failing(A1_REASON), id="send_500"),
         pytest.param(("fetch_user", 500, 0, ""), marks=failing(A1_REASON), id="user_lookup_500"),
     ],
@@ -190,7 +191,10 @@ def test_failed_delivery_is_retried(sim: Sim, fault: tuple[str, int, int, str] |
     sim.run_until("2027-01-12 08:50")
     if fault is not None:
         kind = fault[0]
-        require(kind in sim.discord.fault_hits, f"no {kind} request hit the planned fault")
+        require(
+            kind in sim.discord.fault_hits or sim.discord.delivered(target, user=2),
+            f"no {kind} request hit the planned fault and the deal was not delivered",
+        )
     sim.discord.heal()
     sim.run_until("2027-01-12 12:00")
     got = sim.discord.delivered(target, user=2)
@@ -317,7 +321,7 @@ def test_stale_deal_is_not_delivered(sim: Sim, published: str, expected: int) ->
 def test_free_deal_is_delivered(sim: Sim, price: float | int, expected: int) -> None:
     """A5: a deal priced at zero is delivered."""
     sim.boot("2027-01-12 08:00")
-    watch(sim)
+    watch(sim, "ryzen < 100")
     target = make_deal(price=price)
     sim.site.add(target)
     sim.run_until("2027-01-12 09:00")
@@ -380,6 +384,8 @@ def test_long_phrase_is_refused_or_delivered(sim: Sim, phrase: str) -> None:
     """A7: a long watch phrase is either refused when added or still delivers."""
     sim.boot("2027-01-12 08:00")
     accepted = try_watch(sim, phrase)
+    if phrase == "ryzen":
+        require(accepted, "the control watch was not accepted")
     target = make_deal()
     sim.site.add(target)
     sim.run_until("2027-01-12 09:00")

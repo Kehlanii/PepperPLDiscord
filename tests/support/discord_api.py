@@ -22,6 +22,15 @@ GENERAL_CHANNEL_ID = 1002
 ADMIN_USER_ID = 2
 MEMBER_USER_ID = 3
 DM_CHANNEL_BASE = 70_000
+DISCORD_EPOCH_MS = 1_420_070_400_000
+DISCORD_EPOCH = datetime.datetime(2015, 1, 1, tzinfo=datetime.timezone.utc)
+NONCE_WINDOW = datetime.timedelta(minutes=5)
+
+
+def _unix_ms(moment: datetime.datetime) -> int:
+    delta = moment.astimezone(datetime.timezone.utc) - DISCORD_EPOCH
+    return delta.days * 86_400_000 + delta.seconds * 1000 + delta.microseconds // 1000
+
 
 EVERYONE_PERMS = discord.Permissions(
     view_channel=True,
@@ -232,8 +241,9 @@ class FakeDiscord:
         self.guild_available = True
         self._faults: list[_Fault] = []
         self._crash: bool | None = None
-        self._next_id = 10_000
-        self._next_interaction_id = 50_000
+        self._last_snowflake_ms = -1
+        self._snowflake_counter = 0
+        self._nonces: dict[int, dict[str, tuple[int, datetime.datetime]]] = {}
         self._payloads: dict[int, dict[str, Any]] = {}
         self._deleted: set[int] = set()
         self._dm_channels: dict[int, int] = {}
@@ -374,8 +384,8 @@ class FakeDiscord:
     def gateway_message_payload(
         self, user_id: int, text: str, *, admin: bool, channel_id: int
     ) -> dict[str, Any]:
-        message_id = self._new_id()
         now = self.sim.now
+        message_id = self._new_snowflake(now)
         payload: dict[str, Any] = {
             "id": str(message_id),
             "channel_id": str(channel_id),
@@ -399,13 +409,44 @@ class FakeDiscord:
         self._payloads[message_id] = payload
         return payload
 
-    def _new_id(self) -> int:
-        self._next_id += 1
-        return self._next_id
+    def _new_snowflake(self, moment: datetime.datetime | None = None) -> int:
+        now = self.sim.now if moment is None else moment
+        ms = DISCORD_EPOCH_MS + _unix_ms(now)
+        if ms > self._last_snowflake_ms:
+            self._snowflake_counter = 0
+        else:
+            ms = max(ms, self._last_snowflake_ms)
+            self._snowflake_counter += 1
+        if self._snowflake_counter >= 4096:
+            ms += 1
+            self._snowflake_counter = 0
+        self._last_snowflake_ms = ms
+        return ((ms - DISCORD_EPOCH_MS) << 22) | self._snowflake_counter
 
     def _new_interaction_id(self) -> int:
-        self._next_interaction_id += 1
-        return self._next_interaction_id
+        return self._new_snowflake()
+
+    def _remember_nonce(
+        self, channel_id: int, nonce: Any, message_id: int, at: datetime.datetime
+    ) -> None:
+        if nonce is None:
+            return
+        self._nonces.setdefault(channel_id, {})[str(nonce)] = (message_id, at)
+
+    def _nonce_message_id(self, channel_id: int, nonce: Any, at: datetime.datetime) -> int | None:
+        if nonce is None:
+            return None
+        entries = self._nonces.get(channel_id)
+        if entries is None:
+            return None
+        key = str(nonce)
+        entry = entries.get(key)
+        if entry is None:
+            return None
+        message_id, sent_at = entry
+        if at - sent_at > NONCE_WINDOW:
+            return None
+        return message_id
 
     def _fault_for(self, kind: str, *, user: int | None, channel: int | None) -> _Fault | None:
         for fault in reversed(self._faults):
@@ -491,8 +532,8 @@ class FakeDiscord:
         kind: str,
         user_id: int | None,
     ) -> Message:
-        message_id = self._new_id()
         now = self.sim.now
+        message_id = self._new_snowflake(now)
         embeds = list(body.get("embeds") or [])
         message = Message(
             id=message_id,
@@ -506,6 +547,7 @@ class FakeDiscord:
         )
         self.messages.append(message)
         self._payloads[message_id] = self._message_payload(message_id, channel_id, body, now)
+        self._remember_nonce(channel_id, body.get("nonce"), message_id, now)
         return message
 
     async def _send_request(
@@ -525,6 +567,12 @@ class FakeDiscord:
             status, payload = invalid
             self._refuse(status, int(payload["code"]), body)
             return status, payload
+        if body.get("enforce_nonce"):
+            repeated_id = self._nonce_message_id(channel_id, body.get("nonce"), self.sim.now)
+            if repeated_id is not None:
+                repeated = self._payloads.get(repeated_id)
+                if repeated is not None:
+                    return 200, repeated
         if self._crash is not None:
             accepted = self._crash
             self._crash = None

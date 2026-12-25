@@ -18,7 +18,7 @@ import aiohttp
 import pytest
 from yarl import URL
 
-from .clock import DEFAULT_START, Clock, Loop, as_local, real_connect, response
+from .clock import DEFAULT_START, Busy, Clock, Loop, as_local, real_connect, response
 from .discord_api import (
     ADMIN_ROLE_ID,
     ADMIN_USER_ID,
@@ -499,6 +499,7 @@ class Sim:
             with suppress(Exception):
                 task._log_destroy_pending = False  # type: ignore[attr-defined]
         if self._clock is not None:
+            self._clock.busy = Busy()
             for conn in list(self._clock.aio_connections):
                 self._stop_aiosqlite(conn, loop)
             self._clock.aio_connections.clear()
@@ -536,7 +537,10 @@ class Sim:
             return response(session, method, parsed_url, status, data, ctype)
         if parsed_url.host == "www.pepper.pl":
             try:
-                status, data, ctype = await self.site.handle(session, method, parsed_url)
+                timeout_kw = kwargs.get("timeout")
+                status, data, ctype = await self.site.handle(
+                    session, method, parsed_url, timeout_kw
+                )
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 raise
             except Exception as exc:
