@@ -177,9 +177,10 @@ def test_crash_with_unreadable_history_never_loses_the_deal(
     first, second = crash_during_first_send(
         sim, path, accepted, 60, before_boot=block_history(sim, refusal)
     )
-    assert all((first in (1, 2), second == first)), (
+    allowed = (1, 2) if accepted else (1,)
+    assert all((first in allowed, second == first)), (
         f"deal {DEAL_ID} shown {first} times on the {path} path with {refusal} history, "
-        f"then {second} times the next morning, expected 1 or 2 and unchanged"
+        f"then {second} times the next morning, expected {allowed} and unchanged"
     )
 
 
@@ -195,9 +196,9 @@ def test_quick_restart_with_unreadable_history_does_not_repeat(sim: Sim, path: s
     first, second = crash_during_first_send(
         sim, path, True, 1, before_boot=block_history(sim, "forbidden")
     )
-    assert first == 1, (
+    assert (first, second) == (1, 1), (
         f"deal {DEAL_ID} shown {first} times on the {path} path after a quick restart with "
-        f"forbidden history, expected 1 (then {second} times the next morning)"
+        f"forbidden history, then {second} times the next morning, expected 1 and 1"
     )
 
 

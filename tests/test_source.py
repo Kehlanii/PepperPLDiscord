@@ -611,7 +611,7 @@ def test_blocked_page_commands_do_not_ask_again(sim: Sim, command: str) -> None:
     moment = refused[0].at
     assert any(says_blocked_since(message.text, moment) for message in replies), (
         f"{len(replies)} replies after {command!r}, none says blocked since "
-        f"{moment.astimezone(WARSAW):%H:%M}: {[message.text[:100] for message in replies]}"
+        f"{moment.astimezone(WARSAW):%Y-%m-%d %H:%M}: {[message.text[:100] for message in replies]}"
     )
 
 

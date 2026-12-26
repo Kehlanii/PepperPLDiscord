@@ -12,8 +12,9 @@ DEFAULT_USER = 2
 
 
 def says_blocked_since(text: str, moment: datetime.datetime) -> bool:
-    hhmm = moment.astimezone(WARSAW).strftime("%H:%M")
-    return re.search(rf"blocked since[^\n]*\b{hhmm}\b", text, re.I) is not None
+    at = moment.astimezone(WARSAW)
+    day = rf"(?:{at:%Y-%m-%d}|{at.day} {at:%B})"
+    return re.search(rf"blocked since[^\n]*\b{day}\b[^\n]*\b{at:%H:%M}\b", text, re.I) is not None
 
 
 def newcomers(count: int, start: str, *, spacing: float = 1.0) -> list[Deal]:
