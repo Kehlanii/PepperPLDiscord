@@ -31,7 +31,23 @@ _FEED_PREFIX = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _TERMINAL_STATUSES = {"expired", "archived", "deleted"}
-_RSS_START = re.compile(r"<rss(?=[\s/>])")
+_THREAD_ID = re.compile(r"(?<![0-9])([0-9]{5,18})\Z")
+_SLUG = re.compile(r"[A-Za-z0-9_-]+")
+_XML_SPACE = "\ufeff \t\r\n"
+_XML_STRIP = str.maketrans(
+    "",
+    "",
+    "".join(
+        chr(code)
+        for code in (
+            *range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20),
+            0xFFFE, 0xFFFF, *range(0xD800, 0xE000),
+        )
+    ),
+)
+_SURROGATES = str.maketrans("", "", "".join(chr(code) for code in range(0xD800, 0xE000)))
+_BOT_CHECK_TAGS = ("html", "head", "body", "title", "meta", "script", "div")
+_BOT_CHECK_AFTER = (" ", "\t", "\r", "\n", "/", ">")
 
 
 class BotCheck(Exception):
@@ -73,7 +89,7 @@ class _Skipped:
 
 
 def _collapse(text: str) -> str:
-    return " ".join(text.split())
+    return " ".join(text.translate(_SURROGATES).split())
 
 
 def _collapse_or_none(text: str) -> str | None:
@@ -93,12 +109,12 @@ def _thread_id_from_url(raw: str) -> int | None:
         path = urlsplit(raw.strip()).path
     except ValueError:
         return None
-    match = re.search(r"([0-9]+)$", path.rstrip("/"))
+    match = _THREAD_ID.search(path.rstrip("/")[-20:])
     return _coerce_thread_id(match.group(1)) if match else None
 
 
 def _valid_url(raw: str, *, strip_tail: bool) -> str | None:
-    value = raw.strip()
+    value = raw.translate(_SURROGATES).strip()
     if not value or any(char.isspace() for char in value):
         return None
     try:
@@ -145,7 +161,9 @@ def _parse_pub_date(raw: str) -> datetime.datetime | None:
 def _html_text(raw: str) -> str:
     if not raw:
         return ""
-    return _collapse(HTMLParser(raw).text(separator=" ", strip=True))
+    return _collapse(
+        HTMLParser(raw.translate(_SURROGATES)).text(separator=" ", strip=True)
+    )
 
 
 def _feed_description(raw: str) -> str:
@@ -211,23 +229,42 @@ def _read_feed_item(item: ET.Element) -> Deal:
         raise _Skip("unreadable item", thread_id) from None
 
 
-def parse_feed(text: str) -> Parsed:
-    cleaned = text.lstrip()
-    while cleaned.startswith("\ufeff"):
-        cleaned = cleaned[1:].lstrip()
-    lowered = cleaned.lower()
-    if lowered.startswith("<!doctype html") or lowered.startswith("<html"):
-        raise BotCheck("page checks the visitor")
-    body = cleaned
-    if body.startswith("<?xml"):
-        end = body.find("?>")
+def _skip_preamble(text: str) -> str:
+    body = text.lstrip(_XML_SPACE)
+    while True:
+        if body.startswith("<!--"):
+            close, label, start = "-->", "comment", 4
+        elif body.startswith("<?xml"):
+            close, label, start = "?>", "xml declaration", 5
+        elif body.startswith("<?"):
+            close, label, start = "?>", "processing instruction", 2
+        else:
+            return body
+        end = body.find(close, start)
         if end == -1:
-            raise Unreadable("unfinished xml declaration")
-        body = body[end + 2 :].lstrip()
-    if _RSS_START.match(body) is None:
+            raise Unreadable(f"unfinished {label}")
+        body = body[end + len(close) :].lstrip(_XML_SPACE)
+
+
+def _bot_check_tag(head: str) -> bool:
+    if not head.startswith("<"):
+        return False
+    rest = head[1:]
+    return any(
+        rest.startswith(tag) and rest[len(tag) : len(tag) + 1] in _BOT_CHECK_AFTER
+        for tag in _BOT_CHECK_TAGS
+    )
+
+
+def parse_feed(text: str) -> Parsed:
+    body = _skip_preamble(text)
+    head = body[:16].lower()
+    if head.startswith("<!doctype html") or _bot_check_tag(head):
+        raise BotCheck("page checks the visitor")
+    if not body.startswith("<rss"):
         raise Unreadable("feed does not start with rss")
     try:
-        root = ET.fromstring(cleaned)  # noqa: S314
+        root = ET.fromstring(body.translate(_XML_STRIP))  # noqa: S314
     except ET.ParseError as exc:
         raise Unreadable(f"feed is not valid XML: {exc}") from None
     items = list(root.iter("item"))
@@ -235,19 +272,19 @@ def parse_feed(text: str) -> Parsed:
         raise Unreadable("feed has no items")
     deals: list[Deal] = []
     skipped = _Skipped()
-    seen: set[int] = set()
+    seen: dict[int, str] = {}
     for item in items:
         try:
             deal = _read_feed_item(item)
         except _Skip as exc:
             skipped.add(exc.reason, exc.thread_id)
             continue
-        except Exception:
-            skipped.add("unreadable item")
+        previous = seen.get(deal.thread_id)
+        if previous is not None:
+            if previous != deal.link:
+                skipped.add("duplicate id", deal.thread_id)
             continue
-        if deal.thread_id in seen:
-            continue
-        seen.add(deal.thread_id)
+        seen[deal.thread_id] = deal.link
         deals.append(deal)
     skipped.check(len(items))
     return Parsed(deals, skipped.items)
@@ -264,8 +301,8 @@ def _coerce_thread_id(value: Any) -> int | None:
 
 def _page_link(thread: dict[str, Any], thread_id: int) -> str | None:
     slug = thread.get("titleSlug")
-    if isinstance(slug, str) and slug.strip():
-        return f"{Config.BASE_URL}/promocje/{slug.strip()}-{thread_id}"
+    if isinstance(slug, str) and _SLUG.fullmatch(slug):
+        return f"{Config.BASE_URL}/promocje/{slug}-{thread_id}"
     shareable = thread.get("shareableLink")
     if isinstance(shareable, str):
         return _valid_url(shareable, strip_tail=False)
@@ -342,7 +379,7 @@ def _page_price(value: Any, *, zero_is_none: bool = False) -> float | None:
 def _optional_text(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
-    text = value.strip()
+    text = value.translate(_SURROGATES).strip()
     return text or None
 
 
@@ -363,7 +400,7 @@ def _page_picture(thread: dict[str, Any]) -> str | None:
     return (
         f"https://static.pepper.pl/{path_text}/{name_text}"
         f"/re/600x600/qt/80/{name_text}.{ext}"
-    )
+    ).translate(_SURROGATES)
 
 
 def _read_page_thread(thread: dict[str, Any]) -> Deal:
@@ -442,7 +479,7 @@ def parse_page(html: str) -> Parsed:
         raise BotCheck("page checks the visitor")
     deals: list[Deal] = []
     skipped = _Skipped()
-    seen: set[int] = set()
+    seen: dict[int, str] = {}
     total = 0
     broken = False
     unknown: list[str] = []
@@ -479,12 +516,12 @@ def parse_page(html: str) -> Parsed:
             except _Skip as exc:
                 skipped.add(exc.reason, exc.thread_id)
                 continue
-            except Exception:
-                skipped.add("unreadable item")
+            previous = seen.get(deal.thread_id)
+            if previous is not None:
+                if previous != deal.link:
+                    skipped.add("duplicate id", deal.thread_id)
                 continue
-            if deal.thread_id in seen:
-                continue
-            seen.add(deal.thread_id)
+            seen[deal.thread_id] = deal.link
             deals.append(deal)
             continue
         if name not in EMPTY_PAGE and name not in unknown:

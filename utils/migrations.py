@@ -77,6 +77,16 @@ async def _apply(conn: aiosqlite.Connection, path: Path, version: int) -> None:
         if conn.in_transaction:
             await conn.rollback()
         raise
+    if conn.in_transaction:
+        await conn.rollback()
+        raise RuntimeError(f"migration {path.name} left a transaction open")
+    async with conn.execute("PRAGMA user_version") as cur:
+        row = await cur.fetchone()
+    current = int(row[0]) if row else 0
+    if current != version:
+        raise RuntimeError(
+            f"migration {path.name} left user_version at {current}, expected {version}"
+        )
 
 
 async def _backup(conn: aiosqlite.Connection, db_path: str, version: int) -> None:

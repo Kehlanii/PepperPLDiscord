@@ -6,7 +6,9 @@ import email.utils
 import sys
 from typing import Any, cast
 
+import aiohttp
 import pytest
+from aiohttp.helpers import sentinel
 from support.clock import local
 from support.pepper import Deal
 from support.sim import Sim
@@ -92,7 +94,7 @@ def test_kept_deals_survive_a_restart(sim: Sim) -> None:
 def test_edited_deal_moved_to_vouchers_stays_one_deal(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
     sim.run_until(f"{DAY} 10:01")
-    changed = Deal(7903, "Kupon testowy", published=f"{DAY} 09:50")
+    changed = Deal(1400001, "Kupon testowy", published=f"{DAY} 09:50")
     sim.site.add(changed)
     sim.call(lambda bot: bot.source.new_deals())
     changed.title = "Nowy kupon testowy"
@@ -357,7 +359,7 @@ def test_poll_that_comes_early_waits_for_next_attempt(sim: Sim) -> None:
     )
 
 
-def test_two_concurrent_reads_share_one_request(sim: Sim) -> None:
+def test_two_reads_of_a_refusing_feed_make_one_request(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
     sim.run_until(f"{DAY} 10:05")
     sim.site.fail(403, "/rss")
@@ -472,4 +474,172 @@ def test_blocked_feed_that_answers_again_is_readable(sim: Sim) -> None:
     )
     assert feed.since == feed.last_read, (
         f"since {feed.since} differs from last_read {feed.last_read}"
+    )
+
+
+def answer_feed(sim: Sim, status: int, body: bytes, headers: dict[str, str]) -> None:
+    original = sim.site.handle
+
+    async def handle(
+        session: Any, method: str, url: Any, timeout: Any = sentinel
+    ) -> tuple[int, bytes, dict[str, str]]:
+        if url.path == "/rss/wszystkie":
+            return status, body, headers
+        result: tuple[int, bytes, dict[str, str]] = await original(session, method, url, timeout)
+        return result
+
+    sim.monkeypatch.setattr(sim.site, "handle", handle)
+
+
+def break_body_read(sim: Sim) -> None:
+    original = aiohttp.ClientResponse.read
+
+    async def read(self: aiohttp.ClientResponse) -> bytes:
+        if self.url.path.startswith("/rss"):
+            raise aiohttp.ClientPayloadError("body cannot be read")
+        result: bytes = await original(self)
+        return result
+
+    sim.monkeypatch.setattr(aiohttp.ClientResponse, "read", read)
+
+
+def test_refusal_with_an_unreadable_body_is_blocked(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    break_body_read(sim)
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert (feed.state, feed.failures) == ("blocked", 1), f"feed status {feed}"
+
+
+def test_feed_with_an_unreadable_body_is_down(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    break_body_read(sim)
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert (feed.state, feed.failures) == ("down", 1), f"feed status {feed}"
+
+
+def test_overflowing_retry_after_date_is_ignored(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    answer_feed(
+        sim,
+        429,
+        b"",
+        {
+            "Content-Type": "text/html",
+            "Retry-After": "Fri, 25 Dec 2026 14:40:24 +999999999999999",
+        },
+    )
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert (feed.state, feed.failures) == ("blocked", 1), f"feed status {feed}"
+    assert feed.next_attempt is not None, f"next_attempt is None: {feed}"
+    assert local(f"{DAY} 11:15") <= feed.next_attempt < local(f"{DAY} 11:16"), (
+        f"next_attempt {feed.next_attempt} is not the one hour pacing step"
+    )
+
+
+def test_unparseable_redirect_location_is_blocked(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    answer_feed(sim, 301, b"", {"Location": "https://[bad"})
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert (feed.state, feed.failures) == ("blocked", 1), f"feed status {feed}"
+
+
+def test_redirect_with_an_impossible_port_is_down(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    answer_feed(
+        sim, 301, b"", {"Location": "https://www.pepper.pl:99999999999999/rss/wszystkie"}
+    )
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert (feed.state, feed.failures) == ("down", 1), f"feed status {feed}"
+
+
+def test_parser_crash_is_unreadable_and_leaves_a_state_row(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    source_module = sys.modules["utils.source"]
+    unavailable = cast(Any, source_module).SourceUnavailable
+
+    def crash(text: str) -> Any:
+        raise RuntimeError("parser gave up")
+
+    sim.monkeypatch.setattr(source_module, "parse_feed", crash)
+    with pytest.raises(unavailable):
+        sim.call(lambda bot: bot.source.new_deals())
+    feed = feed_status(sim)
+    errors = [record.getMessage() for record in sim.logged("ERROR", since=f"{DAY} 10:05")]
+    assert feed.state == "unreadable", f"feed state {feed.state!r}"
+    assert any("RuntimeError" in message for message in errors), (
+        f"no ERROR names the parser error type: {errors}"
+    )
+
+
+def test_bot_check_200_honours_retry_after(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    answer_feed(
+        sim,
+        200,
+        b"<!DOCTYPE html><html><body>checking</body></html>",
+        {"Content-Type": "text/html", "Retry-After": "7200"},
+    )
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert feed.state == "blocked", f"feed state {feed.state!r}"
+    assert feed.next_attempt is not None, f"next_attempt is None: {feed}"
+    assert local(f"{DAY} 12:15") <= feed.next_attempt < local(f"{DAY} 12:16"), (
+        f"next_attempt {feed.next_attempt} does not honour Retry-After 7200"
+    )
+
+
+def test_redirect_elsewhere_honours_retry_after(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    answer_feed(
+        sim,
+        301,
+        b"",
+        {"Location": "https://example.com/", "Retry-After": "7200"},
+    )
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert feed.state == "blocked", f"feed state {feed.state!r}"
+    assert feed.next_attempt is not None, f"next_attempt is None: {feed}"
+    assert local(f"{DAY} 12:15") <= feed.next_attempt < local(f"{DAY} 12:16"), (
+        f"next_attempt {feed.next_attempt} does not honour Retry-After 7200"
+    )
+
+
+def test_future_posted_date_is_stored_as_the_poll_time(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    ahead = email.utils.format_datetime(
+        local(f"{DAY} 12:00").astimezone(datetime.timezone.utc)
+    )
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:55")
+
+    def stamp_future(item: dict[str, Any]) -> dict[str, Any]:
+        if item.get("guid") == deal.url:
+            item["pubDate"] = ahead
+        return item
+
+    sim.site.feed_filters.append(stamp_future)
+    sim.site.add(deal)
+    sim.run_until(f"{DAY} 10:16")
+    rows = sim.sql("SELECT posted_at FROM feed_deals WHERE thread_id = ?", deal.id)
+    assert len(rows) == 1, f"deal {deal.id} left {len(rows)} rows in feed_deals"
+    stored = datetime.datetime.fromtimestamp(float(rows[0][0]), tz=datetime.timezone.utc)
+    early = local(f"{DAY} 10:15").astimezone(datetime.timezone.utc)
+    late = local(f"{DAY} 10:16").astimezone(datetime.timezone.utc)
+    assert early <= stored <= late, (
+        f"posted_at stored as {stored}, expected the poll time between {early} and {late}"
     )

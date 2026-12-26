@@ -148,12 +148,12 @@ def _retry_after(header: str | None, at: float) -> float:
     except ValueError:
         try:
             moment = email.utils.parsedate_to_datetime(text)
-        except (TypeError, ValueError):
+            if moment is None:
+                return 0.0
+            moment = moment.replace(tzinfo=moment.tzinfo or datetime.timezone.utc)
+            return max(0.0, min(moment.timestamp() - at, _MAX_RETRY_AFTER))
+        except (TypeError, ValueError, OverflowError):
             return 0.0
-        if moment is None:
-            return 0.0
-        moment = moment.replace(tzinfo=moment.tzinfo or datetime.timezone.utc)
-        return max(0.0, min(moment.timestamp() - at, _MAX_RETRY_AFTER))
     if not math.isfinite(seconds) or seconds < 0:
         return 0.0
     return min(seconds, _MAX_RETRY_AFTER)
@@ -213,11 +213,10 @@ def _report(source: _Source, old: _Row | None, row: _Row, answer: _Answer) -> No
         logger.warning("%s down: %s", name, answer.reason)
 
 
-def _judge(reply: _Reply, at: float) -> _Answer | None:
+def _judge(reply: _Reply, at: float, retry_after: float) -> _Answer | None:
     """The answer when status and headers settle it; None to read the body or a redirect."""
     headers = reply.headers
     location = headers.get("Location")
-    retry_after = _retry_after(headers.get("Retry-After"), at)
     if (headers.get("cf-mitigated") or "").strip().lower() == "challenge":
         return _Answer("blocked", reply.sent_at, at, "bot check", retry_after)
     if reply.status in _BLOCKED_STATUSES:
@@ -227,13 +226,15 @@ def _judge(reply: _Reply, at: float) -> _Answer | None:
     return _Answer("down", reply.sent_at, at, f"HTTP {reply.status}")
 
 
-def _parse_answer(parse: _Parser, reply: _Reply, at: float) -> _Answer:
+def _parse_answer(parse: _Parser, reply: _Reply, at: float, retry_after: float) -> _Answer:
     try:
         parsed = parse(reply.body)
     except BotCheck:
-        return _Answer("blocked", reply.sent_at, at, "bot check")
+        return _Answer("blocked", reply.sent_at, at, "bot check", retry_after)
     except Unreadable as exc:
         return _Answer("unreadable", reply.sent_at, at, str(exc))
+    except Exception as exc:
+        return _Answer("unreadable", reply.sent_at, at, f"{type(exc).__name__}: {exc}")
     return _Answer("ok", reply.sent_at, at, parsed=parsed)
 
 
@@ -324,30 +325,42 @@ class PepperSource:
 
     async def _fetch(self, url: str, parse: _Parser) -> _Answer:
         base_host = urlsplit(Config.BASE_URL).hostname
+        reply: _Reply | None = None
+        at = _now().timestamp()
         for _ in range(_MAX_REDIRECTS + 1):
             try:
                 reply = await self._get(url)
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, LookupError) as exc:
                 at = _now().timestamp()
                 return _Answer("down", at, at, _error_reason(exc))
             at = _now().timestamp()
-            answer = _judge(reply, at)
+            retry_after = _retry_after(reply.headers.get("Retry-After"), at)
+            answer = _judge(reply, at, retry_after)
             if answer is not None:
                 return answer
             if reply.status == 200:
-                return _parse_answer(parse, reply, at)
-            target = urljoin(url, reply.headers.get("Location") or "")
-            if urlsplit(target).hostname != base_host:
-                return _Answer("blocked", reply.sent_at, at, "redirect elsewhere")
+                return _parse_answer(parse, reply, at, retry_after)
+            try:
+                target = urljoin(url, reply.headers.get("Location") or "")
+                host = urlsplit(target).hostname
+            except ValueError:
+                return _Answer("blocked", reply.sent_at, at, "redirect elsewhere", retry_after)
+            if host != base_host:
+                return _Answer("blocked", reply.sent_at, at, "redirect elsewhere", retry_after)
             url = target
+        assert reply is not None
         return _Answer("down", reply.sent_at, at, f"HTTP {reply.status} too many redirects")
 
     async def _get(self, url: str) -> _Reply:
         async with self.gate.turn():
             sent_at = _now().timestamp()
             async with self.session.get(url, headers=HEADERS, allow_redirects=False) as response:
-                body = await response.text(errors="replace")
-                return _Reply(response.status, response.headers, body, sent_at)
+                status = response.status
+                headers = response.headers
+                body = ""
+                if status == 200:
+                    body = (await response.read()).decode("utf-8", errors="replace")
+                return _Reply(status, headers, body, sent_at)
 
     async def _read_row(self, key: str) -> _Row | None:
         async with self.db.conn.execute(
@@ -404,7 +417,8 @@ class PepperSource:
                    seen_at = excluded.seen_at""",
             [
                 (
-                    deal.thread_id, deal.title, deal.link, deal.posted_at.timestamp(),
+                    deal.thread_id, deal.title, deal.link,
+                    min(deal.posted_at.timestamp(), sent_stamp),
                     deal.price, deal.merchant, deal.description, deal.picture,
                     deal.category, sent_stamp,
                 )

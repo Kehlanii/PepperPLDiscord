@@ -11,6 +11,7 @@ from typing import Any
 import aiosqlite
 import pytest
 
+import utils.db as db_module
 from utils.db import Database
 from utils.migrations import FOLDER, MIGRATIONS, Migration, migrate
 
@@ -403,3 +404,108 @@ def test_newer_database_is_left_alone(
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert len(warnings) == 1, f"warnings were {[w.getMessage() for w in warnings]}"
     assert "newer" in warnings[0].getMessage(), f"warning said {warnings[0].getMessage()}"
+
+
+def test_migration_with_an_unclosed_comment_is_rejected(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(folder, "001_kept.sql", "CREATE TABLE kept (id INTEGER PRIMARY KEY);\n")
+    write_migration(
+        folder,
+        "002_open.sql",
+        "/* never closed\nCREATE TABLE lost (id INTEGER PRIMARY KEY);\n",
+    )
+    migrations = (Migration(1, "001_kept.sql"), Migration(2, "002_open.sql"))
+    path = tmp_path / "pepperbot.db"
+
+    async def scenario() -> tuple[str, bool]:
+        conn = await aiosqlite.connect(str(path))
+        try:
+            with pytest.raises(RuntimeError) as caught:
+                await migrate(conn, str(path), migrations, folder)
+            return str(caught.value), conn.in_transaction
+        finally:
+            await conn.close()
+
+    message, in_transaction = asyncio.run(scenario())
+    assert "002_open.sql" in message, f"error message was {message!r}"
+    assert not in_transaction, "the connection stayed in a transaction"
+    assert user_version(path) == 1, f"user_version was {user_version(path)}"
+    tables = table_names(path)
+    assert tables == {"kept"}, f"tables were {sorted(tables)}"
+
+
+def test_migration_that_leaves_the_version_behind_is_rejected(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(folder, "001_kept.sql", "CREATE TABLE kept (id INTEGER PRIMARY KEY);\n")
+    write_migration(
+        folder,
+        "002_version.sql",
+        "CREATE TABLE half (id INTEGER PRIMARY KEY);\nCOMMIT;\n/* never closed\n",
+    )
+    migrations = (Migration(1, "001_kept.sql"), Migration(2, "002_version.sql"))
+    path = tmp_path / "pepperbot.db"
+
+    async def scenario() -> str:
+        conn = await aiosqlite.connect(str(path))
+        try:
+            with pytest.raises(RuntimeError) as caught:
+                await migrate(conn, str(path), migrations, folder)
+            return str(caught.value)
+        finally:
+            await conn.close()
+
+    message = asyncio.run(scenario())
+    assert "002_version.sql" in message, f"error message was {message!r}"
+    assert user_version(path) == 1, f"user_version was {user_version(path)}"
+
+
+def test_rebuilding_a_parent_table_keeps_child_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(
+        folder,
+        "001_parents.sql",
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n"
+        "CREATE TABLE children (id INTEGER PRIMARY KEY,"
+        " parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE);\n",
+    )
+    write_migration(
+        folder,
+        "002_rebuild.sql",
+        "CREATE TABLE parents_new (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n"
+        "INSERT INTO parents_new (id, name) SELECT id, name FROM parents;\n"
+        "DROP TABLE parents;\n"
+        "ALTER TABLE parents_new RENAME TO parents;\n",
+    )
+    migrations = (Migration(1, "001_parents.sql"), Migration(2, "002_rebuild.sql"))
+    path = tmp_path / "pepperbot.db"
+    asyncio.run(run_migrations(path, migrations[:1], folder))
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("INSERT INTO parents (id, name) VALUES (1, 'a')")
+        conn.execute("INSERT INTO children (id, parent_id) VALUES (1, 1)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    async def custom_migrate(conn: aiosqlite.Connection, db_path: str) -> None:
+        await migrate(conn, db_path, migrations, folder)
+
+    monkeypatch.setattr(db_module, "migrate", custom_migrate)
+
+    async def scenario() -> tuple[list[tuple[Any, ...]], int]:
+        database = Database(str(path))
+        await database.init()
+        try:
+            async with database.conn.execute("SELECT id, parent_id FROM children") as cur:
+                children = [tuple(row) for row in await cur.fetchall()]
+            async with database.conn.execute("PRAGMA foreign_keys") as cur:
+                row = await cur.fetchone()
+        finally:
+            await database.close()
+        return children, int(row[0]) if row else 0
+
+    children, foreign_keys = asyncio.run(scenario())
+    assert children == [(1, 1)], f"child rows after rebuilding parents: {children}"
+    assert foreign_keys == 1, f"PRAGMA foreign_keys after init was {foreign_keys}"

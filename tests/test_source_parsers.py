@@ -3,12 +3,14 @@ from __future__ import annotations
 import datetime
 import html
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import utils.source_parsers as source_parsers
 from utils.config import Config
 from utils.deal import Deal
 from utils.source_parsers import BotCheck, Parsed, Unreadable, parse_feed, parse_page
@@ -353,3 +355,179 @@ def test_feed_duplicate_thread_id_keeps_first() -> None:
     parsed = parse_feed(text)
     assert (len(parsed.deals), parsed.skipped) == (1, []), f"parsed {parsed!r}"
     assert parsed.deals[0].title == "Pierwsza", f"kept title {parsed.deals[0].title!r}"
+
+
+def test_feed_skips_comments_declaration_and_instructions() -> None:
+    prefix = (
+        '\ufeff \n<!-- podglad -->\n'
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<?pepper note?>\n"
+    )
+    deal = only_deal(parse_feed(prefix + rss(feed_item("1400001"))))
+    assert deal.thread_id == 1400001, f"deal parsed as {deal!r}"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "snippet"),
+    [
+        ('<?xml version="1.0"', "xml declaration"),
+        ("<!-- podglad", "comment"),
+        ("<?pepper note", "processing instruction"),
+    ],
+)
+def test_feed_unfinished_preamble_is_unreadable(prefix: str, snippet: str) -> None:
+    message = unreadable_message(parse_feed, prefix)
+    assert snippet in message, f"message {message!r}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<div>checking</div>",
+        "<DIV class=x>",
+        "<head>",
+        "<body>",
+        "<title>Just a moment...</title>",
+        "<meta charset=x>",
+        "<script></script>",
+        "<!-- podglad --><div>checking</div>",
+    ],
+)
+def test_feed_leading_page_tag_is_a_bot_check(text: str) -> None:
+    with pytest.raises(BotCheck):
+        parse_feed(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "plain text",
+        "<feed><item/></feed>",
+        "<!DOCTYPE rss [<!ENTITY a 'b'>]><rss></rss>",
+    ],
+)
+def test_feed_other_start_is_unreadable(text: str) -> None:
+    with pytest.raises(Unreadable):
+        parse_feed(text)
+
+
+def test_feed_forbidden_xml_characters_are_removed() -> None:
+    title = "Ku\x00\x07\x08\x0b\x0c\x1f\ufffe\uffffbek"
+    deal = only_deal(parse_feed(rss(feed_item("1400001", title=title))))
+    assert deal.title == "Kubek", f"title parsed as {deal.title!r}"
+
+
+def test_feed_surrogates_are_removed_before_parsing() -> None:
+    deal = only_deal(parse_feed(rss(feed_item("1400001", title="Ku\ud800bek\udfff"))))
+    assert deal.title == "Kubek", f"title parsed as {deal.title!r}"
+
+
+@pytest.mark.parametrize(
+    ("link", "expected"),
+    [
+        ("https://www.pepper.pl/promocje/deal-12345", 12345),
+        ("https://www.pepper.pl/promocje/deal-123456789012345678", 123456789012345678),
+        ("https://www.pepper.pl/promocje/deal-1234", None),
+        ("https://www.pepper.pl/kalendarz-2026", None),
+        ("https://www.pepper.pl/promocje/deal-1234567890123456789", None),
+    ],
+)
+def test_feed_thread_id_from_link(link: str, expected: int | None) -> None:
+    parsed = parse_feed(rss(feed_item("1400001"), feed_item(None, guid=None, link=link)))
+    if expected is None:
+        assert_skipped(parsed, "no thread id")
+        return
+    ids = sorted(deal.thread_id for deal in parsed.deals)
+    assert ids == sorted([1400001, expected]), f"thread ids {ids} for link {link!r}"
+
+
+def test_feed_thread_id_from_a_huge_digit_run_is_fast() -> None:
+    link = "https://www.pepper.pl/promocje/deal-" + "1" * 200000 + "x"
+    started = time.monotonic()
+    parsed = parse_feed(rss(feed_item("1400001"), feed_item(None, guid=None, link=link)))
+    elapsed = time.monotonic() - started
+    assert_skipped(parsed, "no thread id")
+    assert elapsed < 1.0, f"parsing a link with 200000 digits took {elapsed:.2f} s"
+
+
+def test_page_thread_id_has_no_minimum_length() -> None:
+    deal = only_deal(parse_page(deals_page(thread("79"))))
+    expected = (79, f"{Config.BASE_URL}/promocje/kubek-79")
+    assert (deal.thread_id, deal.link) == expected, f"deal parsed as {deal!r}"
+
+
+def test_feed_duplicate_id_with_a_new_link_is_left_out() -> None:
+    second_link = "https://www.pepper.pl/promocje/inna-nazwa-1400001"
+    text = rss(
+        feed_item("1400001", title="Pierwsza"),
+        feed_item("1400001", title="Druga", link=second_link),
+    )
+    parsed = parse_feed(text)
+    expected = (1, ["1400001: duplicate id"])
+    assert (len(parsed.deals), parsed.skipped) == expected, f"parsed {parsed!r}"
+
+
+def test_page_duplicate_id_with_a_new_link_is_left_out() -> None:
+    text = deals_page(thread("1400001"), thread("1400001", titleSlug="inna-nazwa"))
+    parsed = parse_page(text)
+    expected = (1, ["1400001: duplicate id"])
+    assert (len(parsed.deals), parsed.skipped) == expected, f"parsed {parsed!r}"
+
+
+def test_page_duplicate_id_with_the_same_link_is_ignored() -> None:
+    text = deals_page(thread("1400001"), thread("1400001", title="Inny tytul"))
+    parsed = parse_page(text)
+    assert (len(parsed.deals), parsed.skipped) == (1, []), f"parsed {parsed!r}"
+
+
+@pytest.mark.parametrize(
+    "slug",
+    ["kubek 2027", "kubek/2027", "kubek?", "kubek.2027", " kubek", ""],
+)
+def test_page_bad_title_slug_uses_the_shareable_link(slug: str) -> None:
+    deal = only_deal(parse_page(deals_page(thread("1400001", titleSlug=slug))))
+    expected = "https://www.pepper.pl/share-deal/1400001"
+    assert deal.link == expected, f"link parsed as {deal.link!r}"
+
+
+def test_page_texts_lose_lone_surrogates() -> None:
+    data = thread(
+        "1400001",
+        title="Ku\ud800bek",
+        voucherCode="kod\udc00",
+        merchant={"merchantName": "x\ud800-kom"},
+        mainGroup={"threadGroupName": "Elektronika\udfff"},
+        listCardDescription="<p>Opis\ud800</p>",
+    )
+    deal = only_deal(parse_page(deals_page(data)))
+    assert deal.title == "Kubek", f"title {deal.title!r}"
+    assert deal.merchant == "x-kom", f"merchant {deal.merchant!r}"
+    assert deal.category == "Elektronika", f"category {deal.category!r}"
+    assert deal.description == "Opis", f"description {deal.description!r}"
+    assert deal.voucher_code == "kod", f"voucher code {deal.voucher_code!r}"
+
+
+def test_feed_unexpected_item_error_keeps_the_thread_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(value: str) -> float | None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(source_parsers, "parse_price", boom)
+    parsed = parse_feed(rss(feed_item("1400001"), feed_item("1400002", price="5zł")))
+    expected = (1, ["1400002: unreadable item"])
+    assert (len(parsed.deals), parsed.skipped) == expected, f"parsed {parsed!r}"
+
+
+def test_page_unexpected_thread_error_keeps_the_thread_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(thread: dict[str, Any]) -> str | None:
+        if thread.get("threadId") == "1400002":
+            raise RuntimeError("boom")
+        return None
+
+    monkeypatch.setattr(source_parsers, "_page_picture", boom)
+    parsed = parse_page(deals_page(thread("1400001"), thread("1400002")))
+    expected = (1, ["1400002: unreadable item"])
+    assert (len(parsed.deals), parsed.skipped) == expected, f"parsed {parsed!r}"
