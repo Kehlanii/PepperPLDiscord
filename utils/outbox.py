@@ -371,7 +371,8 @@ class Outbox:
             except discord.HTTPException as exc:
                 reason = _reason(exc)
                 if exc.status >= 500:
-                    await self._note_unknown(recipient, ids, nonce, reason)
+                    self._count_failure(nonce)
+                    await self._note_unknown(recipient, ids, reason)
                     return await self._result(
                         recipient, sent, reason, _unknown_channel(exc)
                     )
@@ -390,9 +391,15 @@ class Outbox:
                 return await self._stop(
                     recipient, reason, _unknown_channel(exc), sent=sent
                 )
+            except discord.RateLimited as exc:
+                # not the batch's fault, but an earlier attempt may have arrived
+                reason = _reason(exc)
+                await self._note_unknown(recipient, ids, reason)
+                return await self._result(recipient, sent, reason, False)
             except Exception as exc:
                 reason = _reason(exc)
-                await self._note_unknown(recipient, ids, nonce, reason)
+                self._count_failure(nonce)
+                await self._note_unknown(recipient, ids, reason)
                 return await self._result(recipient, sent, reason, False)
             await self._mark_sent(recipient, ids, nonce, message.id)
             sent += len(ids)
@@ -686,10 +693,10 @@ class Outbox:
             )
             return cur.rowcount > 0
 
-    async def _note_unknown(
-        self, recipient: Recipient, ids: list[int], nonce: str, reason: str
-    ) -> None:
+    def _count_failure(self, nonce: str) -> None:
         self._failures[nonce] = self._failures.get(nonce, 0) + 1
+
+    async def _note_unknown(self, recipient: Recipient, ids: list[int], reason: str) -> None:
         logger.warning(
             "%s: outcome is unknown for deal(s) %s: %s",
             recipient.key,

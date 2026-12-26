@@ -1297,3 +1297,40 @@ def test_long_rate_limit_is_tried_again(sim: Sim, limited: list[str], left: str)
     assert flush(sim, recipient).sent == 1
     got = delivered_messages(sim, 1400001, user=USER)
     assert len(got) == 1, f"the deal arrived {len(got)} times, expected 1"
+
+
+@pytest.mark.parametrize("kind", ["digest", "person"])
+def test_repeated_rate_limits_leave_one_message(sim: Sim, kind: str) -> None:
+    sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
+    is_digest = kind == "digest"
+    recipient = digest(sim, "category:1", CHANNEL) if is_digest else person(sim, USER)
+    target: dict[str, Any] = {"channel": CHANNEL} if is_digest else {"user": USER}
+    ids = [1400001 + index for index in range(10)]
+    offer(sim, recipient, [make_deal(sim, thread_id) for thread_id in ids])
+    original = sim.bot.http.send_message
+    hits: list[datetime.datetime] = []
+
+    def send_message(*args: Any, **kwargs: Any) -> Any:
+        if len(hits) < 5:
+            hits.append(sim.now)
+            raise discord.RateLimited(1800)
+        return original(*args, **kwargs)
+
+    sim.monkeypatch.setattr(sim.bot.http, "send_message", send_message)
+    for number in range(1, 6):
+        mark = len(sim.logs)
+        result = flush(sim, recipient)
+        assert len(hits) == number, f"{len(hits)} sends after {number} flushes"
+        assert (result.sent, result.waiting) == (0, 10), f"flush {number} gave {result}"
+        stored = {(row[1], row[5]) for row in rows(sim, recipient.key)}
+        assert stored == {("sending", result.reason)}, f"rows were {stored}"
+        assert "RateLimited" in result.reason, f"the reason was {result.reason!r}"
+        logged = [record.getMessage() for record in sim.logged("WARNING", since=mark)]
+        assert len(logged) == 1, f"flush {number} logged {logged}, expected one WARNING"
+        sim.run_for(minutes=15)
+    result = flush(sim, recipient)
+    assert (result.sent, result.waiting) == (10, 0), f"the last flush gave {result}"
+    check_once(sim, ids, **target)
+    messages = {message.id for i in ids for message in delivered_messages(sim, i, **target)}
+    assert len(messages) == 1, f"the deals came in {len(messages)} messages, expected 1"

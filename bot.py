@@ -38,8 +38,6 @@ class PepperBot(commands.Bot):
             command_prefix="!",
             intents=intents,
             help_command=None,
-            # a longer wait for one channel would hold up every other digest
-            max_ratelimit_timeout=60.0,
         )
         self.session: aiohttp.ClientSession | None = None
         self.db = Database()
@@ -49,6 +47,8 @@ class PepperBot(commands.Bot):
         self.digests: Digests | None = None
 
     async def setup_hook(self) -> None:
+        # a longer wait for one channel would hold up every other digest
+        self.http.max_ratelimit_timeout = 60.0
         connector = aiohttp.TCPConnector(
             limit=50,
             limit_per_host=10,
@@ -75,8 +75,13 @@ class PepperBot(commands.Bot):
             except Exception as e:
                 logger.error("Failed to load %s: %s", cog, e, exc_info=True)
 
-        synced = await self.tree.sync()
-        logger.info("Synced %d command(s)", len(synced))
+        try:
+            synced = await self.tree.sync()
+            logger.info("Synced %d command(s)", len(synced))
+        except Exception as e:
+            logger.error(
+                "Slash commands not synced: %s: %s", type(e).__name__, e, exc_info=True,
+            )
 
     async def close(self) -> None:
         if self.session:

@@ -138,7 +138,9 @@ class _Try:
                 sent=int(data["sent"]),
                 reason=data["reason"],
             )
-        except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+        except (
+            KeyError, TypeError, ValueError, OverflowError, OSError, RecursionError,
+        ) as exc:
             raise ValueError(f"{type(exc).__name__}: {exc}") from exc
 
     def dumps(self) -> str:
@@ -163,6 +165,7 @@ class Digests:
         self.timetable = Timetable(db)
         self._tries: dict[str, _Try] = {}
         self._broken: set[str] = set()
+        self._stuck: set[str] = set()
 
     async def start(self) -> None:
         digests = await self._active()
@@ -181,7 +184,8 @@ class Digests:
             digests = await self._active()
             now = _now()
             runs = await self.timetable.due([item.entry for item in digests.values()], now)
-            tries = {run.name: await self._current_try(run, digests[run.name]) for run in runs}
+            tries = await self._current_tries(runs, digests, now)
+            runs = [run for run in runs if run.name in tries]
             picked = self._pick(runs, tries, digests, now)
             if picked is None:
                 return
@@ -258,8 +262,24 @@ class Digests:
             return None
         return min(ranked, key=lambda item: item[:3])[3]
 
-    async def _current_try(self, run: Run, item: Digest) -> _Try:
-        known = self._tries.get(run.name) or self._stored_try(run, item)
+    async def _current_tries(
+        self, runs: list[Run], digests: dict[str, Digest], now: datetime.datetime
+    ) -> dict[str, _Try]:
+        tries: dict[str, _Try] = {}
+        for run in runs:
+            item = digests[run.name]
+            try:
+                tries[run.name] = await self._current_try(run, item, now)
+            except Exception as e:
+                if run.name not in self._stuck:
+                    self._stuck.add(run.name)
+                    logger.error("%s (%s) skipped: %s", item.key, item.slug, e, exc_info=True)
+            else:
+                self._stuck.discard(run.name)
+        return tries
+
+    async def _current_try(self, run: Run, item: Digest, now: datetime.datetime) -> _Try:
+        known = self._tries.get(run.name) or self._stored_try(run, item, now)
         if known is not None and known.planned == run.planned:
             self._tries[run.name] = known
             return known
@@ -270,14 +290,18 @@ class Digests:
             await self._save(run, item, attempt)
         return attempt
 
-    def _stored_try(self, run: Run, item: Digest) -> _Try | None:
+    def _stored_try(self, run: Run, item: Digest, now: datetime.datetime) -> _Try | None:
         if run.progress is None:
             return None
         try:
-            return _Try.loads(run.progress)
+            stored = _Try.loads(run.progress)
         except ValueError as exc:
             logger.warning("%s (%s): unreadable progress ignored: %s", item.key, item.slug, exc)
             return None
+        # the clock was set back or the value is damaged
+        if stored.next_try is not None and stored.next_try > now + RETRY_AFTER:
+            stored.next_try = None
+        return stored
 
     def _report_undone(self, run: Run, item: Digest, last: _Try | None) -> None:
         first = run.first

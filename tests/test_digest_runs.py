@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import logging
 from typing import Any
 
+import aiohttp
 import discord
 import pytest
 from support.clock import WARSAW, local, real_connect
@@ -394,3 +396,137 @@ def test_long_rate_limit_neither_loses_nor_doubles_a_deal(sim: Sim) -> None:
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
     assert next_run(sim) == f"{NEXT_DAY} 09:00", f"the next run is {next_run(sim)}"
+
+
+@pytest.mark.parametrize("damage", ["nested", "far_next_try"])
+def test_damaged_progress_delays_no_digest(sim: Sim, damage: str) -> None:
+    target = start(sim)
+    lamp = deal(2, slug=OTHER)
+    sim.site.add(lamp)
+    add_schedule(sim, f"{OTHER} daily 09:00 <#{CHANNEL}>")
+    sim.kill()
+    nine = local(NINE)
+    text = "[" * 100_000
+    if damage == "far_next_try":
+        text = json.dumps(
+            {
+                "planned": nine.timestamp(),
+                "next_try": (nine + datetime.timedelta(days=300)).timestamp(),
+                "page_pending": True,
+                "sent": 0,
+                "reason": None,
+            }
+        )
+    offline_sql(
+        sim,
+        f"UPDATE digest_runs SET progress = '{text}' WHERE digest = 'category:1'",  # noqa: S608
+    )
+    sim.boot(f"{DAY} 08:50")
+    sim.run_until(f"{DAY} 09:02")
+    for item in (lamp, target):
+        got = sim.discord.delivered(item, channel=CHANNEL)
+        assert len(got) == 1, f"deal {item.id} delivered {len(got)} times by 09:02, expected 1"
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR)]
+    assert not errors, f"errors were {errors}"
+
+
+def test_digest_with_a_failing_state_costs_only_itself(sim: Sim) -> None:
+    target = start(sim)
+    lamp = deal(2, slug=OTHER)
+    sim.site.add(lamp)
+    add_schedule(sim, f"{OTHER} daily 09:00 <#{CHANNEL}>")
+    digests = sim.bot.digests
+    original = digests._current_try
+    broken = True
+
+    async def current_try(run: Any, *args: Any) -> Any:
+        if broken and run.name == "category:1":
+            raise RuntimeError("no state")
+        return await original(run, *args)
+
+    def errors() -> int:
+        return len([r for r in sim.logged(logging.ERROR) if "category:1" in r.getMessage()])
+
+    sim.monkeypatch.setattr(digests, "_current_try", current_try)
+    sim.run_until(f"{DAY} 09:10")
+    got = sim.discord.delivered(lamp, channel=CHANNEL)
+    assert len(got) == 1, f"the other digest came {len(got)} times"
+    assert got[0].at <= local(NINE) + 2 * MINUTE, f"the other digest left at {got[0].at}"
+    assert not sim.discord.delivered(target, channel=CHANNEL), "the broken digest was sent"
+    assert errors() == 1, f"ten minutes of one fault were logged {errors()} times"
+    broken = False
+    sim.run_until(f"{DAY} 09:12")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"the repaired digest came {len(got)} times"
+    broken = True
+    sim.run_until(f"{NEXT_DAY} 09:10")
+    assert errors() == 2, f"two faults were logged {errors()} times"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(None, id="refused"),
+        pytest.param(discord.RateLimited(1800), id="rate_limit"),
+        pytest.param(aiohttp.ClientConnectionError("no route"), id="network"),
+        pytest.param(asyncio.TimeoutError(), id="timeout"),
+    ],
+)
+def test_failed_command_sync_does_not_stop_the_bot(
+    sim: Sim, failure: Exception | None
+) -> None:
+    original = sim.discord.dispatch
+    limits: list[tuple[str, float | None]] = []
+
+    async def dispatch(method: str, url: Any, body: Any) -> tuple[int, Any]:
+        if url.path.endswith(("/@me", "/commands")):
+            limits.append((method, sim.bot.http.max_ratelimit_timeout))
+        if method == "PUT" and url.path.endswith("/commands"):
+            if failure is not None:
+                raise failure
+            return 403, {"code": 50001, "message": "Missing Access"}
+        return await original(method, url, body)
+
+    sim.monkeypatch.setattr(sim.discord, "dispatch", dispatch)
+    target = start(sim)
+    assert limits == [("GET", None), ("GET", None), ("PUT", 60.0)], f"limits were {limits}"
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR)]
+    name = "Forbidden" if failure is None else type(failure).__name__
+    assert len(errors) == 1, f"errors were {errors}"
+    assert errors[0].startswith(f"Slash commands not synced: {name}"), f"errors were {errors}"
+    sim.run_until(f"{DAY} 09:05")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    assert digest_times(sim)[0] in (NINE, f"{DAY} 09:01"), f"it left at {digest_times(sim)}"
+
+
+def test_done_run_is_counted_and_dated(sim: Sim) -> None:
+    start(sim)
+    sim.site.add(deal(2))
+    sim.run_until(f"{DAY} 09:05")
+    require(len(digest_times(sim)) == 1, f"digests left at {digest_times(sim)}")
+    found = sim.sql("SELECT deals_found FROM category_stats WHERE category_id = 1")
+    assert found == [(2,)], f"deals found were {found}"
+    [(last_run,)] = sim.sql("SELECT last_run FROM category_configs WHERE id = 1")
+    assert (last_run or "").startswith(f"{DAY} 08:0"), f"last_run in UTC is {last_run}"
+
+
+def test_done_run_sums_the_deals_of_its_tries(sim: Sim) -> None:
+    start(sim)
+    for number in range(2, 13):
+        sim.site.add(deal(number))
+    original = sim.bot.http.send_message
+    calls: list[int] = []
+
+    def send_message(channel_id: int, *, params: Any) -> Any:
+        if channel_id == CHANNEL:
+            calls.append(channel_id)
+            if len(calls) == 2:
+                raise discord.RateLimited(1800)
+        return original(channel_id, params=params)
+
+    sim.monkeypatch.setattr(sim.bot.http, "send_message", send_message)
+    sim.run_until(f"{DAY} 09:30")
+    require(len(digest_times(sim)) == 2, f"messages left at {digest_times(sim)}")
+    done = [r.getMessage() for r in sim.logged(logging.INFO) if "done," in r.getMessage()]
+    assert done == [f"category:1: run of {NINE} done, 12 deals sent"], f"logged {done}"
