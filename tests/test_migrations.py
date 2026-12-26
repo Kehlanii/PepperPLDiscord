@@ -106,6 +106,7 @@ ALL_TABLES = {
     *OLD_TABLES,
     "feed_deals",
     "source_state",
+    "deliveries",
 }
 
 
@@ -234,15 +235,15 @@ def write_migration(folder: Path, name: str, sql: str) -> None:
     (folder / name).write_text(sql, "utf-8")
 
 
-def test_new_database_reaches_version_two_and_stays_put(tmp_path: Path) -> None:
+def test_new_database_reaches_version_three_and_stays_put(tmp_path: Path) -> None:
     path = tmp_path / "pepperbot.db"
     boot_database(path)
     tables = table_names(path)
     assert tables == ALL_TABLES, f"tables were {sorted(tables)}"
-    assert user_version(path) == 2, f"user_version was {user_version(path)}"
+    assert user_version(path) == 3, f"user_version was {user_version(path)}"
     before = schema_rows(path)
     asyncio.run(run_migrations(path))
-    assert user_version(path) == 2, f"user_version was {user_version(path)} after a second run"
+    assert user_version(path) == 3, f"user_version was {user_version(path)} after a second run"
     assert schema_rows(path) == before, "schema changed on the second run"
 
 
@@ -252,7 +253,7 @@ def test_old_database_keeps_rows_and_unknown_index(tmp_path: Path) -> None:
     old_rows = rows_by_table(path, OLD_TABLES)
     assert user_version(path) == 0, f"old database had version {user_version(path)}"
     boot_database(path)
-    assert user_version(path) == 2, f"user_version was {user_version(path)}"
+    assert user_version(path) == 3, f"user_version was {user_version(path)}"
     remaining = rows_by_table(path, OLD_TABLES)
     assert remaining == old_rows, f"rows changed from {old_rows} to {remaining}"
     assert "idx_extra_legacy" in index_names(path), "the extra index was dropped"
@@ -509,3 +510,280 @@ def test_rebuilding_a_parent_table_keeps_child_rows(
     children, foreign_keys = asyncio.run(scenario())
     assert children == [(1, 1)], f"child rows after rebuilding parents: {children}"
     assert foreign_keys == 1, f"PRAGMA foreign_keys after init was {foreign_keys}"
+
+
+def link(thread_id: int, slug: str = "some-slug") -> str:
+    return f"https://www.pepper.pl/promocje/{slug}-{thread_id}"
+
+
+def make_production_database(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(OLD_SCHEMA)
+        conn.executemany(
+            "INSERT INTO alerts (id, user_id, query, max_price) VALUES (?, ?, ?, ?)",
+            [(1, 42, "laptop", 999.0), (2, 42, "kubek", None), (3, 43, "mysz", None)],
+        )
+        conn.executemany(
+            "INSERT INTO sent_deals (deal_id, sent_at) VALUES (?, ?)",
+            [
+                (link(1400001), "2026-11-28 09:00:01"),
+                (link(1400002), "2026-11-28 09:00:02"),
+                (link(1400002, "other-slug"), "2026-11-28 09:00:03"),
+                ("deal-1", "2026-11-28 09:00:04"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO alert_history (alert_id, deal_id, seen_at) VALUES (?, ?, ?)",
+            [
+                (1, link(1400001), "2026-11-28 09:00:05"),
+                (1, link(1400002), "2026-11-28 09:00:06"),
+                (2, link(1400001), "2026-11-28 09:00:07"),
+                (3, link(1400002), "2026-11-28 09:00:08"),
+                (2, "deal-1", "2026-11-28 09:00:09"),
+                (99, link(1400003), "2026-11-28 09:00:10"),
+                (99, link(1400004), "2026-11-28 09:00:11"),
+                (99, link(1400005), "2026-11-28 09:00:12"),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO category_configs"
+            " (id, guild_id, slug, channel_id, schedule_type, schedule_time)"
+            " VALUES (1, 7, 'gry', 1001, 'daily', '09:00')"
+        )
+        conn.executemany(
+            "INSERT INTO category_sent_deals (category_id, deal_id, sent_at) VALUES (?, ?, ?)",
+            [
+                (1, link(1400001), "2026-11-28 09:01:01"),
+                (1, link(1400002), "2026-11-28 09:01:02"),
+                (1, link(1400003), "2026-11-28 09:01:03"),
+                (1, "deal-2", "2026-11-28 09:01:04"),
+                (77, link(1400004), "2026-11-28 09:01:05"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def delivery_rows(path: Path) -> list[tuple[Any, ...]]:
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute(
+            "SELECT recipient, thread_id, state, deal, message_id, offered_at, finished_at"
+            " FROM deliveries ORDER BY recipient, thread_id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def report_lines(caplog: pytest.LogCaptureFixture, version: int = 3) -> list[str]:
+    prefix = f"migration {version}: "
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "PepperBot.Migrations"
+        and record.levelno == logging.INFO
+        and record.getMessage().startswith(prefix)
+    ]
+
+
+def test_production_shape_carries_the_histories_over(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "pepperbot.db"
+    make_production_database(path)
+    old_rows = rows_by_table(path, OLD_TABLES)
+    assert user_version(path) == 0, f"old database had version {user_version(path)}"
+
+    with caplog.at_level(logging.INFO, logger="PepperBot.Migrations"):
+        boot_database(path)
+
+    assert user_version(path) == 3, f"user_version was {user_version(path)}"
+    rows = delivery_rows(path)
+    carried = [(row[0], row[1]) for row in rows]
+    expected_carried = sorted(
+        [
+            ("flights", 1400001),
+            ("flights", 1400002),
+            ("user:42", 1400001),
+            ("user:42", 1400002),
+            ("user:43", 1400002),
+            ("category:1", 1400001),
+            ("category:1", 1400002),
+            ("category:1", 1400003),
+        ]
+    )
+    assert carried == expected_carried, f"deliveries held {carried}"
+    for recipient, thread_id, state, deal, message_id, offered_at, finished_at in rows:
+        seen = (state, deal, message_id)
+        assert seen == ("sent", None, None), f"{recipient} {thread_id} had {seen}"
+        assert offered_at is not None, f"{recipient} {thread_id} had no offered_at"
+        assert offered_at == finished_at, (
+            f"{recipient} {thread_id} had offered_at {offered_at} and finished_at {finished_at}"
+        )
+    first = [row for row in rows if row[:2] == ("flights", 1400001)]
+    assert len(first) == 1, f"flights 1400001 rows: {first}"
+    assert first[0][5] == 1795856401.0, f"2026-11-28 09:00:01 became {first[0][5]}"
+
+    assert rows_by_table(path, OLD_TABLES) == old_rows, "the old tables changed"
+    backup = tmp_path / "pepperbot.before-v3.db"
+    assert backup.exists(), (
+        f"backup missing, files are {sorted(p.name for p in tmp_path.iterdir())}"
+    )
+    mode = stat.S_IMODE(backup.stat().st_mode)
+    assert mode == 0o600, f"backup mode was {oct(mode)}"
+    assert user_version(backup) == 0, f"backup version was {user_version(backup)}"
+    assert rows_by_table(backup, OLD_TABLES) == old_rows, "the backup lacks the old rows"
+    assert report_lines(caplog) == [
+        "migration 3: sent_deals: 4 rows, 2 carried over, 1 merged, 1 unreadable",
+        "migration 3: alert_history: 8 rows, 3 carried over, 1 merged,"
+        " 3 of deleted alerts left behind, 1 unreadable",
+        "migration 3: category_sent_deals: 5 rows, 3 carried over, 0 merged,"
+        " 1 of deleted digests left behind, 1 unreadable",
+    ], f"report lines were {report_lines(caplog)}"
+
+
+def test_second_boot_changes_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "pepperbot.db"
+    make_production_database(path)
+    boot_database(path)
+    tables = sorted(ALL_TABLES)
+    before_rows = rows_by_table(path, tables)
+    before_schema = schema_rows(path)
+    before_backups = backups(path)
+    assert len(before_backups) == 1, f"expected one backup, found {before_backups}"
+
+    boot_database(path)
+
+    after_rows = rows_by_table(path, tables)
+    assert after_rows == before_rows, f"rows changed from {before_rows} to {after_rows}"
+    assert schema_rows(path) == before_schema, "schema changed on the second boot"
+    assert backups(path) == before_backups, (
+        f"backups changed from {before_backups} to {backups(path)}"
+    )
+
+
+def test_fresh_database_logs_a_zero_report_and_gets_no_backup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "pepperbot.db"
+
+    with caplog.at_level(logging.INFO, logger="PepperBot.Migrations"):
+        boot_database(path)
+
+    assert user_version(path) == 3, f"user_version was {user_version(path)}"
+    assert rows_by_table(path, ("deliveries",))["deliveries"] == [], "deliveries was not empty"
+    assert backups(path) == [], f"unexpected backups {backups(path)}"
+    assert report_lines(caplog) == [
+        "migration 3: sent_deals: 0 rows, 0 carried over, 0 merged, 0 unreadable",
+        "migration 3: alert_history: 0 rows, 0 carried over, 0 merged,"
+        " 0 of deleted alerts left behind, 0 unreadable",
+        "migration 3: category_sent_deals: 0 rows, 0 carried over, 0 merged,"
+        " 0 of deleted digests left behind, 0 unreadable",
+    ], f"report lines were {report_lines(caplog)}"
+
+
+@pytest.mark.parametrize(
+    ("values", "what"),
+    [
+        pytest.param(
+            ("flights", 1400001, "sent", "deal-1", None),
+            "a sent row with a deal but without a message id",
+            id="sent-deal-without-message",
+        ),
+        pytest.param(
+            ("flights", 1400001, "waiting", None, None),
+            "a waiting row without a deal",
+            id="waiting-without-deal",
+        ),
+        pytest.param(
+            ("flights", 1400001, "sending", "deal-1", None),
+            "a sending row without a nonce",
+            id="sending-without-nonce",
+        ),
+    ],
+)
+def test_deliveries_check_constraints(
+    tmp_path: Path, values: tuple[Any, ...], what: str
+) -> None:
+    path = tmp_path / "pepperbot.db"
+    boot_database(path)
+    conn = sqlite3.connect(path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO deliveries (recipient, thread_id, state, deal, message_id)"
+                " VALUES (?, ?, ?, ?, ?)",
+                values,
+            )
+    finally:
+        conn.close()
+
+
+def test_thread_id_of_survives_odd_input(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "pepperbot.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(OLD_SCHEMA)
+        conn.execute("INSERT INTO sent_deals (deal_id) VALUES (NULL)")
+        conn.execute("INSERT INTO sent_deals (deal_id) VALUES ('')")
+        conn.execute("INSERT INTO sent_deals (deal_id) VALUES (?)", ("1" * 30,))
+        conn.execute("INSERT INTO sent_deals (deal_id) VALUES (?)", (b"\x00\x01",))
+        conn.commit()
+    finally:
+        conn.close()
+
+    with caplog.at_level(logging.INFO, logger="PepperBot.Migrations"):
+        boot_database(path)
+
+    assert user_version(path) == 3, f"user_version was {user_version(path)}"
+    lines = report_lines(caplog)
+    expected = "migration 3: sent_deals: 4 rows, 0 carried over, 0 merged, 4 unreadable"
+    assert lines[0] == expected, f"first report line was {lines[0]!r}"
+
+    folder = tmp_path / "migrations"
+    write_migration(
+        folder,
+        "001_odd.sql",
+        "CREATE TABLE odd (value);\n"
+        f"INSERT INTO odd (value) VALUES (NULL), (''), (42), ('{'1' * 30}'), (x'00');\n",
+    )
+    other = tmp_path / "other.db"
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="PepperBot.Migrations"):
+        asyncio.run(
+            run_migrations(
+                other,
+                (Migration(1, "001_odd.sql", report="SELECT thread_id_of(value) FROM odd"),),
+                folder,
+            )
+        )
+    assert user_version(other) == 1, f"user_version was {user_version(other)}"
+    odd_lines = report_lines(caplog, version=1)
+    assert odd_lines == ["migration 1: None"] * 5, f"report lines were {odd_lines}"
+
+
+def test_a_broken_report_still_applies_and_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(folder, "001_notes.sql", "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n")
+    migrations = (Migration(1, "001_notes.sql", report="SELECT id FROM no_such_table"),)
+    path = tmp_path / "pepperbot.db"
+
+    with caplog.at_level(logging.WARNING, logger="PepperBot.Migrations"):
+        asyncio.run(run_migrations(path, migrations, folder))
+
+    assert user_version(path) == 1, f"user_version was {user_version(path)}"
+    tables = table_names(path)
+    assert tables == {"notes"}, f"tables were {sorted(tables)}"
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "PepperBot.Migrations" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1, f"warnings were {[w.getMessage() for w in warnings]}"
+    assert "report" in warnings[0].getMessage(), f"warning said {warnings[0].getMessage()}"

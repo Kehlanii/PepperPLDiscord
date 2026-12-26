@@ -107,7 +107,7 @@ def _element_text(element: ET.Element, tag: str) -> str:
     return "".join(child.itertext())
 
 
-def _thread_id_from_url(raw: str) -> int | None:
+def thread_id_from_url(raw: str) -> int | None:
     try:
         path = urlsplit(raw.strip()).path
     except ValueError:
@@ -178,9 +178,9 @@ def _feed_description(raw: str) -> str:
 def _read_feed_item(item: ET.Element) -> Deal:
     guid = _element_text(item, "guid")
     link_raw = _element_text(item, "link")
-    thread_id = _thread_id_from_url(guid) if guid.strip() else None
+    thread_id = thread_id_from_url(guid) if guid.strip() else None
     if thread_id is None and link_raw.strip():
-        thread_id = _thread_id_from_url(link_raw)
+        thread_id = thread_id_from_url(link_raw)
     if thread_id is None:
         raise _Skip("no thread id")
     try:

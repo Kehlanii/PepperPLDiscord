@@ -7,12 +7,72 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
+
+from .source_parsers import thread_id_from_url
 
 logger = logging.getLogger("PepperBot.Migrations")
 
 FOLDER = Path(os.path.abspath(__file__)).parent.parent / "migrations"
+
+OUTBOX_REPORT = """
+WITH counts AS (
+    SELECT
+        (SELECT COUNT(*) FROM sent_deals) AS sent_rows,
+        (SELECT COUNT(*) FROM sent_deals WHERE thread_id_of(deal_id) IS NULL) AS sent_unreadable,
+        (SELECT COUNT(*) FROM deliveries
+            WHERE recipient = 'flights' AND deal IS NULL) AS sent_carried,
+        (SELECT COUNT(*) FROM alert_history) AS alert_rows,
+        (SELECT COUNT(*) FROM alert_history
+            LEFT JOIN alerts ON alerts.id = alert_history.alert_id
+            WHERE alerts.id IS NULL) AS alert_left,
+        (SELECT COUNT(*) FROM alert_history
+            JOIN alerts ON alerts.id = alert_history.alert_id
+            WHERE thread_id_of(alert_history.deal_id) IS NULL) AS alert_unreadable,
+        (SELECT COUNT(*) FROM deliveries
+            WHERE recipient LIKE 'user:%' AND deal IS NULL) AS alert_carried,
+        (SELECT COUNT(*) FROM category_sent_deals) AS category_rows,
+        (SELECT COUNT(*) FROM category_sent_deals
+            LEFT JOIN category_configs ON category_configs.id = category_sent_deals.category_id
+            WHERE category_configs.id IS NULL) AS category_left,
+        (SELECT COUNT(*) FROM category_sent_deals
+            JOIN category_configs ON category_configs.id = category_sent_deals.category_id
+            WHERE thread_id_of(category_sent_deals.deal_id) IS NULL) AS category_unreadable,
+        (SELECT COUNT(*) FROM deliveries
+            WHERE recipient LIKE 'category:%' AND deal IS NULL) AS category_carried
+)
+SELECT line FROM (
+    SELECT 1 AS n, printf(
+        'sent_deals: %d rows, %d carried over, %d merged, %d unreadable',
+        sent_rows,
+        sent_carried,
+        sent_rows - sent_unreadable - sent_carried,
+        sent_unreadable
+    ) AS line FROM counts
+    UNION ALL
+    SELECT 2 AS n, printf(
+        'alert_history: %d rows, %d carried over, %d merged,'
+        || ' %d of deleted alerts left behind, %d unreadable',
+        alert_rows,
+        alert_carried,
+        alert_rows - alert_left - alert_unreadable - alert_carried,
+        alert_left,
+        alert_unreadable
+    ) AS line FROM counts
+    UNION ALL
+    SELECT 3 AS n, printf(
+        'category_sent_deals: %d rows, %d carried over, %d merged,'
+        || ' %d of deleted digests left behind, %d unreadable',
+        category_rows,
+        category_carried,
+        category_rows - category_left - category_unreadable - category_carried,
+        category_left,
+        category_unreadable
+    ) AS line FROM counts
+) ORDER BY n
+"""
 
 
 @dataclass(frozen=True)
@@ -20,11 +80,13 @@ class Migration:
     version: int
     file: str
     rewrites_data: bool = False
+    report: str | None = None
 
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "001_baseline.sql"),
     Migration(2, "002_source.sql"),
+    Migration(3, "003_outbox.sql", rewrites_data=True, report=OUTBOX_REPORT),
 )
 
 
@@ -51,14 +113,35 @@ async def migrate(
     )
     if not pending:
         return
-    had_tables = await _has_tables(conn)
-    backed_up = False
+    await conn.create_function("thread_id_of", 1, _thread_id_of, deterministic=True)
+    rewrite = next((migration.version for migration in pending if migration.rewrites_data), None)
+    if rewrite is not None and await _has_tables(conn):
+        await _backup(conn, db_path, rewrite)
     for migration in pending:
-        if migration.rewrites_data and not backed_up and had_tables:
-            await _backup(conn, db_path, migration.version)
-            backed_up = True
         await _apply(conn, folder / migration.file, migration.version)
         logger.info("Applied migration %d: %s", migration.version, migration.file)
+        if migration.report is not None:
+            await _report(conn, migration.version, migration.report)
+
+
+def _thread_id_of(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return thread_id_from_url(value)
+    except Exception:
+        return None
+
+
+async def _report(conn: aiosqlite.Connection, version: int, query: str) -> None:
+    try:
+        async with conn.execute(query) as cur:
+            rows = await cur.fetchall()
+    except Exception as exc:
+        logger.warning("migration %d: report failed: %s", version, exc)
+        return
+    for row in rows:
+        logger.info("migration %d: %s", version, row[0])
 
 
 async def _has_tables(conn: aiosqlite.Connection) -> bool:
