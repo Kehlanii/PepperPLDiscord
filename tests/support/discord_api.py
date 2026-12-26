@@ -245,7 +245,7 @@ class FakeDiscord:
         self._crash_after = 0
         self._last_snowflake_ms = -1
         self._snowflake_counter = 0
-        self._nonces: dict[int, dict[str, tuple[int, datetime.datetime]]] = {}
+        self._nonces: dict[str, tuple[int, datetime.datetime]] = {}
         self._payloads: dict[int, dict[str, Any]] = {}
         self._deleted: set[int] = set()
         self._dm_channels: dict[int, int] = {}
@@ -429,21 +429,15 @@ class FakeDiscord:
     def _new_interaction_id(self) -> int:
         return self._new_snowflake()
 
-    def _remember_nonce(
-        self, channel_id: int, nonce: Any, message_id: int, at: datetime.datetime
-    ) -> None:
+    def _remember_nonce(self, nonce: Any, message_id: int, at: datetime.datetime) -> None:
         if nonce is None:
             return
-        self._nonces.setdefault(channel_id, {})[str(nonce)] = (message_id, at)
+        self._nonces[str(nonce)] = (message_id, at)
 
-    def _nonce_message_id(self, channel_id: int, nonce: Any, at: datetime.datetime) -> int | None:
+    def _nonce_message_id(self, nonce: Any, at: datetime.datetime) -> int | None:
         if nonce is None:
             return None
-        entries = self._nonces.get(channel_id)
-        if entries is None:
-            return None
-        key = str(nonce)
-        entry = entries.get(key)
+        entry = self._nonces.get(str(nonce))
         if entry is None:
             return None
         message_id, sent_at = entry
@@ -553,7 +547,7 @@ class FakeDiscord:
         )
         self.messages.append(message)
         self._payloads[message_id] = self._message_payload(message_id, channel_id, body, now)
-        self._remember_nonce(channel_id, body.get("nonce"), message_id, now)
+        self._remember_nonce(body.get("nonce"), message_id, now)
         return message
 
     async def _send_request(
@@ -574,7 +568,7 @@ class FakeDiscord:
             self._refuse(status, int(payload["code"]), body)
             return status, payload
         if body.get("enforce_nonce"):
-            repeated_id = self._nonce_message_id(channel_id, body.get("nonce"), self.sim.now)
+            repeated_id = self._nonce_message_id(body.get("nonce"), self.sim.now)
             if repeated_id is not None:
                 repeated = self._payloads.get(repeated_id)
                 if repeated is not None:
@@ -862,11 +856,15 @@ class FakeDiscord:
         fault = self._fault_for("history", user=info[1], channel=channel_id)
         if fault is not None:
             self.fault_hits.append("history")
+            if fault.status == 200:
+                return 200, []
             return fault.status, {"code": fault.code, "message": fault.message}
         messages = [
             payload
             for message_id, payload in self._payloads.items()
-            if int(payload["channel_id"]) == channel_id and message_id not in self._deleted
+            if int(payload["channel_id"]) == channel_id
+            and message_id not in self._deleted
+            and not (int(payload.get("flags") or 0) & 64)
         ]
         before = url.query.get("before")
         if before is not None:

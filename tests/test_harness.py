@@ -20,6 +20,7 @@ from support.sim import Sim, require
 
 FEED_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "feed.xml"
 PEPPER_NS = "{http://www.pepper.com/rss}"
+MEDIA_NS = "{http://search.yahoo.com/mrss/}"
 
 
 def test_real_library_errors(sim: Sim) -> None:
@@ -322,10 +323,6 @@ def feed_channel_children(
     ]
 
 
-def feed_item_shape(item: ElementTree.Element) -> list[tuple[str, tuple[str, ...]]]:
-    return [(child.tag, tuple(child.attrib)) for child in item]
-
-
 def item_by_guid(root: ElementTree.Element, guid: str) -> ElementTree.Element:
     for item in root.findall("./channel/item"):
         if item.findtext("guid") == guid:
@@ -333,11 +330,19 @@ def item_by_guid(root: ElementTree.Element, guid: str) -> ElementTree.Element:
     pytest.fail(f"missing feed item for {guid}")
 
 
-def item_by_title(root: ElementTree.Element, title: str) -> ElementTree.Element:
-    for item in root.findall("./channel/item"):
-        if item.findtext("title") == title:
-            return item
-    pytest.fail(f"missing feed item {title}")
+def media_without_url(element: ElementTree.Element) -> dict[str, str]:
+    return {key: value for key, value in element.attrib.items() if key != "url"}
+
+
+def description_head(description: str, image_url: str) -> str:
+    replaced = description.replace(image_url, "IMAGE")
+    end = replaced.index("<br />", replaced.index("<img")) + len("<br />")
+    return replaced[:end]
+
+
+def own_feed_titles(text: str) -> list[str]:
+    titles = [item.findtext("title") or "" for item in parse_feed(text).findall("./channel/item")]
+    return [title for title in titles if not title.startswith("Kubek numer")]
 
 
 def test_site_order_and_visibility(sim: Sim) -> None:
@@ -491,17 +496,42 @@ def test_site_timeout_uses_smallest_limit(sim: Sim) -> None:
     elapsed = (sim.now - started).total_seconds()
     assert 2 <= elapsed < 3
 
-    started = sim.now
+    async def start_no_limit(bot: Any) -> asyncio.Task[int]:
+        async def no_limit() -> int:
+            async with bot.session.get("https://www.pepper.pl/", timeout=None) as response:
+                status: int = response.status
+                return status
 
-    async def no_limit(bot: Any) -> int:
-        async with bot.session.get("https://www.pepper.pl/", timeout=None) as response:
-            status: int = response.status
-            return status
+        return asyncio.create_task(no_limit())
 
+    hanging = sim.call(start_no_limit)
+    sim.run_for(hours=2)
+    assert not hanging.done()
+    sim.site.heal()
+    sim.run_for(minutes=2)
+    assert hanging.done()
     with pytest.raises(aiohttp.ServerDisconnectedError):
-        sim.call(no_limit)
-    elapsed = (sim.now - started).total_seconds()
-    assert elapsed >= 300
+        hanging.result()
+
+    sim.site.timeout("/")
+
+    async def start_zero_total(bot: Any) -> asyncio.Task[int]:
+        async def zero_total() -> int:
+            timeout = aiohttp.ClientTimeout(total=0)
+            async with bot.session.get("https://www.pepper.pl/", timeout=timeout) as response:
+                status: int = response.status
+                return status
+
+        return asyncio.create_task(zero_total())
+
+    hanging = sim.call(start_zero_total)
+    sim.run_for(minutes=30)
+    assert not hanging.done()
+    sim.site.heal()
+    sim.run_for(minutes=2)
+    assert hanging.done()
+    with pytest.raises(aiohttp.ServerDisconnectedError):
+        hanging.result()
 
 
 def test_site_fault_exclude(sim: Sim) -> None:
@@ -525,12 +555,49 @@ def test_site_fault_exclude(sim: Sim) -> None:
 
 
 def test_feed_matches_saved_fixture(sim: Sim) -> None:
-    sim.boot()
-    priced = Deal(id=7101, title="Okazja z cena", price=113, merchant="x-kom")
-    unpriced = Deal(id=7102, title="Okazja bez ceny", price=None, merchant="T-Mobile")
-    sim.site.add(priced, unpriced)
-    status, text = fetch(sim, "/rss/wszystkie")
+    sim.boot("2026-12-25 21:00")
+    priced = Deal(
+        id=1421735,
+        title="Baseus Adaman Metal 20000mAh (PD 65W, QC 3.0)",
+        slug="baseus-adaman-metal-20000mah-pd-65w-qc-30",
+        category="Elektronika",
+        published="2026-12-25 14:40:24",
+        price=113,
+        merchant="x-kom",
+    )
+    unpriced = Deal(
+        id=1421734,
+        title="Apka T-mobile: Kod zniżkowy 20 zł na Wolt za 150 serc (MWZ 80 zł)",
+        slug="apka-t-mobile-kod-znizkowy-20-zl-na-wolt-za-150-serc-mwz-80-zl",
+        category="Internet i usługi telekomunikacyjne",
+        published="2026-12-25 14:39:54",
+        price=None,
+        merchant="T-Mobile",
+    )
+    television = Deal(
+        id=1421721,
+        title='Telewizor TCL 55A400 55" QLED 4K 144Hz',
+        slug="tcl-mini-led-a400u",
+        category="Elektronika",
+        published="2026-12-25 14:03:59",
+        price=2299,
+        merchant="RTV Euro AGD",
+    )
+    voucher = Deal(
+        id=1421831,
+        title="-40% Wszystkie akcesoria komputerowe hp i Hyperx",
+        slug="40-wszystkie-akcesoria-komputerowe-hp-i-hyperx",
+        category="Elektronika",
+        published="2026-12-25 20:20:54",
+        price=None,
+        merchant=None,
+        voucher=True,
+        discount="40%",
+    )
+    sim.site.add(priced, unpriced, television, voucher)
+    status, text, headers = fetch_with_headers(sim, "/rss/wszystkie")
     assert status == 200
+    assert headers.get("content-type") == "text/xml; charset=utf-8"
 
     fixture_text = FEED_FIXTURE.read_text("utf-8")
     fixture_root = parse_feed(fixture_text)
@@ -543,13 +610,80 @@ def test_feed_matches_saved_fixture(sim: Sim) -> None:
     assert text.split("<item", 1)[0] == fixture_text.split("<item", 1)[0]
 
     fixture_items = fixture_root.findall("./channel/item")
-    require(len(fixture_items) == 6, "fixture feed should have six items")
-    assert feed_item_shape(item_by_title(fake_root, priced.title)) == feed_item_shape(
-        fixture_items[0]
+    require(len(fixture_items) == 7, "fixture feed should have seven items")
+    pairs = [
+        (priced, fixture_items[0]),
+        (unpriced, fixture_items[1]),
+        (television, fixture_items[4]),
+        (voucher, fixture_items[6]),
+    ]
+    for deal, fixture_item in pairs:
+        actual = item_by_guid(fake_root, deal.url)
+        assert [child.tag for child in actual] == [child.tag for child in fixture_item]
+        assert actual.findtext("category") == fixture_item.findtext("category")
+        assert actual.findtext("title") == fixture_item.findtext("title")
+        assert actual.findtext("link") == fixture_item.findtext("link")
+        assert actual.findtext("guid") == fixture_item.findtext("guid")
+        assert actual.findtext("pubDate") == fixture_item.findtext("pubDate")
+        actual_merchant = actual.find(f"{PEPPER_NS}merchant")
+        fixture_merchant = fixture_item.find(f"{PEPPER_NS}merchant")
+        assert actual_merchant is not None
+        assert fixture_merchant is not None
+        assert dict(actual_merchant.attrib) == dict(fixture_merchant.attrib)
+        for tag in ("content", "thumbnail"):
+            actual_media = actual.find(f"{MEDIA_NS}{tag}")
+            fixture_media = fixture_item.find(f"{MEDIA_NS}{tag}")
+            assert actual_media is not None
+            assert fixture_media is not None
+            if deal.voucher:
+                assert dict(actual_media.attrib) == dict(fixture_media.attrib)
+            else:
+                assert media_without_url(actual_media) == media_without_url(fixture_media)
+        actual_content = actual.find(f"{MEDIA_NS}content")
+        fixture_content = fixture_item.find(f"{MEDIA_NS}content")
+        assert actual_content is not None
+        assert fixture_content is not None
+        actual_description = actual.findtext("description") or ""
+        fixture_description = fixture_item.findtext("description") or ""
+        assert description_head(actual_description, str(actual_content.attrib["url"])) == (
+            description_head(fixture_description, str(fixture_content.attrib["url"]))
+        )
+
+    sim.site.replace(
+        '<rss version="2.0"></rss>', "/rss/wszystkie", content_type="text/xml; charset=utf-8"
     )
-    assert feed_item_shape(item_by_title(fake_root, unpriced.title)) == feed_item_shape(
-        fixture_items[1]
-    )
+    status, replaced, headers = fetch_with_headers(sim, "/rss/wszystkie")
+    assert status == 200
+    assert headers.get("content-type") == "text/xml; charset=utf-8"
+    assert replaced == '<rss version="2.0"></rss>'
+    sim.site.heal()
+
+    bare = Deal(id=7901, title="Bez sklepu i ceny", merchant=None, price=None)
+    priced_only = Deal(id=7902, title="Bez sklepu z cena", merchant=None, price=50)
+    sim.site.add(bare, priced_only)
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    root = parse_feed(text)
+    assert item_by_guid(root, bare.url).find(f"{PEPPER_NS}merchant") is None
+    only_price = item_by_guid(root, priced_only.url).find(f"{PEPPER_NS}merchant")
+    assert only_price is not None
+    assert dict(only_price.attrib) == {"price": "50zł"}
+
+
+def test_voucher_toggle_keeps_id_and_moves_to_kupony(sim: Sim) -> None:
+    sim.boot()
+    deal = Deal(id=7903, title="Kupon testowy", slug="kupon-testowy")
+    sim.site.add(deal)
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    before = item_by_guid(parse_feed(text), deal.url).findtext("guid")
+    assert before == "https://www.pepper.pl/promocje/kupon-testowy-7903"
+
+    deal.voucher = True
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    after = item_by_guid(parse_feed(text), deal.url).findtext("guid")
+    assert after == "https://www.pepper.pl/kupony/kupon-testowy-7903"
 
 
 @pytest.mark.parametrize(
@@ -594,9 +728,7 @@ def test_feed_from_delays_only_the_feed(sim: Sim) -> None:
 
     status, text = fetch(sim, "/rss/wszystkie")
     assert status == 200
-    assert [item.findtext("title") for item in parse_feed(text).findall("./channel/item")] == [
-        newer.title
-    ]
+    assert own_feed_titles(text) == [newer.title]
     status, html_text = fetch(sim, "/grupa/podzespoly-komputerowe")
     assert status == 200
     assert {deal["threadId"] for deal in page_deals(html_text)} == {str(older.id), str(newer.id)}
@@ -604,10 +736,7 @@ def test_feed_from_delays_only_the_feed(sim: Sim) -> None:
     sim.run_until("2027-01-05 09:01")
     status, text = fetch(sim, "/rss/wszystkie")
     assert status == 200
-    assert [item.findtext("title") for item in parse_feed(text).findall("./channel/item")] == [
-        newer.title,
-        older.title,
-    ]
+    assert own_feed_titles(text) == [newer.title, older.title]
     status, html_text = fetch(sim, "/grupa/podzespoly-komputerowe")
     assert status == 200
     assert {deal["threadId"] for deal in page_deals(html_text)} == {str(older.id), str(newer.id)}
@@ -719,7 +848,8 @@ def test_rss_redirect(sim: Sim) -> None:
     status, text, headers = fetch_with_headers(sim, "/rss/nowe", allow_redirects=False)
     assert status == 301
     assert headers.get("location") == "https://www.pepper.pl/rss/wszystkie"
-    assert text == ""
+    assert headers.get("content-type") == "text/html; charset=utf-8"
+    assert "https://www.pepper.pl/rss/wszystkie" in text
 
     async def fetch_history(bot: Any) -> tuple[int, list[int], str]:
         async with bot.session.get("https://www.pepper.pl/rss/nowe") as response:
@@ -884,6 +1014,24 @@ def test_nonce_window_expires(sim: Sim) -> None:
     assert len(sim.discord.sent(channel=1001)) == 2
 
 
+def test_nonce_is_scoped_to_author_not_channel(sim: Sim) -> None:
+    sim.boot()
+
+    def send(channel_id: int) -> discord.Message:
+        async def send_message(bot: Any) -> discord.Message:
+            message: discord.Message = await bot.get_channel(channel_id).send("x", nonce="shared")
+            return message
+
+        result: discord.Message = sim.call(send_message)
+        return result
+
+    first = send(1001)
+    second = send(1002)
+    assert second.id == first.id
+    assert len(sim.discord.sent(channel=1001)) == 1
+    assert sim.discord.sent(channel=1002) == []
+
+
 def test_history_after_returns_oldest_messages(sim: Sim) -> None:
     sim.boot()
     before = sim.now - datetime.timedelta(seconds=1)
@@ -905,6 +1053,39 @@ def test_history_after_returns_oldest_messages(sim: Sim) -> None:
     assert guild_newest == ["g4", "g3"]
     assert dm_oldest == ["d0", "d1"]
     assert dm_newest == ["d4", "d3"]
+
+
+def test_history_skips_ephemeral_messages(sim: Sim) -> None:
+    sim.boot()
+    assert sim.slash(2, "pepperwatch list")
+
+    async def send(bot: Any) -> discord.Message:
+        message: discord.Message = await bot.get_channel(1001).send("zwykla wiadomosc")
+        return message
+
+    ordinary: discord.Message = sim.call(send)
+
+    async def history(bot: Any) -> list[str]:
+        return [message.content async for message in bot.get_channel(1001).history(limit=10)]
+
+    assert len(sim.discord.messages) == 2
+    assert sim.call(history) == [ordinary.content]
+
+
+def test_history_without_permission_is_empty(sim: Sim) -> None:
+    sim.boot()
+
+    async def send(bot: Any) -> None:
+        await bot.get_channel(1001).send("przed bledem")
+
+    sim.call(send)
+    sim.discord.fail("history", 200)
+
+    async def history(bot: Any) -> list[str]:
+        return [message.content async for message in bot.get_channel(1001).history(limit=5)]
+
+    assert sim.call(history) == []
+    assert sim.discord.fault_hits.count("history") == 1
 
 
 def test_history_fault_refuses_only_its_channel(sim: Sim) -> None:

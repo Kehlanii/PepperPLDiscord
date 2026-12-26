@@ -576,9 +576,7 @@ class Sim:
         current_url = url
         hops = 0
         while True:
-            status, data, headers = await self.site.handle(
-                session, method, current_url, timeout_kw
-            )
+            status, data, headers = await self.site.handle(session, method, current_url, timeout_kw)
             result = response(session, method, current_url, status, data, headers)
             if status != 301 or not follow or hops >= 10:
                 result._history = tuple(history)  # type: ignore[attr-defined]

@@ -27,12 +27,16 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests" / "fixtures" / "group-page.html"
 PAGE_SIZE = 30
+FILLER_IDS = range(1300001, 1300031)
 _FEED_CATEGORY = {
     "podzespoly-komputerowe": "Elektronika",
     "elektronika": "Elektronika",
     "bilety-lotnicze": "Podróże",
     "gry": "Gaming",
 }
+_VOUCHER_IMAGE = "https://www.pepper.pl/assets/img/default-voucher_ee5e5.svg"
+_TIMEOUT_STEP = 60.0
+_TIMEOUT_STEPS = 2000
 _RSS_HEADER = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'
     '<rss xmlns:content="http://purl.org/rss/1.0/modules/content/" '
@@ -108,6 +112,8 @@ class Deal:
     merchant: str | None = "x-kom"
     feed_from: str | None = None
     feed_patch: dict[str, Any] = field(default_factory=dict)
+    voucher: bool = False
+    discount: str | None = None
 
     @property
     def slug_value(self) -> str:
@@ -115,7 +121,8 @@ class Deal:
 
     @property
     def url(self) -> str:
-        return f"https://www.pepper.pl/promocje/{self.slug_value}-{self.id}"
+        section = "kupony" if self.voucher else "promocje"
+        return f"https://www.pepper.pl/{section}/{self.slug_value}-{self.id}"
 
     @property
     def feed_category(self) -> str:
@@ -147,6 +154,16 @@ class FakePepper:
     def __init__(self, sim: Sim) -> None:
         self.sim = sim
         self.deals: list[Deal] = []
+        # the real feed is never empty; these fill it up and never appear on pages
+        self.filler = [
+            Deal(
+                deal_id,
+                f"Kubek numer {deal_id - FILLER_IDS[0]}",
+                groups=(),
+                category="Dom i mieszkanie",
+            )
+            for deal_id in FILLER_IDS
+        ]
         self.requests: list[Request] = []
         self.thread_filters: list[Callable[[dict[str, Any]], dict[str, Any]]] = []
         self.feed_filters: list[Callable[[dict[str, Any]], dict[str, Any]]] = []
@@ -195,6 +212,8 @@ class FakePepper:
         if deal.published is not None:
             return local(deal.published)
         base = self.first_boot or self.sim.now
+        if deal.id in FILLER_IDS:
+            return base - datetime.timedelta(days=30, minutes=deal.id - FILLER_IDS[0])
         return base - datetime.timedelta(hours=1)
 
     def _visible(self) -> list[Deal]:
@@ -281,6 +300,8 @@ class FakePepper:
         return self._format_feed_price(value)
 
     def _feed_image_url(self, deal: Deal) -> str:
+        if deal.voucher:
+            return _VOUCHER_IMAGE
         return (
             f"https://static.pepper.pl/threads/raw/AAAAA/{deal.id}_1/"
             f"re/150x150/qt/55/{deal.id}_1.jpg"
@@ -304,6 +325,7 @@ class FakePepper:
             "category": deal.feed_category,
             "merchant": deal.merchant,
             "price": price,
+            "discount": deal.discount,
             "image": image,
             "title": deal.title,
             "description": self._feed_description(deal, price, image),
@@ -331,10 +353,14 @@ class FakePepper:
             parts.append(f"<category><![CDATA[{self._cdata(str(category))}]]></category>")
         merchant = item.get("merchant")
         price = self._feed_price_text(item.get("price"))
+        discount = item.get("discount")
         merchant_attr = f' name="{self._xml_attr(str(merchant))}"' if merchant is not None else ""
         price_attr = f' price="{self._xml_attr(price)}"' if price is not None else ""
-        if merchant_attr or price_attr:
-            parts.append(f"<pepper:merchant{merchant_attr}{price_attr}/>")
+        discount_attr = (
+            f' discount="{self._xml_attr(str(discount))}"' if discount is not None else ""
+        )
+        if merchant_attr or price_attr or discount_attr:
+            parts.append(f"<pepper:merchant{merchant_attr}{price_attr}{discount_attr}/>")
         image = item.get("image")
         if image is not None:
             image_url = self._xml_attr(str(image))
@@ -347,9 +373,7 @@ class FakePepper:
             parts.append(f"<title><![CDATA[{self._cdata(str(title))}]]></title>")
         description = item.get("description")
         if description is not None:
-            parts.append(
-                f"<description><![CDATA[{self._cdata(str(description))}]]></description>"
-            )
+            parts.append(f"<description><![CDATA[{self._cdata(str(description))}]]></description>")
         link = item.get("link")
         if link is not None:
             parts.append(f"<link>{xml_escape(str(link))}</link>")
@@ -374,7 +398,8 @@ class FakePepper:
             key=lambda deal: (self._published_at(deal).timestamp(), deal.id),
             reverse=True,
         )
-        items = [self._rss_item(self._feed_item(deal)) for deal in feed_deals[:PAGE_SIZE]]
+        listed = (feed_deals + self.filler)[:PAGE_SIZE]
+        items = [self._rss_item(self._feed_item(deal)) for deal in listed]
         return _RSS_HEADER + "\n".join(items) + "</channel></rss>\n"
 
     def _match_fault(self, path: str) -> _Fault | None:
@@ -391,7 +416,9 @@ class FakePepper:
     def _content_headers(self, content_type: str) -> dict[str, str]:
         return {"Content-Type": content_type}
 
-    async def _timeout_error(self, session: aiohttp.ClientSession, timeout: Any) -> NoReturn:
+    async def _timeout_error(
+        self, session: aiohttp.ClientSession, timeout: Any, fault: _Fault
+    ) -> NoReturn:
         if timeout is sentinel:
             effective: aiohttp.ClientTimeout | None = session.timeout
         elif timeout is None:
@@ -402,8 +429,15 @@ class FakePepper:
             effective = aiohttp.ClientTimeout(total=float(timeout))
         total = effective.total if effective is not None else None
         sock_read = effective.sock_read if effective is not None else None
+        if total == 0:
+            total = None
+        if sock_read == 0:
+            sock_read = None
         if total is None and sock_read is None:
-            await asyncio.sleep(300.0)
+            steps = 0
+            while fault in self._faults and steps < _TIMEOUT_STEPS:
+                await asyncio.sleep(_TIMEOUT_STEP)
+                steps += 1
             raise aiohttp.ServerDisconnectedError()
         if sock_read is not None and (total is None or sock_read < total):
             await asyncio.sleep(sock_read)
@@ -424,7 +458,7 @@ class FakePepper:
         if fault is not None:
             if fault.kind == "timeout":
                 self._record(url, 0)
-                await self._timeout_error(session, timeout)
+                await self._timeout_error(session, timeout, fault)
             if fault.kind == "replace":
                 self._record(url, 200)
                 return (
@@ -499,9 +533,11 @@ class FakePepper:
 
         if path == "/rss/nowe":
             self._record(url, 301)
-            headers = self._content_headers("text/xml; charset=utf-8")
-            headers["Location"] = "https://www.pepper.pl/rss/wszystkie"
-            return 301, b"", headers
+            target = "https://www.pepper.pl/rss/wszystkie"
+            headers = self._content_headers("text/html; charset=utf-8")
+            headers["Location"] = target
+            body = f'<html><body>Moved to <a href="{target}">{target}</a></body></html>'
+            return 301, body.encode("utf-8"), headers
 
         if path == "/rss/wszystkie":
             body = self._rss()
