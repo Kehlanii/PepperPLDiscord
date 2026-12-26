@@ -231,11 +231,7 @@ def test_bot_started_before_schedule_sends_digest(sim: Sim) -> None:
     "extra",
     [
         pytest.param(9, id="control"),
-        pytest.param(
-            13,
-            marks=failing("C1: the digest shows ten deals but marks all of them as sent"),
-            id="thirteen",
-        ),
+        pytest.param(13, id="thirteen"),
     ],
 )
 def test_overflowing_digest_shows_every_deal_the_same_morning(sim: Sim, extra: int) -> None:
@@ -413,11 +409,7 @@ def test_slow_groups_do_not_miss_later_schedule(sim: Sim, slow: bool) -> None:
     "outage",
     [
         pytest.param(False, id="control"),
-        pytest.param(
-            True,
-            marks=failing("C7: a temporary Discord outage switches the schedule off for good"),
-            id="discord_outage",
-        ),
+        pytest.param(True, id="discord_outage"),
     ],
 )
 def test_discord_outage_does_not_disable_schedule(sim: Sim, outage: bool) -> None:
@@ -537,11 +529,7 @@ def test_biweekly_rhythm_survives_empty_run(sim: Sim, bridge: bool) -> None:
     "manual",
     [
         pytest.param(False, id="control"),
-        pytest.param(
-            True,
-            marks=failing("C10: a manual run postpones the scheduled biweekly digest"),
-            id="manual_run",
-        ),
+        pytest.param(True, id="manual_run"),
     ],
 )
 def test_manual_run_does_not_postpone_schedule(sim: Sim, manual: bool) -> None:
@@ -624,11 +612,7 @@ def test_target_below_top_twenty_is_delivered(sim: Sim, hot_count: int) -> None:
     "later",
     [
         pytest.param("2027-02-05", id="control"),
-        pytest.param(
-            "2027-02-13",
-            marks=failing("C14: sent history is deleted after 30 days while the deal is listed"),
-            id="after_cleanup",
-        ),
+        pytest.param("2027-02-13", id="after_cleanup"),
     ],
 )
 def test_listed_deal_is_not_delivered_again_after_a_month(sim: Sim, later: str) -> None:
@@ -652,3 +636,113 @@ def test_listed_deal_is_not_delivered_again_after_a_month(sim: Sim, later: str) 
     visit(sim, later)
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "message", "expected"),
+    [
+        pytest.param(404, 10003, "Unknown Channel", "disabled", id="unknown_channel"),
+        pytest.param(403, 50013, "Missing Permissions", "active", id="missing_permissions"),
+    ],
+)
+def test_digest_channel_fault_sets_the_status(
+    sim: Sim, status: int, code: int, message: str, expected: str
+) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    target = make_deal()
+    sim.site.add(target)
+    sim.discord.fail("fetch_channel", status, code, message)
+    sim.discord.fail("send", status, code, message)
+    skip_to(sim, "2027-01-12 08:50")
+    sim.run_until("2027-01-12 09:10")
+    require(
+        "fetch_channel" in sim.discord.fault_hits or "send" in sim.discord.fault_hits,
+        f"the planned channel fault was never hit: {sim.discord.fault_hits}",
+    )
+    rows = sim.sql("SELECT status FROM category_configs WHERE slug = ?", SLUG)
+    assert rows == [(expected,)], (
+        f"after a {status} ({code}) digest send the category status was {rows}, expected "
+        f"{expected}"
+    )
+
+
+def test_digest_rows_name_the_message_that_shows_the_deal(sim: Sim) -> None:
+    old = boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    deals = [
+        make_deal(1400001 + index, title=f"Okazja numer {index}", published="2027-01-12 08:20")
+        for index in range(12)
+    ]
+    sim.site.add(*deals)
+    visit(sim, "2027-01-12")
+    messages = {message.id: message for message in digests(sim)}
+    require(len(messages) == 2, f"{len(messages)} digest messages were sent, expected 2")
+    rows = sim.sql(
+        "SELECT thread_id, message_id FROM deliveries "
+        "WHERE recipient LIKE 'category:%' AND state = 'sent' ORDER BY thread_id"
+    )
+    expected_ids = sorted({old.id, *(deal.id for deal in deals)})
+    require(
+        len(rows) == len(expected_ids),
+        f"deliveries held {len(rows)} sent rows for {len(expected_ids)} deals, expected 13",
+    )
+    wrong = [
+        (thread_id, message_id)
+        for thread_id, message_id in rows
+        if message_id not in messages or not messages[message_id].shows(thread_id)
+    ]
+    assert not wrong, (
+        f"sent rows {wrong} do not hold the id of a digest message showing the deal; "
+        f"digest message ids were {sorted(messages)}"
+    )
+    ids = sorted(thread_id for thread_id, _ in rows)
+    assert ids == expected_ids, f"deliveries named deals {ids}, expected {expected_ids}"
+
+
+def test_manual_run_touches_no_schedule_state(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    target = make_deal(published="2027-01-12 07:00")
+    sim.site.add(target)
+    queries = (
+        "SELECT last_run FROM category_configs WHERE slug = ?",
+        "SELECT COUNT(*) FROM category_stats",
+        "SELECT COUNT(*) FROM deliveries",
+    )
+
+    def snapshot() -> list[list[tuple[Any, ...]]]:
+        return [sim.sql(query, SLUG) if "?" in query else sim.sql(query) for query in queries]
+
+    before = snapshot()
+    sim.say(2, f"p cat run:{SLUG}", admin=True)
+    require(
+        len(sim.discord.delivered(target, channel=CHANNEL)) == 1,
+        "the manual run sent no digest",
+    )
+    after = snapshot()
+    assert after == before, (
+        f"a manual run changed last_run, category_stats and deliveries from {before} to {after}"
+    )
+
+
+def test_refused_deal_goes_out_when_the_next_page_is_blocked(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    target = make_deal()
+    sim.site.add(target)
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+    visit(sim, "2027-01-12")
+    require("send" in sim.discord.fault_hits, "the planned send fault was never hit")
+    require(not sim.discord.delivered(target, channel=CHANNEL), "a refused digest was delivered")
+    sim.discord.heal()
+    sim.site.fail(403, "/grupa")
+    visit(sim, "2027-01-13")
+    require(
+        any(request.status == 403 for request in sim.site.requests),
+        "the group page fault was never hit",
+    )
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, (
+        f"deal {target.id} delivered {len(got)} times with the next day's page blocked, expected 1"
+    )

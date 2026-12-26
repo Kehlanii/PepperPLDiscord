@@ -8,8 +8,10 @@ from discord.ext import commands, tasks
 
 from utils import category_manager as catmgr
 from utils.config import Config
+from utils.deal import Deal
 from utils.embeds import safe_delete, temperature_icon
-from utils.pricing import parse_price
+from utils.outbox import Recipient, digest
+from utils.pricing import price_text
 
 logger = logging.getLogger("PepperBot.Categories")
 
@@ -23,11 +25,9 @@ class CategoriesCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.category_task.start()
-        self.cleanup_task.start()
 
     async def cog_unload(self) -> None:
         self.category_task.cancel()
-        self.cleanup_task.cancel()
 
     # Task loops
 
@@ -47,7 +47,7 @@ class CategoriesCog(commands.Cog):
                 try:
                     if i > 0:
                         await asyncio.sleep(Config.CATEGORY_STAGGER_DELAY)
-                    await self._process_notification(cat)
+                    await self._run_digest(cat)
                 except Exception as e:
                     logger.error(
                         "Category %s error: %s", cat["slug"], e, exc_info=True,
@@ -62,30 +62,73 @@ class CategoriesCog(commands.Cog):
     @category_task.before_loop
     async def before_category(self) -> None:
         await self.bot.wait_until_ready()
-
-    @tasks.loop(hours=Config.CLEANUP_INTERVAL_HOURS)
-    async def cleanup_task(self) -> None:
+        # finish what the last run could not send
         try:
-            d1 = await self.bot.db.cleanup_old_deals(days=Config.CLEANUP_DAYS_OLD)
-            d2 = await self.bot.db.cleanup_category_deals(
-                days=Config.CLEANUP_DAYS_OLD,
-            )
-            logger.info(
-                "Cleanup: %d flight deals, %d category deals removed", d1, d2,
-            )
+            categories = await self.bot.db.get_active_categories()
         except Exception as e:
-            logger.error("Cleanup error: %s", e, exc_info=True)
+            logger.error("Category startup error: %s", e, exc_info=True)
+            return
+        for category in categories:
+            try:
+                recipient = digest(
+                    f"category:{category['id']}", category["channel_id"],
+                )
+                await self._deliver(category, recipient, None)
+            except Exception as e:
+                logger.error(
+                    "Category %s error: %s", category["slug"], e, exc_info=True,
+                )
 
-    @cleanup_task.before_loop
-    async def before_cleanup(self) -> None:
-        await self.bot.wait_until_ready()
+    async def _run_digest(self, category: dict[str, Any]) -> None:
+        recipient = digest(f"category:{category['id']}", category["channel_id"])
+        result = await self.bot.scraper.get_group_deals(
+            category["slug"], limit=20, for_digest=True,
+        )
+        fetched: int | None = None
+        if result["success"]:
+            fetched = len(result["deals"])
+            deals = self._digest_deals(category, result["source_deals"])
+            await self.bot.outbox.offer(recipient, deals)
+        else:
+            logger.error(
+                "Scrape failed for %s: %s",
+                category["slug"], result.get("error"),
+            )
+            await self.bot.db.update_category_stats(
+                category["id"], 0, 0, errors=1,
+            )
+        await self._deliver(category, recipient, fetched)
 
-
-    async def _process_notification(
+    async def _deliver(
         self,
         category: dict[str, Any],
-        *,
-        manual: bool = False,
+        recipient: Recipient,
+        fetched: int | None,
+    ) -> None:
+        outcome = await self.bot.outbox.flush(
+            recipient, lambda deals: self._digest_embed(category, deals),
+        )
+        if outcome.unknown_channel:
+            logger.warning(
+                "Channel %d missing for %s",
+                category["channel_id"], category["slug"],
+            )
+            await self.bot.db.update_category_status(
+                category["guild_id"], category["slug"], "disabled",
+            )
+        if outcome.sent > 0:
+            await self.bot.db.update_category_last_run(category["id"])
+            logger.info(
+                "Sent %d deals for category %s", outcome.sent, category["slug"],
+            )
+        if fetched is not None or outcome.sent > 0:
+            await self.bot.db.update_category_stats(
+                category["id"], fetched or 0, outcome.sent,
+            )
+
+    async def _preview_digest(
+        self,
+        category: dict[str, Any],
         interaction: discord.Interaction | None = None,
     ) -> None:
         channel = self.bot.get_channel(category["channel_id"])
@@ -99,14 +142,14 @@ class CategoriesCog(commands.Cog):
                 "Channel %d missing for %s",
                 category["channel_id"], category["slug"],
             )
-            if not manual:
-                await self.bot.db.update_category_status(
-                    category["guild_id"], category["slug"], "disabled",
+            if interaction:
+                await interaction.followup.send(
+                    "⚠️ Channel not found.", ephemeral=True,
                 )
             return
 
         result = await self.bot.scraper.get_group_deals(
-            category["slug"], limit=20, for_digest=not manual,
+            category["slug"], limit=20, for_digest=False,
         )
         if not result["success"]:
             logger.error(
@@ -117,104 +160,63 @@ class CategoriesCog(commands.Cog):
                 await interaction.followup.send(
                     "❌ Failed to fetch deals.", ephemeral=True,
                 )
-            await self.bot.db.update_category_stats(
-                category["id"], 0, 0, errors=1,
-            )
             return
 
-        deals = result["deals"]
+        deals = self._digest_deals(category, result["source_deals"])
         if not deals:
             if interaction:
                 await interaction.followup.send(
                     f"🤷 No deals for **{category['slug']}**", ephemeral=True,
                 )
-            await self.bot.db.update_category_stats(category["id"], 0, 0)
             return
 
-        # Filter + deduplicate
-        new_deals: list[dict] = []
-        to_mark: list[tuple] = []
-
-        for deal in deals:
-            deal_id = deal["link"]
-
-            if category.get("min_temperature", 0) > 0:
-                if deal.get("temperature", 0) < category["min_temperature"]:
-                    continue
-
-            if category.get("max_price"):
-                dp = parse_price(deal.get("price"))
-                if dp and dp > 0 and dp > category["max_price"]:
-                    continue
-
-            is_sent = await self.bot.db.is_category_deal_sent(
-                category["id"], deal_id,
-            )
-            if manual or not is_sent:
-                new_deals.append(deal)
-                if not manual:
-                    to_mark.append((category["id"], deal_id))
-
-        if not new_deals:
-            if interaction:
-                await interaction.followup.send(
-                    f"No new deals since last check for **{category['slug']}**",
-                    ephemeral=True,
-                )
-            await self.bot.db.update_category_stats(
-                category["id"], len(deals), 0,
-            )
-            return
-
-        new_deals.sort(key=lambda x: x.get("temperature", 0), reverse=True)
-        top = new_deals[: Config.MAX_DEALS_PER_NOTIFICATION]
-        emoji = catmgr.get_category_emoji(category["slug"])
-
-        embed = discord.Embed(
-            title=f"{emoji} {category.get('name') or category['slug']}",
-            description=f"Found **{len(new_deals)}** new deals. Hottest:",
-            color=Config.COLOR_PRIMARY,
-        )
-        for i, deal in enumerate(top, 1):
-            temp = deal.get("temperature", 0)
-            icon = temperature_icon(temp)
-            price = deal.get("price") or "???"
-            merchant = deal.get("merchant", "Unknown")
-            embed.add_field(
-                name=f"{i}. {deal['title'][:80]}...",
-                value=(
-                    f"💰 **{price}** | {icon} {temp}° | 🪐 {merchant}\n"
-                    f"[🔗 View deal]({deal['link']})"
-                ),
-                inline=False,
-            )
-
-        embed.set_footer(
-            text=f"Pepper.pl • {catmgr.format_schedule(category)}",
-        )
-        if top[0].get("image_url"):
-            embed.set_thumbnail(url=top[0]["image_url"])
-
-        await channel.send(embed=embed)
-
-        # Mark as sent only after successful delivery
-        if to_mark:
-            await self.bot.db.mark_category_deals_sent_batch(to_mark)
-
-        await self.bot.db.update_category_last_run(category["id"])
-        await self.bot.db.update_category_stats(
-            category["id"], len(deals), len(new_deals),
-        )
-
-        if not manual:
-            logger.info(
-                "Sent %d deals for category %s", len(top), category["slug"],
-            )
-        elif interaction:
+        top = deals[: Config.MAX_DEALS_PER_NOTIFICATION]
+        await channel.send(embed=self._digest_embed(category, top))
+        if interaction:
             await interaction.followup.send(
                 f"✅ Sent {len(top)} deals to {channel.mention}", ephemeral=True,
             )
 
+    @staticmethod
+    def _digest_deals(category: dict[str, Any], deals: list[Deal]) -> list[Deal]:
+        min_temperature = category.get("min_temperature") or 0
+        max_price = category.get("max_price")
+        kept: list[Deal] = []
+        for deal in deals:
+            if min_temperature > 0 and (
+                deal.temperature is None or deal.temperature < min_temperature
+            ):
+                continue
+            if max_price and deal.price and deal.price > max_price:
+                continue
+            kept.append(deal)
+        kept.sort(key=lambda deal: (deal.temperature is None, -(deal.temperature or 0.0)))
+        return kept
+
+    def _digest_embed(self, category: dict[str, Any], deals: list[Deal]) -> discord.Embed:
+        emoji = catmgr.get_category_emoji(category["slug"])
+        embed = discord.Embed(
+            title=f"{emoji} {category.get('name') or category['slug']}",
+            description=f"Found **{len(deals)}** new deals. Hottest:",
+            color=Config.COLOR_PRIMARY,
+        )
+        for i, deal in enumerate(deals, 1):
+            price = price_text(deal.price) or "???"
+            merchant = deal.merchant or "Nieznany"
+            head = f"💰 **{price}**"
+            if deal.temperature is not None:
+                temp = int(deal.temperature)
+                head += f" | {temperature_icon(temp)} {temp}°"
+            embed.add_field(
+                name=f"{i}. {deal.title[:80]}...",
+                value=f"{head} | 🪐 {merchant}\n[🔗 View deal]({deal.link})",
+                inline=False,
+            )
+        embed.set_footer(text=f"Pepper.pl • {catmgr.format_schedule(category)}")
+        picture = next((deal.picture for deal in deals if deal.picture), None)
+        if picture:
+            embed.set_thumbnail(url=picture)
+        return embed
 
     async def _validate_and_create(
         self,
@@ -444,7 +446,7 @@ class CategoriesCog(commands.Cog):
             await message.reply(f"⚠️ **{slug}** not found.", delete_after=10)
             return
         await message.reply(f"⚡ Triggering: **{slug}**...", delete_after=5)
-        await self._process_notification(cat, manual=True)
+        await self._preview_digest(cat)
         await safe_delete(message)
 
     async def handle_preview(self, message: discord.Message, slug: str) -> None:
@@ -611,9 +613,7 @@ class CategoriesCog(commands.Cog):
         await interaction.followup.send(
             f"⚡ Triggering: **{slug}**...", ephemeral=True,
         )
-        await self._process_notification(
-            cat, manual=True, interaction=interaction,
-        )
+        await self._preview_digest(cat, interaction=interaction)
 
     @category_group.command(name="pause", description="Pause a category")
     @app_commands.describe(slug="Category to pause")

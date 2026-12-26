@@ -57,28 +57,6 @@ class Database:
         with suppress(ValueError):
             await conn.rollback()
 
-    # Sent deals (flight dedup)
-
-    async def is_deal_sent(self, deal_id: str) -> bool:
-        async with self.conn.execute(
-            "SELECT 1 FROM sent_deals WHERE deal_id = ?", (deal_id,)
-        ) as cur:
-            return await cur.fetchone() is not None
-
-    async def add_sent_deal(self, deal_id: str) -> None:
-        async with self.transaction() as conn:
-            await conn.execute(
-                "INSERT OR IGNORE INTO sent_deals (deal_id) VALUES (?)", (deal_id,)
-            )
-
-    async def cleanup_old_deals(self, days: int = 30) -> int:
-        async with self.transaction() as conn:
-            cur = await conn.execute(
-                "DELETE FROM sent_deals WHERE sent_at < datetime('now', ?)",
-                (f"-{days} days",),
-            )
-        return cur.rowcount
-
     # Alerts
 
     async def add_alert(
@@ -216,30 +194,6 @@ class Database:
             "SELECT * FROM category_configs WHERE status = 'active' ORDER BY guild_id, id"
         ) as cur:
             return [dict(row) for row in await cur.fetchall()]
-
-    async def is_category_deal_sent(self, category_id: int, deal_id: str) -> bool:
-        async with self.conn.execute(
-            "SELECT 1 FROM category_sent_deals WHERE category_id = ? AND deal_id = ?",
-            (category_id, deal_id),
-        ) as cur:
-            return await cur.fetchone() is not None
-
-    async def mark_category_deals_sent_batch(self, records: list[tuple]) -> None:
-        if not records:
-            return
-        async with self.transaction() as conn:
-            await conn.executemany(
-                "INSERT OR IGNORE INTO category_sent_deals (category_id, deal_id) VALUES (?, ?)",
-                records,
-            )
-
-    async def cleanup_category_deals(self, days: int = 30) -> int:
-        async with self.transaction() as conn:
-            cur = await conn.execute(
-                "DELETE FROM category_sent_deals WHERE sent_at < datetime('now', ?)",
-                (f"-{days} days",),
-            )
-        return cur.rowcount
 
     async def update_category_stats(
         self, category_id: int, deals_found: int, deals_sent: int, errors: int = 0,

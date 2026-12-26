@@ -5,6 +5,14 @@ logger = logging.getLogger("PepperBot.Pricing")
 _FREE_KEYWORDS = ("darm", "free", "bezpłatn")
 
 
+def price_text(value: float | None) -> str | None:
+    if value is None:
+        return None
+    if value.is_integer():
+        return f"{int(value)} zł"
+    return f"{value} zł"
+
+
 def parse_price(raw: str | None) -> float | None:
     """Parse Polish price string. Returns None if unparseable, 0.0 for free items."""
     if not raw:

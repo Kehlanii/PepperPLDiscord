@@ -11,6 +11,7 @@ from selectolax.parser import HTMLParser
 
 from .config import Config
 from .deal import Deal
+from .pricing import price_text
 from .source import HEADERS, PepperSource, SourceUnavailable, UnknownGroup
 
 logger = logging.getLogger("PepperBot.Scraper")
@@ -20,20 +21,12 @@ FLIGHT_DIGEST_TRIES = 3
 FLIGHT_DIGEST_RETRY_SECONDS = 300.0
 
 
-def _price_text(value: float | None) -> str | None:
-    if value is None:
-        return None
-    if value.is_integer():
-        return f"{int(value)} zł"
-    return f"{value} zł"
-
-
 def _deal_dict(deal: Deal) -> dict[str, Any]:
     return {
         "title": deal.title,
         "link": deal.link,
-        "price": _price_text(deal.price),
-        "next_best_price": _price_text(deal.previous_price),
+        "price": price_text(deal.price),
+        "next_best_price": price_text(deal.previous_price),
         "temperature": 0 if deal.temperature is None else int(deal.temperature),
         "merchant": deal.merchant or "Nieznany",
         "image_url": deal.picture,
@@ -107,8 +100,14 @@ class PepperScraper:
                 logger.error("%s fetch failed: %s", slug or "front page", exc, exc_info=True)
                 return {"success": False, "error": str(exc), "deals": []}
             else:
-                deals_out = [_deal_dict(deal) for deal in deals if not deal.expired]
-                return {"success": True, "deals": deals_out[:limit], "total": len(deals_out)}
+                deals_out = [deal for deal in deals if not deal.expired]
+                kept = deals_out[:limit]
+                return {
+                    "success": True,
+                    "deals": [_deal_dict(deal) for deal in kept],
+                    "source_deals": kept,
+                    "total": len(deals_out),
+                }
         return result
 
     async def _fetch_and_parse(

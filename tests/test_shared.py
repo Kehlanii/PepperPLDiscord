@@ -271,8 +271,8 @@ def test_deal_without_title_does_not_stop_the_message(
         pytest.param("category", "control", id="category-control"),
         pytest.param("flight", "control", id="flight-control"),
         pytest.param("alert", "retitle", marks=failing(X6), id="alert-retitle"),
-        pytest.param("category", "retitle", marks=failing(X6), id="category-retitle"),
-        pytest.param("flight", "retitle", marks=failing(X6), id="flight-retitle"),
+        pytest.param("category", "retitle", id="category-retitle"),
+        pytest.param("flight", "retitle", id="flight-retitle"),
     ],
 )
 def test_edited_title_does_not_deliver_the_deal_again(sim: Sim, path: str, case: str) -> None:

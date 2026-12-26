@@ -22,9 +22,6 @@ DEAL_ID = 1400001
 DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
 A2_F3 = "A2/F3: a crash while sending loses or repeats the deal"
-C5_REASON = "C5: a restart longer than the window skips the digest"
-C1_REASON = "C1: a digest never needs a second message"
-REPEAT_REASON = "design: the category digest repeats a message it was unsure about"
 
 
 def unwatch(sim: Sim, query: str = "ryzen") -> None:
@@ -109,14 +106,14 @@ def crash_during_first_send(
         pytest.param("alert", True, 60, id="alert-accepted-60"),
         pytest.param("alert", False, 1, marks=failing(A2_F3), id="alert-refused-1"),
         pytest.param("alert", False, 60, marks=failing(A2_F3), id="alert-refused-60"),
-        pytest.param("category", True, 1, marks=failing(REPEAT_REASON), id="category-accepted-1"),
-        pytest.param("category", True, 60, marks=failing(REPEAT_REASON), id="category-accepted-60"),
+        pytest.param("category", True, 1, id="category-accepted-1"),
+        pytest.param("category", True, 60, id="category-accepted-60"),
         pytest.param("category", False, 1, id="category-refused-1"),
-        pytest.param("category", False, 60, marks=failing(C5_REASON), id="category-refused-60"),
+        pytest.param("category", False, 60, id="category-refused-60"),
         pytest.param("flight", True, 1, id="flight-accepted-1"),
         pytest.param("flight", True, 60, id="flight-accepted-60"),
-        pytest.param("flight", False, 1, marks=failing(A2_F3), id="flight-refused-1"),
-        pytest.param("flight", False, 60, marks=failing(A2_F3), id="flight-refused-60"),
+        pytest.param("flight", False, 1, id="flight-refused-1"),
+        pytest.param("flight", False, 60, id="flight-refused-60"),
     ],
 )
 def test_crash_while_sending_delivers_exactly_once(
@@ -139,36 +136,14 @@ def test_crash_while_sending_delivers_exactly_once(
             "alert", False, "forbidden", marks=failing(A2_F3), id="alert-refused-forbidden"
         ),
         pytest.param("alert", False, "empty", marks=failing(A2_F3), id="alert-refused-empty"),
-        pytest.param(
-            "category",
-            True,
-            "forbidden",
-            marks=failing(REPEAT_REASON),
-            id="category-accepted-forbidden",
-        ),
-        pytest.param(
-            "category",
-            True,
-            "empty",
-            marks=failing(REPEAT_REASON),
-            id="category-accepted-empty",
-        ),
-        pytest.param(
-            "category",
-            False,
-            "forbidden",
-            marks=failing(C5_REASON),
-            id="category-refused-forbidden",
-        ),
-        pytest.param(
-            "category", False, "empty", marks=failing(C5_REASON), id="category-refused-empty"
-        ),
+        pytest.param("category", True, "forbidden", id="category-accepted-forbidden"),
+        pytest.param("category", True, "empty", id="category-accepted-empty"),
+        pytest.param("category", False, "forbidden", id="category-refused-forbidden"),
+        pytest.param("category", False, "empty", id="category-refused-empty"),
         pytest.param("flight", True, "forbidden", id="flight-accepted-forbidden"),
         pytest.param("flight", True, "empty", id="flight-accepted-empty"),
-        pytest.param(
-            "flight", False, "forbidden", marks=failing(A2_F3), id="flight-refused-forbidden"
-        ),
-        pytest.param("flight", False, "empty", marks=failing(A2_F3), id="flight-refused-empty"),
+        pytest.param("flight", False, "forbidden", id="flight-refused-forbidden"),
+        pytest.param("flight", False, "empty", id="flight-refused-empty"),
     ],
 )
 def test_crash_with_unreadable_history_never_loses_the_deal(
@@ -188,7 +163,7 @@ def test_crash_with_unreadable_history_never_loses_the_deal(
     "path",
     [
         pytest.param("alert", id="alert"),
-        pytest.param("category", marks=failing(REPEAT_REASON), id="category"),
+        pytest.param("category", id="category"),
         pytest.param("flight", id="flight"),
     ],
 )
@@ -321,8 +296,8 @@ def test_closed_dm_expires_after_a_day(sim: Sim) -> None:
 @pytest.mark.parametrize(
     "accepted",
     [
-        pytest.param(True, marks=failing(C1_REASON), id="accepted"),
-        pytest.param(False, marks=failing(C1_REASON), id="refused"),
+        pytest.param(True, id="accepted"),
+        pytest.param(False, id="refused"),
     ],
 )
 def test_crash_between_two_digest_messages(sim: Sim, accepted: bool) -> None:

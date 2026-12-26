@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 from support.clock import local
-from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule
@@ -62,11 +61,7 @@ def digests(sim: Sim) -> list[Any]:
     "extra",
     [
         pytest.param(9, id="control"),
-        pytest.param(
-            13,
-            marks=failing("C15: the statistics count deals nobody saw"),
-            id="thirteen",
-        ),
+        pytest.param(13, id="thirteen"),
     ],
 )
 def test_stats_count_only_shown_deals(sim: Sim, extra: int) -> None:

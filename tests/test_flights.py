@@ -17,14 +17,10 @@ MORNING_END = "10:30"
 LONG_TITLE = ("Lotnicza okazja " * 9)[:140]
 LONG_SLUG = ("bilety-lotnicze-" * 9)[:131]
 
-F1 = "F1: marked as sent before Discord accepts the digest"
-F2 = "F2: shows ten, marks all"
-F3 = "F3: a crash after marking loses the digest without a trace"
 F4 = "F4: the hour is taken as UTC"
 F5 = "F5: the .env file is read after the settings were fixed"
 F6 = "F6: one failed morning is not made up the same day"
 F7 = "F7: only the first twenty deals of the page are read"
-F8 = "F8: history is deleted after 30 days"
 
 
 def flight_deal(
@@ -118,8 +114,8 @@ def test_long_deals_are_accepted_by_discord(sim: Sim) -> None:
     "fault",
     [
         pytest.param(None, id="control"),
-        pytest.param(("send", 500, 0, ""), marks=failing(F1), id="send_500"),
-        pytest.param(("send", 403, 50013, "Missing Permissions"), marks=failing(F1), id="send_403"),
+        pytest.param(("send", 500, 0, ""), id="send_500"),
+        pytest.param(("send", 403, 50013, "Missing Permissions"), id="send_403"),
     ],
 )
 def test_refused_digest_is_delivered_later(
@@ -145,7 +141,7 @@ def test_refused_digest_is_delivered_later(
     "count",
     [
         pytest.param(10, id="control"),
-        pytest.param(13, marks=failing(F2), id="thirteen"),
+        pytest.param(13, id="thirteen"),
     ],
 )
 def test_overflowing_flight_digest_shows_every_deal_the_same_morning(sim: Sim, count: int) -> None:
@@ -171,7 +167,7 @@ def test_overflowing_flight_digest_shows_every_deal_the_same_morning(sim: Sim, c
     "crash",
     [
         pytest.param(False, id="control"),
-        pytest.param(True, marks=failing(F3), id="crash_on_send"),
+        pytest.param(True, id="crash_on_send"),
     ],
 )
 def test_crash_while_sending_digest_is_not_silent(sim: Sim, crash: bool) -> None:
@@ -330,7 +326,7 @@ def test_cooler_flight_deal_is_delivered(sim: Sim, hot_count: int) -> None:
     "later",
     [
         pytest.param("2027-02-05", id="control"),
-        pytest.param("2027-02-13", marks=failing(F8), id="after_cleanup"),
+        pytest.param("2027-02-13", id="after_cleanup"),
     ],
 )
 def test_delivered_flight_deal_is_not_sent_again(sim: Sim, later: str) -> None:
