@@ -888,7 +888,7 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5.0" },
-    { name = "selectolax", specifier = ">=0.3.17" },
+    { name = "selectolax", specifier = ">=0.3.17,<1.0" },
 ]
 provides-extras = ["dev"]
 
