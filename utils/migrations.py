@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import glob
 import logging
 import os
 import sqlite3
@@ -175,6 +176,9 @@ async def _apply(conn: aiosqlite.Connection, path: Path, version: int) -> None:
 async def _backup(conn: aiosqlite.Connection, db_path: str, version: int) -> None:
     path = Path(db_path)
     target = path.with_name(f"{path.stem}.before-v{version}{path.suffix}")
+    # a death during an earlier backup leaves these behind
+    for stale in path.parent.glob(f"{glob.escape(target.name)}.*.tmp*"):
+        stale.unlink(missing_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f"{target.name}.", suffix=".tmp")
     os.close(fd)
     tmp = Path(tmp_name)

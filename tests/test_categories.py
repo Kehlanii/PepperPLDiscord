@@ -746,3 +746,21 @@ def test_refused_deal_goes_out_when_the_next_page_is_blocked(sim: Sim) -> None:
     assert len(got) == 1, (
         f"deal {target.id} delivered {len(got)} times with the next day's page blocked, expected 1"
     )
+
+
+def test_startup_flush_does_not_move_a_biweekly_digest(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} biweekly 09:00 <#{CHANNEL}> monday")
+    first = make_deal(1400001, published="2027-01-18 08:20")
+    later = make_deal(1400002, title="Karta graficzna RTX", published="2027-01-31 08:20")
+    sim.site.add(first, later)
+    sim.discord.fail("send", 503)
+    visit(sim, "2027-01-18")
+    require("send" in sim.discord.fault_hits, "the planned send fault was never hit")
+    sim.discord.heal()
+    skip_to(sim, "2027-01-21 12:00")
+    require(sim.discord.delivered(first, channel=CHANNEL), "the leftover did not arrive")
+    visit(sim, "2027-02-01")
+    got = sim.discord.delivered(later, channel=CHANNEL)
+    days = [message.at.date().isoformat() for message in got]
+    assert days == ["2027-02-01"], f"deal {later.id} arrived on {days}, expected 2027-02-01"

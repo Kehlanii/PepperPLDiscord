@@ -8,6 +8,7 @@ import sys
 from typing import Any, cast
 
 import discord
+import pytest
 from support.sim import Sim
 
 DAY = "2027-01-12"
@@ -1030,3 +1031,169 @@ def test_waiting_people_lists_only_persons_with_open_rows(sim: Sim) -> None:
 
     people = sim.call(run)
     assert people == [OTHER], f"waiting_people returned {people}, expected [{OTHER}]"
+
+
+def fail_posts_showing(sim: Sim, thread_id: int, status: int, code: int) -> list[bool]:
+    hits: list[bool] = []
+    original = sim.discord.dispatch
+
+    async def dispatch(method: str, url: Any, body: Any) -> tuple[int, Any]:
+        if method == "POST" and url.path.endswith("/messages"):
+            if str(thread_id) in json.dumps(body.get("embeds")):
+                hits.append(True)
+                return status, {"code": code, "message": "refused"}
+        return await original(method, url, body)
+
+    sim.monkeypatch.setattr(sim.discord, "dispatch", dispatch)
+    return hits
+
+
+def check_once(sim: Sim, thread_ids: list[int], **filters: Any) -> None:
+    for thread_id in thread_ids:
+        shown = delivered_messages(sim, thread_id, **filters)
+        assert len(shown) == 1, (
+            f"deal {thread_id} appears in {len(shown)} messages, expected 1"
+        )
+
+
+@pytest.mark.parametrize(("status", "code"), [(400, 240000), (403, 200000), (400, 0)])
+@pytest.mark.parametrize("kind", ["digest", "person"])
+def test_a_refused_content_does_not_hold_up_the_others(
+    sim: Sim, kind: str, status: int, code: int
+) -> None:
+    sim.boot(f"{DAY} 10:00")
+    is_digest = kind == "digest"
+    recipient = digest(sim, "flights", CHANNEL) if is_digest else person(sim, USER)
+    target: dict[str, Any] = {"channel": CHANNEL} if is_digest else {"user": USER}
+    deals = [make_deal(sim, 1400001 + index) for index in range(12)]
+    offer(sim, recipient, deals)
+    fail_posts_showing(sim, BAD_DEAL, status, code)
+    mark = len(sim.logs)
+    result = flush(sim, recipient)
+    assert (result.sent, result.waiting) == (11, 1), (
+        f"first Flushed was {result}, expected 11 sent and 1 waiting"
+    )
+    again = flush(sim, recipient)
+    assert (again.sent, again.waiting) == (0, 1), (
+        f"second Flushed was {again}, expected nothing sent and 1 waiting"
+    )
+    check_once(sim, [d.thread_id for d in deals if d.thread_id != BAD_DEAL], **target)
+    warnings = [record.getMessage() for record in sim.logged("WARNING", since=mark)]
+    assert len(warnings) == 1, f"logged {warnings}, expected one WARNING"
+
+
+def test_missing_permissions_stop_after_one_post(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001 + index) for index in range(12)])
+    hits = fail_posts_showing(sim, BAD_DEAL, 403, 50013)
+    for number in (1, 2):
+        flush(sim, recipient)
+        assert len(hits) == number, f"{len(hits)} POSTs after {number} flushes, expected {number}"
+    assert not sim.discord.sent(channel=CHANNEL), "a message was sent past the refusal"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_batch_that_always_fails_does_not_block_the_rest(sim: Sim, restart: bool) -> None:
+    sim.boot(f"{DAY} 10:00")
+    batch = list(range(1400002, 1400012))
+    later = list(range(1400101, 1400111))
+    nine = [thread_id for thread_id in batch if thread_id != BAD_DEAL]
+    fail_posts_showing(sim, BAD_DEAL, 500, 0)
+
+    def run() -> None:
+        flush(sim, digest(sim, "category:1", CHANNEL))
+
+    offer(sim, digest(sim, "category:1", CHANNEL), [make_deal(sim, i) for i in batch])
+    run()
+    offer(sim, digest(sim, "category:1", CHANNEL), [make_deal(sim, i) for i in later])
+    run()
+    run()
+    check_once(sim, later, channel=CHANNEL)
+    for number in range(4, 16):
+        if restart and number == 6:
+            sim.boot()
+        run()
+    check_once(sim, later + nine, channel=CHANNEL)
+    assert not delivered_messages(sim, BAD_DEAL, channel=CHANNEL), "the bad deal arrived"
+
+
+def test_a_second_uncertain_send_is_looked_up_from_its_own_time(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "category:1", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    sim.discord.fail("send", 503, channel=CHANNEL)
+    flush(sim, recipient)
+    sim.discord.heal()
+    sim.run_for(minutes=1)
+    for _ in range(600):
+        sim.discord.gateway_message_payload(USER, "hej", admin=False, channel_id=CHANNEL)
+    sim.run_for(minutes=10)
+    broken = answer_503(sim)
+    flush(sim, recipient)
+    broken[0] = False
+    sim.run_for(minutes=10)
+    result = flush(sim, recipient)
+    assert result.sent == 1, f"Flushed.sent was {result.sent}, expected 1"
+    check_once(sim, [1400001], channel=CHANNEL)
+
+
+def test_the_delivery_of_another_recipient_is_not_taken(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    first = digest(sim, "category:1", CHANNEL)
+    second = digest(sim, "category:2", CHANNEL)
+    offer(sim, first, [make_deal(sim, 1400001)])
+    offer(sim, second, [make_deal(sim, 1400001)])
+    sim.discord.fail("send", 503, channel=CHANNEL)
+    flush(sim, first)
+    sim.discord.heal()
+    flush(sim, second)
+    result = flush(sim, first)
+    assert result.sent == 1, f"Flushed.sent was {result.sent}, expected 1"
+    ids = [message.id for message in sim.discord.sent(channel=CHANNEL)]
+    assert len(ids) == 2, f"{len(ids)} messages were sent, expected 2"
+    stored = [rows(sim, key)[0][4] for key in ("category:2", "category:1")]
+    assert stored == ids, f"stored message ids were {stored}, expected {ids}"
+
+
+def test_unknown_own_member_and_empty_history_is_unreadable(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    sim.discord.fail("send", 503, channel=CHANNEL)
+    flush(sim, recipient)
+    sim.discord.heal()
+    sim.monkeypatch.setattr(discord.Guild, "me", property(lambda guild: None))
+    mark = len(sim.logs)
+    result = flush(sim, recipient)
+    assert result.sent == 1, f"Flushed.sent was {result.sent}, expected 1"
+    warnings = [record.getMessage() for record in sim.logged("WARNING", since=mark)]
+    assert len(warnings) == 1, f"logged {warnings}, expected one WARNING"
+    assert "may not read message history" in warnings[0], f"WARNING was {warnings[0]!r}, expected the unreadable history"
+
+
+@pytest.mark.parametrize("kind", ["digest", "person"])
+def test_an_unreadable_stored_deal_does_not_block_the_others(sim: Sim, kind: str) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL) if kind == "digest" else person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001), make_deal(sim, BAD_DEAL)])
+
+    async def corrupt(bot: Any) -> None:
+        async with bot.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE deliveries SET deal = '{' WHERE thread_id = ?", (BAD_DEAL,)
+            )
+
+    sim.call(corrupt)
+    mark = len(sim.logs)
+    result = flush(sim, recipient)
+    flush(sim, recipient)
+    assert (result.sent, result.waiting) == (1, 0), (
+        f"Flushed was {result}, expected 1 sent and 0 waiting"
+    )
+    stored = {row[0]: (row[1], row[5]) for row in rows(sim, recipient.key)}
+    assert stored[BAD_DEAL] == ("expired", "unreadable stored deal"), f"rows were {stored}, expected the bad deal expired"
+    errors = [record.getMessage() for record in sim.logged("ERROR", since=mark)]
+    assert len(errors) == 1, f"logged {errors}, expected one ERROR"
+    assert str(BAD_DEAL) in errors[0], f"ERROR {errors[0]!r} does not name the deal"
+    assert recipient.key in errors[0], f"ERROR {errors[0]!r} does not name the recipient"

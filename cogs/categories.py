@@ -97,14 +97,16 @@ class CategoriesCog(commands.Cog):
             await self.bot.db.update_category_stats(
                 category["id"], 0, 0, errors=1,
             )
-        await self._deliver(category, recipient, fetched)
+        if await self._deliver(category, recipient, fetched) > 0:
+            # only a scheduled run sets the rhythm, the startup flush must not
+            await self.bot.db.update_category_last_run(category["id"])
 
     async def _deliver(
         self,
         category: dict[str, Any],
         recipient: Recipient,
         fetched: int | None,
-    ) -> None:
+    ) -> int:
         outcome = await self.bot.outbox.flush(
             recipient, lambda deals: self._digest_embed(category, deals),
         )
@@ -117,7 +119,6 @@ class CategoriesCog(commands.Cog):
                 category["guild_id"], category["slug"], "disabled",
             )
         if outcome.sent > 0:
-            await self.bot.db.update_category_last_run(category["id"])
             logger.info(
                 "Sent %d deals for category %s", outcome.sent, category["slug"],
             )
@@ -125,6 +126,7 @@ class CategoriesCog(commands.Cog):
             await self.bot.db.update_category_stats(
                 category["id"], fetched or 0, outcome.sent,
             )
+        return outcome.sent
 
     async def _preview_digest(
         self,

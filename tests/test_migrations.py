@@ -338,6 +338,30 @@ def test_rewrite_backs_up_the_database_first(tmp_path: Path) -> None:
     assert rows_by_table(path, ("notes",))["notes"] == [], "rewrite did not run"
 
 
+def test_backup_removes_the_leftovers_of_a_died_one(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(folder, "001_notes.sql", "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n")
+    write_migration(folder, "002_rewrite.sql", "DELETE FROM notes;\n")
+    migrations = (
+        Migration(1, "001_notes.sql"),
+        Migration(2, "002_rewrite.sql", rewrites_data=True),
+    )
+    path = tmp_path / "pepperbot.db"
+    asyncio.run(run_migrations(path, migrations[:1], folder))
+    leftovers = [
+        tmp_path / "pepperbot.before-v2.db.dead.tmp",
+        tmp_path / "pepperbot.before-v2.db.dead.tmp-journal",
+    ]
+    for leftover in leftovers:
+        leftover.write_bytes(b"half")
+
+    asyncio.run(run_migrations(path, migrations, folder))
+
+    found = [leftover.name for leftover in leftovers if leftover.exists()]
+    assert found == [], f"leftovers {found} are still there"
+    assert (tmp_path / "pepperbot.before-v2.db").exists(), "the backup is missing"
+
+
 def test_new_database_gets_no_backup(tmp_path: Path) -> None:
     folder = tmp_path / "migrations"
     write_migration(folder, "001_notes.sql", "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n")
