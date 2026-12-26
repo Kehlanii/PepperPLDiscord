@@ -2,16 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import io
+import json
 import time
+from pathlib import Path
 from typing import Any, cast
 from xml.etree import ElementTree
 
 import aiohttp
 import discord
 import pytest
+from selectolax.parser import HTMLParser
 from support.clock import local
+from support.discord_api import OWNER_USER_ID
 from support.pepper import Deal, group_page
 from support.sim import Sim, require
+
+FEED_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "feed.xml"
+PEPPER_NS = "{http://www.pepper.com/rss}"
 
 
 def test_real_library_errors(sim: Sim) -> None:
@@ -206,15 +214,17 @@ def test_kill_discards_open_transaction(sim: Sim) -> None:
     sim.boot()
 
     async def open_transaction(bot: Any) -> None:
-        await bot.db.conn.execute("INSERT INTO sent_deals (deal_id) VALUES (?)", ("first",))
+        await bot.db.conn.execute("CREATE TABLE harness_rows (name TEXT)")
         await bot.db.conn.commit()
-        await bot.db.conn.execute("INSERT INTO sent_deals (deal_id) VALUES (?)", ("second",))
+        await bot.db.conn.execute("INSERT INTO harness_rows (name) VALUES (?)", ("first",))
+        await bot.db.conn.commit()
+        await bot.db.conn.execute("INSERT INTO harness_rows (name) VALUES (?)", ("second",))
 
     sim.call(open_transaction)
     sim.kill()
     assert not sim.alive
     sim.boot()
-    rows = sim.sql("SELECT deal_id FROM sent_deals")
+    rows = sim.sql("SELECT name FROM harness_rows")
     assert [row[0] for row in rows] == ["first"]
 
 
@@ -234,44 +244,104 @@ def test_category_trigger_permissions(sim: Sim) -> None:
     assert sim.slash(2, "category trigger", slug="podzespoly-komputerowe", admin=True)
 
 
+def page_deals(text: str) -> list[dict[str, Any]]:
+    deals: list[dict[str, Any]] = []
+    for element in HTMLParser(text).css("[data-vue3]"):
+        raw = element.attributes.get("data-vue3") or ""
+        if "ThreadMainListItemNormalizer" not in raw:
+            continue
+        vue = json.loads(raw)
+        if vue.get("name") != "ThreadMainListItemNormalizer":
+            continue
+        deals.append(vue["props"]["thread"])
+    return deals
+
+
 def test_fixture_page_and_deal_page(sim: Sim) -> None:
     sim.boot()
-    from utils.scraper import PepperScraper
-
-    scraper = PepperScraper(cast(aiohttp.ClientSession, None))
-    fixture_deals = scraper._extract_deals(group_page())
+    fixture_deals = page_deals(group_page())
     assert len(fixture_deals) == 4
-    assert [deal["price"] for deal in fixture_deals[:2]] == [
-        "119 zł",
-        "465.99 zł",
-    ]
+    assert [deal["price"] for deal in fixture_deals] == [119, 465.99, None, 0]
 
     deal = Deal(id=1410864, title="Karta graficzna RTX 4070", temperature=321.5, price=99.99)
-    built = scraper._extract_deals(sim.site._page_html([deal], 1))
+    built = page_deals(sim.site._page_html([deal], 1))
     assert len(built) == 1
     assert built[0]["title"] == deal.title
-    assert built[0]["link"] == deal.url
-    assert built[0]["price"] == f"{deal.price} zł"
-    assert built[0]["temperature"] == int(deal.temperature)
+    assert built[0]["titleSlug"] == deal.slug_value
+    assert built[0]["price"] == deal.price
+    assert built[0]["temperature"] == deal.temperature
+
+
+def fetch_with_headers(
+    sim: Sim,
+    path: str,
+    params: dict[str, str] | None = None,
+    **kwargs: Any,
+) -> tuple[int, str, dict[str, str]]:
+    async def request(bot: Any) -> tuple[int, str, dict[str, str]]:
+        url = f"https://www.pepper.pl{path}"
+        async with bot.session.get(url, params=params, **kwargs) as response:
+            status: int = response.status
+            text: str = await response.text()
+            headers = {key.lower(): value for key, value in response.headers.items()}
+            return status, text, headers
+
+    result: tuple[int, str, dict[str, str]] = sim.call(request)
+    return result
 
 
 def fetch(sim: Sim, path: str, params: dict[str, str] | None = None) -> tuple[int, str]:
-    async def request(bot: Any) -> tuple[int, str]:
-        url = f"https://www.pepper.pl{path}"
-        async with bot.session.get(url, params=params) as response:
-            status: int = response.status
-            text: str = await response.text()
-            return status, text
+    status, text, _ = fetch_with_headers(sim, path, params)
+    return status, text
 
-    result: tuple[int, str] = sim.call(request)
-    return result
+
+def parse_feed(text: str) -> ElementTree.Element:
+    return ElementTree.fromstring(text)  # noqa: S314
+
+
+def feed_namespaces(text: str) -> list[tuple[str, str]]:
+    namespaces: list[tuple[str, str]] = []
+    for event, value in ElementTree.iterparse(  # noqa: S314
+        io.StringIO(text), events=("start-ns",)
+    ):
+        if event == "start-ns":
+            prefix, uri = cast(tuple[str, str], value)
+            namespaces.append((prefix, uri))
+    return namespaces
+
+
+def feed_channel_children(
+    root: ElementTree.Element,
+) -> list[tuple[str, str | None, tuple[tuple[str, str], ...]]]:
+    channel = root.find("channel")
+    assert channel is not None
+    return [
+        (child.tag, child.text, tuple(child.attrib.items()))
+        for child in channel
+        if child.tag != "item"
+    ]
+
+
+def feed_item_shape(item: ElementTree.Element) -> list[tuple[str, tuple[str, ...]]]:
+    return [(child.tag, tuple(child.attrib)) for child in item]
+
+
+def item_by_guid(root: ElementTree.Element, guid: str) -> ElementTree.Element:
+    for item in root.findall("./channel/item"):
+        if item.findtext("guid") == guid:
+            return item
+    pytest.fail(f"missing feed item for {guid}")
+
+
+def item_by_title(root: ElementTree.Element, title: str) -> ElementTree.Element:
+    for item in root.findall("./channel/item"):
+        if item.findtext("title") == title:
+            return item
+    pytest.fail(f"missing feed item {title}")
 
 
 def test_site_order_and_visibility(sim: Sim) -> None:
     sim.boot()
-    from utils.scraper import PepperScraper
-
-    scraper = PepperScraper(cast(aiohttp.ClientSession, None))
     group = [
         Deal(id=2000 + index, title=f"Okazja {index}", temperature=index) for index in range(1, 36)
     ]
@@ -282,18 +352,18 @@ def test_site_order_and_visibility(sim: Sim) -> None:
         published="2027-01-05 09:30",
     )
     sim.site.add(*group, future)
-    hottest_first = [deal.url for deal in reversed(group)]
+    hottest_first = [str(deal.id) for deal in reversed(group)]
 
     status, text = fetch(sim, "/grupa/podzespoly-komputerowe")
     assert status == 200
-    first_page = scraper._extract_deals(text)
-    assert [deal["link"] for deal in first_page] == hottest_first[:30]
-    assert future.url not in hottest_first[:30]
+    first_page = page_deals(text)
+    assert [deal["threadId"] for deal in first_page] == hottest_first[:30]
+    assert str(future.id) not in hottest_first[:30]
 
     status, text = fetch(sim, "/grupa/podzespoly-komputerowe", {"page": "2"})
     assert status == 200
-    second_page = scraper._extract_deals(text)
-    assert [deal["link"] for deal in second_page] == hottest_first[30:]
+    second_page = page_deals(text)
+    assert [deal["threadId"] for deal in second_page] == hottest_first[30:]
     assert len(second_page) == 5
 
     status, _ = fetch(sim, "/grupa/nie-istnieje")
@@ -321,11 +391,17 @@ def test_site_order_and_visibility(sim: Sim) -> None:
 
     status, text = fetch(sim, "/search", {"q": "procesor ryzen"})
     assert status == 200
-    found = scraper._extract_deals(text)
-    assert [deal["link"] for deal in found] == [newest.url, oldest.url]
+    found = page_deals(text)
+    assert [deal["threadId"] for deal in found] == [str(newest.id), str(oldest.id)]
 
+    before_rss = len(sim.site.requests)
     status, text = fetch(sim, "/rss/nowe")
     assert status == 200
+    recent = sim.site.requests[before_rss:]
+    assert [(request.path_qs, request.status) for request in recent] == [
+        ("/rss/nowe", 301),
+        ("/rss/wszystkie", 200),
+    ]
     root = ElementTree.fromstring(text)  # noqa: S314
     items = root.findall("./channel/item")
     assert items[0].findtext("title") == newest.title
@@ -334,22 +410,21 @@ def test_site_order_and_visibility(sim: Sim) -> None:
     sim.run_until("2027-01-05 09:31")
     status, text = fetch(sim, "/grupa/podzespoly-komputerowe")
     assert status == 200
-    later = scraper._extract_deals(text)
+    later = page_deals(text)
     assert len(later) == 30
-    assert later[0]["link"] == future.url
+    assert later[0]["threadId"] == str(future.id)
 
 
 def test_group_page_visibility_during_repeated_hour(sim: Sim) -> None:
     sim.boot("2027-10-31 01:30")
     sim.run_until("2027-10-31 02:29", fold=1)
-    from utils.scraper import PepperScraper
 
     deal = Deal(id=3000, title="Okazja w powtorzonej godzinie", published="2027-10-31 02:45")
     sim.site.add(deal)
     status, text = fetch(sim, "/grupa/podzespoly-komputerowe")
     assert status == 200
-    found = PepperScraper(cast(aiohttp.ClientSession, None))._extract_deals(text)
-    assert [entry["link"] for entry in found] == [deal.url]
+    found = page_deals(text)
+    assert [entry["threadId"] for entry in found] == [str(deal.id)]
 
 
 def test_watch_delivers_once(sim: Sim) -> None:
@@ -410,10 +485,23 @@ def test_site_timeout_uses_smallest_limit(sim: Sim) -> None:
             status: int = response.status
             return status
 
-    with pytest.raises(aiohttp.ServerTimeoutError):
+    with pytest.raises(asyncio.TimeoutError) as error:
         sim.call(request)
+    assert not isinstance(error.value, aiohttp.ServerTimeoutError)
     elapsed = (sim.now - started).total_seconds()
     assert 2 <= elapsed < 3
+
+    started = sim.now
+
+    async def no_limit(bot: Any) -> int:
+        async with bot.session.get("https://www.pepper.pl/", timeout=None) as response:
+            status: int = response.status
+            return status
+
+    with pytest.raises(aiohttp.ServerDisconnectedError):
+        sim.call(no_limit)
+    elapsed = (sim.now - started).total_seconds()
+    assert elapsed >= 300
 
 
 def test_site_fault_exclude(sim: Sim) -> None:
@@ -434,6 +522,252 @@ def test_site_fault_exclude(sim: Sim) -> None:
     with pytest.raises(aiohttp.ServerTimeoutError):
         fetch(sim, "/")
     assert (sim.now - started).total_seconds() >= 10
+
+
+def test_feed_matches_saved_fixture(sim: Sim) -> None:
+    sim.boot()
+    priced = Deal(id=7101, title="Okazja z cena", price=113, merchant="x-kom")
+    unpriced = Deal(id=7102, title="Okazja bez ceny", price=None, merchant="T-Mobile")
+    sim.site.add(priced, unpriced)
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+
+    fixture_text = FEED_FIXTURE.read_text("utf-8")
+    fixture_root = parse_feed(fixture_text)
+    fake_root = parse_feed(text)
+
+    assert fake_root.tag == fixture_root.tag
+    assert fake_root.attrib == fixture_root.attrib
+    assert feed_namespaces(text) == feed_namespaces(fixture_text)
+    assert feed_channel_children(fake_root) == feed_channel_children(fixture_root)
+    assert text.split("<item", 1)[0] == fixture_text.split("<item", 1)[0]
+
+    fixture_items = fixture_root.findall("./channel/item")
+    require(len(fixture_items) == 6, "fixture feed should have six items")
+    assert feed_item_shape(item_by_title(fake_root, priced.title)) == feed_item_shape(
+        fixture_items[0]
+    )
+    assert feed_item_shape(item_by_title(fake_root, unpriced.title)) == feed_item_shape(
+        fixture_items[1]
+    )
+
+
+@pytest.mark.parametrize(
+    ("price", "expected"),
+    [
+        (113, "113zł"),
+        (19.98, "19,98zł"),
+        (2299, "2 299zł"),
+        (1137.88, "1 137,88zł"),
+        (0, None),
+        (None, None),
+    ],
+)
+def test_feed_price_format(sim: Sim, price: float | int | None, expected: str | None) -> None:
+    sim.boot()
+    deal = Deal(id=7201, title="Cena testowa", price=price)
+    sim.site.add(deal)
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    item = item_by_guid(parse_feed(text), deal.url)
+    merchant = item.find(f"{PEPPER_NS}merchant")
+    assert merchant is not None
+    assert merchant.get("price") == expected
+    description = item.findtext("description") or ""
+    if expected is None:
+        assert description.startswith("<strong>x-kom</strong>")
+    else:
+        assert f"<strong>{expected} - x-kom</strong>" in description
+
+
+def test_feed_from_delays_only_the_feed(sim: Sim) -> None:
+    sim.boot()
+
+    older = Deal(
+        id=7301,
+        title="Okazja z opoznionym feedem",
+        published="2027-01-05 08:00",
+        feed_from="2027-01-05 09:00",
+    )
+    newer = Deal(id=7302, title="Nowsza okazja", published="2027-01-05 08:30")
+    sim.site.add(older, newer)
+
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    assert [item.findtext("title") for item in parse_feed(text).findall("./channel/item")] == [
+        newer.title
+    ]
+    status, html_text = fetch(sim, "/grupa/podzespoly-komputerowe")
+    assert status == 200
+    assert {deal["threadId"] for deal in page_deals(html_text)} == {str(older.id), str(newer.id)}
+
+    sim.run_until("2027-01-05 09:01")
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    assert [item.findtext("title") for item in parse_feed(text).findall("./channel/item")] == [
+        newer.title,
+        older.title,
+    ]
+    status, html_text = fetch(sim, "/grupa/podzespoly-komputerowe")
+    assert status == 200
+    assert {deal["threadId"] for deal in page_deals(html_text)} == {str(older.id), str(newer.id)}
+
+
+def test_feed_lists_newest_thirty_by_posting_time(sim: Sim) -> None:
+    sim.boot()
+    deals = [
+        Deal(id=7400 + index, title=f"Okazja {index}", published=f"2027-01-05 08:{index:02d}")
+        for index in range(35)
+    ]
+    sim.site.add(*deals)
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    titles = [item.findtext("title") for item in parse_feed(text).findall("./channel/item")]
+    assert titles == [f"Okazja {index}" for index in range(34, 4, -1)]
+
+
+def test_feed_filters_and_patch_remove_fields(sim: Sim) -> None:
+    sim.boot()
+    first = Deal(id=7501, title="Pierwsza okazja")
+    second = Deal(id=7502, title="Druga okazja")
+    sim.site.add(first, second)
+
+    def drop_category_for_first(item: dict[str, Any]) -> dict[str, Any]:
+        if item["guid"] == first.url:
+            return {key: value for key, value in item.items() if key != "category"}
+        return item
+
+    def drop_title_for_all(item: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in item.items() if key != "title"}
+
+    first.feed_patch["description"] = None
+    sim.site.feed_filters.extend([drop_category_for_first, drop_title_for_all])
+
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    root = parse_feed(text)
+    first_item = item_by_guid(root, first.url)
+    second_item = item_by_guid(root, second.url)
+    assert first_item.find("title") is None
+    assert second_item.find("title") is None
+    assert first_item.find("category") is None
+    assert second_item.find("category") is not None
+    assert first_item.find("description") is None
+    assert second_item.find("description") is not None
+
+
+def test_thread_filters_and_patch_do_not_change_feed(sim: Sim) -> None:
+    sim.boot()
+    deal = Deal(id=7551, title="Oryginalna okazja", price=99.99)
+    deal.patch = {"title": "Patchowana okazja", "price": 1}
+    sim.site.add(deal)
+
+    def rename(thread: dict[str, Any]) -> dict[str, Any]:
+        updated = dict(thread)
+        updated["title"] = "Filtrowana okazja"
+        updated["merchant"] = {"merchantName": "Inny sklep"}
+        return updated
+
+    sim.site.thread_filters.append(rename)
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    item = item_by_guid(parse_feed(text), deal.url)
+    assert item.findtext("title") == deal.title
+    merchant = item.find(f"{PEPPER_NS}merchant")
+    assert merchant is not None
+    assert merchant.get("name") == deal.merchant
+    assert merchant.get("price") == "99,99zł"
+
+
+def test_pages_and_feed_fail_independently(sim: Sim) -> None:
+    sim.boot()
+    sim.site.add(Deal(id=7601, title="Okazja testowa"))
+
+    sim.site.fail(403, exclude="/rss")
+    assert fetch(sim, "/")[0] == 403
+    assert fetch(sim, "/grupa/podzespoly-komputerowe")[0] == 403
+    assert fetch(sim, "/search", {"q": "okazja"})[0] == 403
+    assert fetch(sim, "/rss/wszystkie")[0] == 200
+
+    sim.site.heal()
+    sim.site.fail(403, "/rss")
+    assert fetch(sim, "/rss/nowe")[0] == 403
+    assert fetch(sim, "/rss/wszystkie")[0] == 403
+    assert fetch(sim, "/grupa/podzespoly-komputerowe")[0] == 200
+
+
+def test_retry_after_header(sim: Sim) -> None:
+    sim.boot()
+    sim.site.fail(429, retry_after=30)
+    status, _, headers = fetch_with_headers(sim, "/")
+    assert status == 429
+    assert headers.get("retry-after") == "30"
+
+    sim.site.heal()
+    sim.site.fail(429)
+    status, _, headers = fetch_with_headers(sim, "/")
+    assert status == 429
+    assert "retry-after" not in headers
+
+
+def test_rss_redirect(sim: Sim) -> None:
+    sim.boot()
+    deal = Deal(id=7701, title="Okazja")
+    sim.site.add(deal)
+    before = len(sim.site.requests)
+
+    status, text, headers = fetch_with_headers(sim, "/rss/nowe", allow_redirects=False)
+    assert status == 301
+    assert headers.get("location") == "https://www.pepper.pl/rss/wszystkie"
+    assert text == ""
+
+    async def fetch_history(bot: Any) -> tuple[int, list[int], str]:
+        async with bot.session.get("https://www.pepper.pl/rss/nowe") as response:
+            status: int = response.status
+            history = [entry.status for entry in response.history]
+            body: str = await response.text()
+            return status, history, body
+
+    status, history, body = sim.call(fetch_history)
+    assert status == 200
+    assert history == [301]
+    assert deal.title in body
+    assert [(request.path_qs, request.status) for request in sim.site.requests[before:]] == [
+        ("/rss/nowe", 301),
+        ("/rss/nowe", 301),
+        ("/rss/wszystkie", 200),
+    ]
+
+
+def test_feed_main_categories(sim: Sim) -> None:
+    sim.boot()
+    deals = [
+        Deal(id=7801, title="Karta graficzna", groups=("podzespoly-komputerowe",)),
+        Deal(id=7802, title="Sluchawki", groups=("elektronika",)),
+        Deal(id=7803, title="Lot do Rzymu", groups=("bilety-lotnicze",)),
+        Deal(id=7804, title="Gra planszowa", groups=("gry",)),
+        Deal(id=7805, title="Meble", groups=("dom-i-ogrod",)),
+        Deal(
+            id=7806,
+            title="Okazja z wlasna kategoria",
+            groups=("podzespoly-komputerowe",),
+            category="Kategoria reczna",
+        ),
+    ]
+    sim.site.add(*deals)
+    status, text = fetch(sim, "/rss/wszystkie")
+    assert status == 200
+    root = parse_feed(text)
+    expected = {
+        deals[0].url: "Elektronika",
+        deals[1].url: "Elektronika",
+        deals[2].url: "Podróże",
+        deals[3].url: "Gaming",
+        deals[4].url: "Dom i mieszkanie",
+        deals[5].url: "Kategoria reczna",
+    }
+    for guid, category in expected.items():
+        assert item_by_guid(root, guid).findtext("category") == category
 
 
 def test_database_call_in_flight_at_death(sim: Sim) -> None:
@@ -513,3 +847,122 @@ def test_send_nonce_deduplicates_across_restart(sim: Sim) -> None:
     assert len(sent) == 2
     assert first.id == second.id
     assert third.id != first.id
+
+
+def test_nonce_length_is_limited_to_25(sim: Sim) -> None:
+    sim.boot()
+
+    async def send(bot: Any, nonce: str) -> None:
+        await bot.get_channel(1001).send("x", nonce=nonce)
+
+    sim.call(lambda bot: send(bot, "a" * 25))
+    assert len(sim.discord.sent(channel=1001)) == 1
+    with pytest.raises(discord.HTTPException) as refused:
+        sim.call(lambda bot: send(bot, "a" * 26))
+    assert refused.value.status == 400
+    assert refused.value.code == 50035
+    assert "nonce" in refused.value.text
+    assert len(sim.discord.sent(channel=1001)) == 1
+
+
+def test_nonce_window_expires(sim: Sim) -> None:
+    sim.boot()
+
+    def send_same() -> discord.Message:
+        async def send(bot: Any) -> discord.Message:
+            message: discord.Message = await bot.get_channel(1001).send("x", nonce="same")
+            return message
+
+        result: discord.Message = sim.call(send)
+        return result
+
+    first = send_same()
+    assert send_same().id == first.id
+    assert len(sim.discord.sent(channel=1001)) == 1
+    sim.run_for(minutes=6)
+    assert send_same().id != first.id
+    assert len(sim.discord.sent(channel=1001)) == 2
+
+
+def test_history_after_returns_oldest_messages(sim: Sim) -> None:
+    sim.boot()
+    before = sim.now - datetime.timedelta(seconds=1)
+
+    async def exercise(bot: Any) -> tuple[list[str], list[str], list[str], list[str]]:
+        channel = bot.get_channel(1001)
+        dm = await (await bot.fetch_user(3)).create_dm()
+        for index in range(5):
+            await channel.send(f"g{index}")
+            await dm.send(f"d{index}")
+        guild_oldest = [message.content async for message in channel.history(after=before, limit=2)]
+        guild_newest = [message.content async for message in channel.history(limit=2)]
+        dm_oldest = [message.content async for message in dm.history(after=before, limit=2)]
+        dm_newest = [message.content async for message in dm.history(limit=2)]
+        return guild_oldest, guild_newest, dm_oldest, dm_newest
+
+    guild_oldest, guild_newest, dm_oldest, dm_newest = sim.call(exercise)
+    assert guild_oldest == ["g0", "g1"]
+    assert guild_newest == ["g4", "g3"]
+    assert dm_oldest == ["d0", "d1"]
+    assert dm_newest == ["d4", "d3"]
+
+
+def test_history_fault_refuses_only_its_channel(sim: Sim) -> None:
+    sim.boot()
+    sim.discord.fail("history", 403, 50001, "Missing Access", channel=1001)
+
+    async def read_channel(bot: Any) -> list[int]:
+        return [message.id async for message in bot.get_channel(1001).history(limit=5)]
+
+    with pytest.raises(discord.Forbidden) as forbidden:
+        sim.call(read_channel)
+    assert forbidden.value.status == 403
+    assert forbidden.value.code == 50001
+    assert sim.discord.fault_hits.count("history") == 1
+
+    async def send(bot: Any) -> None:
+        await bot.get_channel(1001).send("still works")
+
+    sim.call(send)
+    assert len(sim.discord.sent(channel=1001)) == 1
+
+    sim.discord.heal()
+    sim.discord.fail("history", 403, 50001, "Missing Access", user=3)
+
+    async def read_dm(bot: Any, user_id: int) -> int:
+        dm = await (await bot.fetch_user(user_id)).create_dm()
+        return len([message.id async for message in dm.history(limit=5)])
+
+    with pytest.raises(discord.Forbidden):
+        sim.call(lambda bot: read_dm(bot, 3))
+    assert sim.discord.fault_hits.count("history") == 2
+    assert sim.call(lambda bot: read_dm(bot, 2)) == 0
+    assert sim.discord.fault_hits.count("history") == 2
+
+
+def test_crash_on_second_send(sim: Sim) -> None:
+    sim.boot()
+    sim.discord.crash_on_send(accepted=True, after=1)
+    completed: list[str] = []
+
+    async def send_two(bot: Any) -> None:
+        channel = bot.get_channel(1001)
+        await channel.send("first")
+        completed.append("first")
+        await channel.send("second")
+        completed.append("second")
+
+    sim.call(send_two)
+    assert completed == ["first"]
+    assert len(sim.discord.sent(channel=1001)) == 2
+    assert not sim.alive
+
+
+def test_application_owner_is_owner_user_id(sim: Sim) -> None:
+    sim.boot()
+
+    async def owner_id(bot: Any) -> int:
+        info = await bot.application_info()
+        return int(info.owner.id)
+
+    assert sim.call(owner_id) == OWNER_USER_ID

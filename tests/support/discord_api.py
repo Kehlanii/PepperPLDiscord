@@ -21,6 +21,7 @@ DEALS_CHANNEL_ID = 1001
 GENERAL_CHANNEL_ID = 1002
 ADMIN_USER_ID = 2
 MEMBER_USER_ID = 3
+OWNER_USER_ID = 4
 DM_CHANNEL_BASE = 70_000
 DISCORD_EPOCH_MS = 1_420_070_400_000
 DISCORD_EPOCH = datetime.datetime(2015, 1, 1, tzinfo=datetime.timezone.utc)
@@ -241,6 +242,7 @@ class FakeDiscord:
         self.guild_available = True
         self._faults: list[_Fault] = []
         self._crash: bool | None = None
+        self._crash_after = 0
         self._last_snowflake_ms = -1
         self._snowflake_counter = 0
         self._nonces: dict[int, dict[str, tuple[int, datetime.datetime]]] = {}
@@ -263,7 +265,7 @@ class FakeDiscord:
             "icon": None,
             "verify_key": "x",
             "flags": 0,
-            "owner": _user_payload(ADMIN_USER_ID),
+            "owner": _user_payload(OWNER_USER_ID),
             "team": None,
             "summary": "",
             "rpc_origins": [],
@@ -341,8 +343,9 @@ class FakeDiscord:
     def heal(self) -> None:
         self._faults.clear()
 
-    def crash_on_send(self, *, accepted: bool) -> None:
+    def crash_on_send(self, *, accepted: bool, after: int = 0) -> None:
         self._crash = accepted
+        self._crash_after = after
 
     def sent(
         self,
@@ -490,6 +493,9 @@ class FakeDiscord:
             total += _embed_text_length(embed)
         if total > MAX_EMBED_TEXT:
             errors["embed_total"] = "must be 6000 or fewer in length"
+        nonce = body.get("nonce")
+        if nonce is not None and len(str(nonce)) > 25:
+            errors["nonce"] = "must be 25 or fewer in length"
         if not content_text and not embeds:
             errors["message"] = "Cannot send an empty message"
         if not errors:
@@ -574,14 +580,17 @@ class FakeDiscord:
                 if repeated is not None:
                     return 200, repeated
         if self._crash is not None:
-            accepted = self._crash
-            self._crash = None
-            if accepted:
-                self._create_message(channel_id, body, kind, user_id)
-            self.sim.crash()
-            loop = asyncio.get_running_loop()
-            await loop.create_future()
-            return 0, None
+            if self._crash_after > 0:
+                self._crash_after -= 1
+            else:
+                accepted = self._crash
+                self._crash = None
+                if accepted:
+                    self._create_message(channel_id, body, kind, user_id)
+                self.sim.crash()
+                loop = asyncio.get_running_loop()
+                await loop.create_future()
+                return 0, None
         message = self._create_message(channel_id, body, kind, user_id)
         return 200, self._payloads[message.id]
 
@@ -850,6 +859,10 @@ class FakeDiscord:
         info = self._channel_info(channel_id)
         if info is None:
             return 404, {"code": 10003, "message": "Unknown Channel"}
+        fault = self._fault_for("history", user=info[1], channel=channel_id)
+        if fault is not None:
+            self.fault_hits.append("history")
+            return fault.status, {"code": fault.code, "message": fault.message}
         messages = [
             payload
             for message_id, payload in self._payloads.items()
@@ -864,6 +877,7 @@ class FakeDiscord:
             if before_id is not None:
                 messages = [m for m in messages if int(m["id"]) < before_id]
         after = url.query.get("after")
+        after_id: int | None = None
         if after is not None:
             try:
                 after_id = int(after)
@@ -871,7 +885,6 @@ class FakeDiscord:
                 after_id = None
             if after_id is not None:
                 messages = [m for m in messages if int(m["id"]) > after_id]
-        messages.sort(key=lambda m: int(m["id"]), reverse=True)
         raw_limit = url.query.get("limit")
         limit = 50
         if raw_limit is not None:
@@ -879,4 +892,8 @@ class FakeDiscord:
                 limit = max(1, min(100, int(raw_limit)))
             except ValueError:
                 limit = 50
+        messages.sort(key=lambda m: int(m["id"]))
+        if after_id is not None:
+            return 200, list(reversed(messages[:limit]))
+        messages.reverse()
         return 200, messages[:limit]

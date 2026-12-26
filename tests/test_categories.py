@@ -404,6 +404,7 @@ def test_discord_outage_does_not_disable_schedule(sim: Sim, outage: bool) -> Non
     if outage:
         sim.discord.guild_available = False
         sim.discord.fail("fetch_channel", 503)
+        sim.discord.fail("send", 503, channel=CHANNEL)
     sim.kill()
     sim.boot("2027-01-13 08:50")
     if outage:

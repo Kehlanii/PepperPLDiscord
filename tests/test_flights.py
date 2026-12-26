@@ -267,6 +267,7 @@ def test_failed_morning_is_made_up_same_day(sim: Sim, case: str) -> None:
     if case == "channel_unavailable":
         sim.discord.guild_available = False
         sim.discord.fail("fetch_channel", 503)
+        sim.discord.fail("send", 503, channel=FLIGHT_CHANNEL)
     if case == "site_403":
         sim.site.fail(403)
     sim.kill()

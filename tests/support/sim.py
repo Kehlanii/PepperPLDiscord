@@ -16,6 +16,7 @@ from typing import Any
 
 import aiohttp
 import pytest
+from aiohttp.helpers import sentinel
 from yarl import URL
 
 from .clock import DEFAULT_START, Busy, Clock, Loop, as_local, real_connect, response
@@ -530,27 +531,68 @@ class Sim:
             status, payload = await self.discord.dispatch(method, parsed_url, body)
             if payload is None:
                 data = b""
-                ctype = "text/plain; charset=utf-8"
+                headers = {"Content-Type": "text/plain; charset=utf-8"}
             else:
                 data = json.dumps(payload).encode("utf-8")
-                ctype = "application/json"
-            return response(session, method, parsed_url, status, data, ctype)
+                headers = {"Content-Type": "application/json"}
+            return response(session, method, parsed_url, status, data, headers)
         if parsed_url.host == "www.pepper.pl":
             try:
-                timeout_kw = kwargs.get("timeout")
-                status, data, ctype = await self.site.handle(
-                    session, method, parsed_url, timeout_kw
-                )
+                return await self._pepper_request(session, method, parsed_url, kwargs)
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 raise
             except Exception as exc:
                 self.faults.append(
                     f"FakePepper error {method} {parsed_url.path}: {type(exc).__name__}: {exc}"
                 )
-                return response(session, method, parsed_url, 500, b"fake site error", "text/plain")
-            return response(session, method, parsed_url, status, data, ctype)
+                return response(
+                    session,
+                    method,
+                    parsed_url,
+                    500,
+                    b"fake site error",
+                    {"Content-Type": "text/plain"},
+                )
         self.faults.append(f"unknown host: {parsed_url.host} ({method} {parsed_url})")
-        return response(session, method, parsed_url, 404, b"unknown host", "text/plain")
+        return response(
+            session,
+            method,
+            parsed_url,
+            404,
+            b"unknown host",
+            {"Content-Type": "text/plain"},
+        )
+
+    async def _pepper_request(
+        self,
+        session: aiohttp.ClientSession,
+        method: str,
+        url: URL,
+        kwargs: dict[str, Any],
+    ) -> Any:
+        timeout_kw = kwargs.get("timeout", sentinel)
+        follow = bool(kwargs.get("allow_redirects", True))
+        history: list[Any] = []
+        current_url = url
+        hops = 0
+        while True:
+            status, data, headers = await self.site.handle(
+                session, method, current_url, timeout_kw
+            )
+            result = response(session, method, current_url, status, data, headers)
+            if status != 301 or not follow or hops >= 10:
+                result._history = tuple(history)  # type: ignore[attr-defined]
+                return result
+            location = next(
+                (value for key, value in headers.items() if key.lower() == "location"),
+                None,
+            )
+            if location is None:
+                result._history = tuple(history)  # type: ignore[attr-defined]
+                return result
+            history.append(result)
+            current_url = current_url.join(URL(location))
+            hops += 1
 
     def close(self) -> None:
         if self._closed:

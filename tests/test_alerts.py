@@ -10,7 +10,7 @@ from support.sim import Sim, require
 from support.steps import try_watch, watch
 
 PUBLISHED = "2027-01-12 08:20"
-LONG_PHRASE = ("ryzen " * 42).strip()
+LONG_PHRASE = ("ryzen " * 40).strip()
 
 
 def make_deal(

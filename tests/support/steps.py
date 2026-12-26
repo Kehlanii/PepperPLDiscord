@@ -24,7 +24,11 @@ def try_watch(
     sim.say(user, f"p watch:{query}", channel=channel)
     mark = len(sim.discord.messages)
     sim.say(user, "p alerts", channel=channel)
-    return any(expected in message.text for message in sim.discord.messages[mark:])
+    return any(
+        expected in message.text
+        for message in sim.discord.messages[mark:]
+        if message.kind == "reply"
+    )
 
 
 def watch(
@@ -54,7 +58,9 @@ def try_add_schedule(
     sim.say(user, f"p cat add:{text}", admin=True, channel=channel)
     mark = len(sim.discord.messages)
     sim.say(user, "p cat list", admin=True, channel=channel)
-    return any(slug in message.text for message in sim.discord.messages[mark:])
+    return any(
+        slug in message.text for message in sim.discord.messages[mark:] if message.kind == "reply"
+    )
 
 
 def add_schedule(

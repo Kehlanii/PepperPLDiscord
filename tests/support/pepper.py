@@ -11,14 +11,15 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 from xml.sax.saxutils import escape as xml_escape
 
 import aiohttp
+from aiohttp.helpers import sentinel
 from selectolax.parser import HTMLParser
 from yarl import URL
 
-from .clock import WARSAW, local
+from .clock import local
 
 if TYPE_CHECKING:
     from .sim import Sim
@@ -26,6 +27,27 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests" / "fixtures" / "group-page.html"
 PAGE_SIZE = 30
+_FEED_CATEGORY = {
+    "podzespoly-komputerowe": "Elektronika",
+    "elektronika": "Elektronika",
+    "bilety-lotnicze": "Podróże",
+    "gry": "Gaming",
+}
+_RSS_HEADER = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<rss xmlns:content="http://purl.org/rss/1.0/modules/content/" '
+    'xmlns:wfw="http://wellformedweb.org/CommentAPI/" '
+    'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+    'xmlns:atom="http://www.w3.org/2005/Atom" '
+    'xmlns:sy="http://purl.org/rss/1.0/modules/syndication/" '
+    'xmlns:slash="http://purl.org/rss/1.0/modules/slash/" '
+    'xmlns:media="http://search.yahoo.com/mrss/" '
+    'xmlns:pepper="http://www.pepper.com/rss" version="2.0">'
+    "<channel><title>Pepper.pl</title><description/>"
+    "<link>https://www.pepper.pl</link>"
+    '<atom:link href="https://www.pepper.pl/rss/wszystkie" rel="self" '
+    'type="application/rss+xml"/>'
+)
 _POLISH = str.maketrans(
     {
         "ą": "a",
@@ -81,6 +103,11 @@ class Deal:
     slug: str | None = None
     patch: dict[str, Any] = field(default_factory=dict)
     expired: bool = False
+    category: str | None = None
+    description: str = "Opis okazji"
+    merchant: str | None = "x-kom"
+    feed_from: str | None = None
+    feed_patch: dict[str, Any] = field(default_factory=dict)
 
     @property
     def slug_value(self) -> str:
@@ -89,6 +116,13 @@ class Deal:
     @property
     def url(self) -> str:
         return f"https://www.pepper.pl/promocje/{self.slug_value}-{self.id}"
+
+    @property
+    def feed_category(self) -> str:
+        if self.category is not None:
+            return self.category
+        group = self.groups[0] if self.groups else ""
+        return _FEED_CATEGORY.get(group, "Dom i mieszkanie")
 
 
 @dataclass
@@ -105,6 +139,8 @@ class _Fault:
     status: int = 200
     body: str = ""
     exclude: str | None = None
+    retry_after: int | None = None
+    content_type: str = "text/html; charset=utf-8"
 
 
 class FakePepper:
@@ -113,6 +149,7 @@ class FakePepper:
         self.deals: list[Deal] = []
         self.requests: list[Request] = []
         self.thread_filters: list[Callable[[dict[str, Any]], dict[str, Any]]] = []
+        self.feed_filters: list[Callable[[dict[str, Any]], dict[str, Any]]] = []
         self.extra_components: list[str] = []
         self.first_boot: datetime.datetime | None = None
         self._faults: list[_Fault] = []
@@ -124,14 +161,32 @@ class FakePepper:
         ids = {deal.id for deal in deals}
         self.deals = [deal for deal in self.deals if deal.id not in ids]
 
-    def fail(self, status: int, path: str = "/", *, exclude: str | None = None) -> None:
-        self._faults.append(_Fault("fail", path, status=status, exclude=exclude))
+    def fail(
+        self,
+        status: int,
+        path: str = "/",
+        *,
+        exclude: str | None = None,
+        retry_after: int | None = None,
+    ) -> None:
+        self._faults.append(
+            _Fault("fail", path, status=status, exclude=exclude, retry_after=retry_after)
+        )
 
     def timeout(self, path: str = "/", *, exclude: str | None = None) -> None:
         self._faults.append(_Fault("timeout", path, exclude=exclude))
 
-    def replace(self, html_text: str, path: str = "/", *, exclude: str | None = None) -> None:
-        self._faults.append(_Fault("replace", path, body=html_text, exclude=exclude))
+    def replace(
+        self,
+        html_text: str,
+        path: str = "/",
+        *,
+        exclude: str | None = None,
+        content_type: str = "text/html; charset=utf-8",
+    ) -> None:
+        self._faults.append(
+            _Fault("replace", path, body=html_text, exclude=exclude, content_type=content_type)
+        )
 
     def heal(self) -> None:
         self._faults.clear()
@@ -210,58 +265,117 @@ class FakePepper:
             return 1
         return max(1, page)
 
-    def _format_price(self, price: Any) -> str:
-        return f"{float(price):.2f}".replace(".", ",") + "zł"
+    def _format_feed_price(self, price: float | int) -> str | None:
+        value = float(price)
+        if value == 0:
+            return None
+        if value.is_integer():
+            return f"{int(value):,}".replace(",", " ") + "zł"
+        return f"{value:,.2f}".replace(",", " ").replace(".", ",") + "zł"
+
+    def _feed_price_text(self, value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value
+        return self._format_feed_price(value)
+
+    def _feed_image_url(self, deal: Deal) -> str:
+        return (
+            f"https://static.pepper.pl/threads/raw/AAAAA/{deal.id}_1/"
+            f"re/150x150/qt/55/{deal.id}_1.jpg"
+        )
+
+    def _feed_link(self, deal: Deal) -> str:
+        return (
+            f"{deal.url}?utm_source=rss&utm_medium=rss&utm_campaign=all"
+            f"&utm_content={deal.slug_value}-{deal.id}"
+        )
+
+    def _feed_description(self, deal: Deal, price: str | None, image: str) -> str:
+        strong = " - ".join(part for part in (price, deal.merchant) if part)
+        prefix = f"<strong>{strong}</strong><br />" if strong else ""
+        return f'{prefix}<img src="{image}" width="100" height="100"/><br />{deal.description}'
+
+    def _feed_item(self, deal: Deal) -> dict[str, Any]:
+        price = self._feed_price_text(deal.price)
+        image = self._feed_image_url(deal)
+        item: dict[str, Any] = {
+            "category": deal.feed_category,
+            "merchant": deal.merchant,
+            "price": price,
+            "image": image,
+            "title": deal.title,
+            "description": self._feed_description(deal, price, image),
+            "link": self._feed_link(deal),
+            "pubDate": email.utils.format_datetime(self._published_at(deal)),
+            "guid": deal.url,
+        }
+        item.update(deal.feed_patch)
+        for filter_fn in list(self.feed_filters):
+            result = filter_fn(item)
+            if result is not None:
+                item = result
+        return item
 
     def _xml_attr(self, value: str) -> str:
         return xml_escape(value, {'"': "&quot;"})
 
+    def _cdata(self, value: str) -> str:
+        return value.replace("]]>", "]]]]><![CDATA[>")
+
+    def _rss_item(self, item: dict[str, Any]) -> str:
+        parts = ["<item>"]
+        category = item.get("category")
+        if category is not None:
+            parts.append(f"<category><![CDATA[{self._cdata(str(category))}]]></category>")
+        merchant = item.get("merchant")
+        price = self._feed_price_text(item.get("price"))
+        merchant_attr = f' name="{self._xml_attr(str(merchant))}"' if merchant is not None else ""
+        price_attr = f' price="{self._xml_attr(price)}"' if price is not None else ""
+        if merchant_attr or price_attr:
+            parts.append(f"<pepper:merchant{merchant_attr}{price_attr}/>")
+        image = item.get("image")
+        if image is not None:
+            image_url = self._xml_attr(str(image))
+            parts.append(
+                f'<media:content medium="image" url="{image_url}" width="100" height="100"/>'
+            )
+            parts.append(f'<media:thumbnail url="{image_url}" width="100" height="100"/>')
+        title = item.get("title")
+        if title is not None:
+            parts.append(f"<title><![CDATA[{self._cdata(str(title))}]]></title>")
+        description = item.get("description")
+        if description is not None:
+            parts.append(
+                f"<description><![CDATA[{self._cdata(str(description))}]]></description>"
+            )
+        link = item.get("link")
+        if link is not None:
+            parts.append(f"<link>{xml_escape(str(link))}</link>")
+        pub_date = item.get("pubDate")
+        if pub_date is not None:
+            parts.append(f"<pubDate>{xml_escape(str(pub_date))}</pubDate>")
+        guid = item.get("guid")
+        if guid is not None:
+            parts.append(f"<guid>{xml_escape(str(guid))}</guid>")
+        parts.append("</item>")
+        return "".join(parts)
+
     def _rss(self) -> str:
-        visible = sorted(
-            self._visible(),
+        now = self.sim.now.timestamp()
+        feed_deals = [
+            deal
+            for deal in self.deals
+            if self._published_at(deal).timestamp() <= now
+            and (deal.feed_from is None or local(deal.feed_from).timestamp() <= now)
+        ]
+        feed_deals.sort(
             key=lambda deal: (self._published_at(deal).timestamp(), deal.id),
             reverse=True,
-        )[:PAGE_SIZE]
-        items: list[str] = []
-        for deal in visible:
-            thread = self._thread(deal)
-            title = str(thread.get("title", deal.title))
-            published_at = int(thread.get("publishedAt", int(self._published_at(deal).timestamp())))
-            published = datetime.datetime.fromtimestamp(published_at, WARSAW)
-            group_data = thread.get("mainGroup")
-            group = (
-                str(group_data.get("threadGroupName", "")) if isinstance(group_data, dict) else ""
-            )
-            merchant_data = thread.get("merchant")
-            merchant = (
-                str(merchant_data.get("merchantName", ""))
-                if isinstance(merchant_data, dict)
-                else ""
-            )
-            price = thread.get("price", deal.price)
-            price_attr = (
-                "" if price is None else f' price="{self._xml_attr(self._format_price(price))}"'
-            )
-            title_cdata = title.replace("]]>", "]]]]><![CDATA[>")
-            link = f"{deal.url}?utm_source=rss&utm_medium=rss"
-            items.append(
-                "<item>"
-                f"<title><![CDATA[{title_cdata}]]></title>"
-                f"<link>{xml_escape(link)}</link>"
-                f"<guid>{xml_escape(deal.url)}</guid>"
-                f"<pubDate>{email.utils.format_datetime(published)}</pubDate>"
-                f"<category>{xml_escape(group)}</category>"
-                f'<pepper:merchant name="{self._xml_attr(merchant)}"{price_attr}/>'
-                "</item>"
-            )
-        return (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            '<rss version="2.0" xmlns:pepper="https://pepper.pl/rss">'
-            "<channel>"
-            "<title>Pepper.pl</title>"
-            "<link>https://www.pepper.pl/</link>"
-            "<description>Najnowsze okazje</description>" + "".join(items) + "</channel></rss>"
         )
+        items = [self._rss_item(self._feed_item(deal)) for deal in feed_deals[:PAGE_SIZE]]
+        return _RSS_HEADER + "\n".join(items) + "</channel></rss>\n"
 
     def _match_fault(self, path: str) -> _Fault | None:
         for fault in reversed(self._faults):
@@ -274,61 +388,94 @@ class FakePepper:
     def _record(self, url: URL, status: int) -> None:
         self.requests.append(Request(self.sim.now, url.path_qs, status))
 
-    def _timeout_seconds(
-        self, session: aiohttp.ClientSession, timeout: aiohttp.ClientTimeout | float | None
-    ) -> float:
-        effective: aiohttp.ClientTimeout | float | None = (
-            session.timeout if timeout is None else timeout
-        )
-        if effective is None:
-            return 300.0
-        if not isinstance(effective, aiohttp.ClientTimeout):
-            effective = aiohttp.ClientTimeout(total=float(effective))
-        limits = [value for value in (effective.total, effective.sock_read) if value is not None]
-        return min(limits) if limits else 300.0
+    def _content_headers(self, content_type: str) -> dict[str, str]:
+        return {"Content-Type": content_type}
+
+    async def _timeout_error(self, session: aiohttp.ClientSession, timeout: Any) -> NoReturn:
+        if timeout is sentinel:
+            effective: aiohttp.ClientTimeout | None = session.timeout
+        elif timeout is None:
+            effective = None
+        elif isinstance(timeout, aiohttp.ClientTimeout):
+            effective = timeout
+        else:
+            effective = aiohttp.ClientTimeout(total=float(timeout))
+        total = effective.total if effective is not None else None
+        sock_read = effective.sock_read if effective is not None else None
+        if total is None and sock_read is None:
+            await asyncio.sleep(300.0)
+            raise aiohttp.ServerDisconnectedError()
+        if sock_read is not None and (total is None or sock_read < total):
+            await asyncio.sleep(sock_read)
+            raise aiohttp.SocketTimeoutError("Timeout on reading data from socket")
+        assert total is not None
+        await asyncio.sleep(total)
+        raise asyncio.TimeoutError()
 
     async def handle(
         self,
         session: aiohttp.ClientSession,
         method: str,
         url: URL,
-        timeout: aiohttp.ClientTimeout | float | None = None,
-    ) -> tuple[int, bytes, str]:
+        timeout: Any = sentinel,
+    ) -> tuple[int, bytes, dict[str, str]]:
         path = url.path
         fault = self._match_fault(path)
         if fault is not None:
             if fault.kind == "timeout":
                 self._record(url, 0)
-                await asyncio.sleep(self._timeout_seconds(session, timeout))
-                raise aiohttp.ServerTimeoutError("pepper request timed out")
+                await self._timeout_error(session, timeout)
             if fault.kind == "replace":
                 self._record(url, 200)
-                return 200, fault.body.encode("utf-8"), "text/html; charset=utf-8"
+                return (
+                    200,
+                    fault.body.encode("utf-8"),
+                    self._content_headers(fault.content_type),
+                )
             self._record(url, fault.status)
+            headers = self._content_headers("text/html; charset=utf-8")
+            if fault.retry_after is not None:
+                headers["Retry-After"] = str(fault.retry_after)
             body = f"<html><body>HTTP {fault.status}</body></html>"
-            return fault.status, body.encode("utf-8"), "text/html; charset=utf-8"
+            return fault.status, body.encode("utf-8"), headers
 
         if method != "GET":
             self._record(url, 404)
-            return 404, b"<html><body>Not Found</body></html>", "text/html; charset=utf-8"
+            return (
+                404,
+                b"<html><body>Not Found</body></html>",
+                self._content_headers("text/html; charset=utf-8"),
+            )
 
         if path == "/":
             deals = sorted(self._visible(), key=lambda d: d.temperature, reverse=True)
             body = self._page_html(deals, self._page_number(url))
             self._record(url, 200)
-            return 200, body.encode("utf-8"), "text/html; charset=utf-8"
+            return (
+                200,
+                body.encode("utf-8"),
+                self._content_headers("text/html; charset=utf-8"),
+            )
 
         if path.startswith("/grupa/"):
             slug = path[len("/grupa/") :].strip("/")
             matching = [deal for deal in self.deals if slug in deal.groups]
             if not matching:
                 self._record(url, 404)
-                return 404, b"<html><body>Not Found</body></html>", "text/html; charset=utf-8"
+                return (
+                    404,
+                    b"<html><body>Not Found</body></html>",
+                    self._content_headers("text/html; charset=utf-8"),
+                )
             deals = sorted(self._visible(), key=lambda d: d.temperature, reverse=True)
             deals = [deal for deal in deals if slug in deal.groups]
             body = self._page_html(deals, self._page_number(url))
             self._record(url, 200)
-            return 200, body.encode("utf-8"), "text/html; charset=utf-8"
+            return (
+                200,
+                body.encode("utf-8"),
+                self._content_headers("text/html; charset=utf-8"),
+            )
 
         if path == "/search":
             query = url.query.get("q", "")
@@ -344,12 +491,26 @@ class FakePepper:
             )
             body = self._page_html(matching_deals, self._page_number(url))
             self._record(url, 200)
-            return 200, body.encode("utf-8"), "text/html; charset=utf-8"
+            return (
+                200,
+                body.encode("utf-8"),
+                self._content_headers("text/html; charset=utf-8"),
+            )
 
-        if path in ("/rss/nowe", "/rss/wszystkie"):
+        if path == "/rss/nowe":
+            self._record(url, 301)
+            headers = self._content_headers("text/xml; charset=utf-8")
+            headers["Location"] = "https://www.pepper.pl/rss/wszystkie"
+            return 301, b"", headers
+
+        if path == "/rss/wszystkie":
             body = self._rss()
             self._record(url, 200)
-            return 200, body.encode("utf-8"), "application/rss+xml"
+            return 200, body.encode("utf-8"), self._content_headers("text/xml; charset=utf-8")
 
         self._record(url, 404)
-        return 404, b"<html><body>Not Found</body></html>", "text/html; charset=utf-8"
+        return (
+            404,
+            b"<html><body>Not Found</body></html>",
+            self._content_headers("text/html; charset=utf-8"),
+        )

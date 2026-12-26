@@ -47,10 +47,10 @@ def response(
     url: URL,
     status: int,
     body: bytes,
-    ctype: str,
+    headers: dict[str, str],
 ) -> ClientResponse:
     loop = asyncio.get_running_loop()
-    hdrs = CIMultiDictProxy(CIMultiDict({"Content-Type": ctype}))
+    hdrs = CIMultiDictProxy(CIMultiDict(headers))
     info = RequestInfo(url, method, hdrs, url)
     result = ClientResponse(
         method,
