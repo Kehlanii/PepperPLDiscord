@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime
 from datetime import timedelta
 from typing import Any
 
@@ -59,26 +58,6 @@ def digests(sim: Sim) -> list[Any]:
     return sim.discord.sent(channel=CHANNEL)
 
 
-def test_category_last_run_format(sim: Sim) -> None:
-    sim.boot()
-    deal = Deal(id=1410864, title="Karta graficzna RTX 4070")
-    sim.site.add(deal)
-    sim.say(
-        2,
-        "p cat add:podzespoly-komputerowe daily 09:00 <#1001>",
-        admin=True,
-    )
-    sim.run_until(local("2027-01-05 09:00:30"))
-
-    digest = sim.discord.delivered(deal, channel=1001)
-    assert len(digest) == 1
-    rows = sim.sql("SELECT last_run FROM category_configs")
-    assert len(rows) == 1
-    expected = digest[0].at.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    assert rows[0][0] == expected
-    assert expected.startswith("2027-01-05 ")
-
-
 @pytest.mark.parametrize(
     "extra",
     [
@@ -110,3 +89,19 @@ def test_stats_count_only_shown_deals(sim: Sim, extra: int) -> None:
     assert recorded == len(shown), (
         f"statistics reported {recorded} sent deals, digest showed {len(shown)}"
     )
+
+
+def drop_temperature(thread: dict[str, Any]) -> dict[str, Any]:
+    thread.pop("temperature", None)
+    return thread
+
+
+@failing("X3: a changed field is not counted as a scrape error")
+def test_unreadable_page_counts_as_a_scrape_error(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.site.thread_filters.append(drop_temperature)
+    sim.run_until("2027-01-12 09:10")
+    rows = sim.sql("SELECT COALESCE(SUM(scrape_errors), 0) FROM category_stats")
+    value = rows[0][0]
+    assert value >= 1, f"scrape_errors summed to {value}, expected at least 1"

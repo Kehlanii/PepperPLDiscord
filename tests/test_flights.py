@@ -148,18 +148,23 @@ def test_refused_digest_is_delivered_later(
         pytest.param(13, marks=failing(F2), id="thirteen"),
     ],
 )
-def test_overflowing_flight_digest_delivers_every_deal(sim: Sim, count: int) -> None:
-    """F2: every deal counted in the flight digest is shown on a later morning."""
+def test_overflowing_flight_digest_shows_every_deal_the_same_morning(sim: Sim, count: int) -> None:
+    """F2: every deal counted in the flight digest is shown in that morning's messages."""
     boot_sim(sim)
     deals = [
         flight_deal(1400001 + index, title=f"Lot numer {index}", temperature=300 + index)
         for index in range(count)
     ]
     sim.site.add(*deals)
-    for day in ("2027-01-12", "2027-01-13", "2027-01-14"):
-        visit(sim, day)
-    never = [deal.id for deal in deals if not sim.discord.delivered(deal, channel=FLIGHT_CHANNEL)]
-    assert not never, f"deals {never} were marked as sent without ever being shown"
+    visit(sim, "2027-01-12")
+    messages = digests(sim)
+    expected_messages = 1 if count == 10 else 2
+    counts = {deal.id: len(sim.discord.delivered(deal, channel=FLIGHT_CHANNEL)) for deal in deals}
+    wrong = {deal_id: count for deal_id, count in counts.items() if count != 1}
+    assert (len(messages), wrong) == (expected_messages, {}), (
+        f"{len(messages)} flight digest messages were sent for {count} deals, expected "
+        f"{expected_messages}, and deals were delivered {wrong} times"
+    )
 
 
 @pytest.mark.parametrize(

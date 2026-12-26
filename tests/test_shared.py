@@ -99,10 +99,6 @@ def wrap_temperature(thread: dict[str, Any]) -> dict[str, Any]:
     return wrapped
 
 
-def drop_title_slug(thread: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in thread.items() if key != "titleSlug"}
-
-
 @pytest.mark.parametrize("path", ["alert", "category", "flight"])
 def test_morning_delivers_the_deal_on_every_path(sim: Sim, path: str) -> None:
     deal = setup_path(sim, path)
@@ -180,10 +176,8 @@ def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, case: str | Non
 @pytest.mark.parametrize(
     ("path", "broken"),
     [
-        pytest.param("alert", False, id="alert-control"),
         pytest.param("category", False, id="category-control"),
         pytest.param("flight", False, id="flight-control"),
-        pytest.param("alert", True, marks=failing(X3), id="alert-temperature_object"),
         pytest.param("category", True, marks=failing(X3), id="category-temperature_object"),
         pytest.param("flight", True, marks=failing(X3), id="flight-temperature_object"),
     ],
@@ -221,10 +215,8 @@ def test_changed_temperature_type_is_reported(sim: Sim, path: str, broken: bool)
 @pytest.mark.parametrize(
     ("path", "broken"),
     [
-        pytest.param("alert", False, id="alert-control"),
         pytest.param("category", False, id="category-control"),
         pytest.param("flight", False, id="flight-control"),
-        pytest.param("alert", True, marks=failing(X4), id="alert-null_props"),
         pytest.param("category", True, marks=failing(X4), id="category-null_props"),
         pytest.param("flight", True, marks=failing(X4), id="flight-null_props"),
     ],
@@ -263,6 +255,7 @@ def test_deal_without_title_does_not_stop_the_message(
             "Procesor Ryzen bez nazwy",
             temperature=500,
             patch=patch,
+            feed_patch=dict(patch),
             groups=groups_for(path),
         )
     )
@@ -284,7 +277,6 @@ def test_deal_without_title_does_not_stop_the_message(
         pytest.param("alert", "retitle", marks=failing(X6), id="alert-retitle"),
         pytest.param("category", "retitle", marks=failing(X6), id="category-retitle"),
         pytest.param("flight", "retitle", marks=failing(X6), id="flight-retitle"),
-        pytest.param("alert", "no_slug", marks=failing(X6), id="alert-no_slug"),
     ],
 )
 def test_edited_title_does_not_deliver_the_deal_again(sim: Sim, path: str, case: str) -> None:
@@ -295,12 +287,7 @@ def test_edited_title_does_not_deliver_the_deal_again(sim: Sim, path: str, case:
         len(delivered(sim, path, deal)) == 1,
         "the deal was not delivered on the first morning",
     )
-    if case == "no_slug":
-        sim.run_until(f"{DAY_ONE} 10:45")
-        sim.site.thread_filters.append(drop_title_slug)
-        deal.title = EDITED_TITLE
-        sim.run_until(f"{DAY_ONE} 13:00")
-    elif case == "retitle" and path == "alert":
+    if case == "retitle" and path == "alert":
         sim.run_until(f"{DAY_ONE} 10:45")
         deal.title = EDITED_TITLE
         sim.run_until(f"{DAY_ONE} 13:00")

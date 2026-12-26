@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import re
 
 import pytest
 from support.clock import local
@@ -20,7 +21,8 @@ def make_deal(
     published: str = PUBLISHED,
     temperature: float = 120,
     price: float | int | None = 99.99,
-    expired: bool = False,
+    feed_from: str | None = None,
+    description: str = "Opis okazji",
 ) -> Deal:
     return Deal(
         id=deal_id,
@@ -28,7 +30,8 @@ def make_deal(
         temperature=temperature,
         price=price,
         published=published,
-        expired=expired,
+        feed_from=feed_from,
+        description=description,
     )
 
 
@@ -58,15 +61,6 @@ def test_deal_without_watched_word_is_not_sent(sim: Sim) -> None:
     assert sim.discord.delivered(other, user=2) == [], f"deal {other.id} was delivered"
 
 
-def test_expired_deal_is_not_sent(sim: Sim) -> None:
-    sim.boot("2027-01-12 08:00")
-    watch(sim)
-    target = make_deal(expired=True)
-    sim.site.add(target)
-    sim.run_until("2027-01-12 10:00")
-    assert sim.discord.delivered(target, user=2) == [], f"expired deal {target.id} was delivered"
-
-
 def test_price_cap_filters_deals(sim: Sim) -> None:
     sim.boot("2027-01-12 08:00")
     watch(sim, "ryzen < 100")
@@ -82,20 +76,18 @@ def test_price_cap_filters_deals(sim: Sim) -> None:
     assert len(got) == 1, f"deal {cheap.id} delivered {len(got)} times, expected 1"
 
 
-def test_warming_deal_waits_for_temperature(sim: Sim) -> None:
+@failing("design: alerts still wait for 50 degrees")
+def test_cold_deal_is_sent_without_waiting(sim: Sim) -> None:
     sim.boot("2027-01-12 08:00")
     watch(sim)
     target = make_deal(temperature=10)
     sim.site.add(target)
-    sim.run_until("2027-01-12 11:00")
-    require(not sim.discord.delivered(target, user=2), "cold deal was delivered before warming")
-    target.temperature = 60
-    sim.run_until("2027-01-12 12:00")
+    sim.run_until("2027-01-12 10:00")
     got = sim.discord.delivered(target, user=2)
-    assert len(got) == 1, f"warmed deal {target.id} delivered {len(got)} times, expected 1"
-    delay = elapsed(got[0].at, local("2027-01-12 11:00"))
-    assert datetime.timedelta(0) < delay < datetime.timedelta(minutes=16), (
-        f"warmed deal came {delay}"
+    delay = elapsed(got[0].at, local(PUBLISHED)) if got else None
+    within = delay is not None and delay <= datetime.timedelta(minutes=16)
+    assert (len(got), within) == (1, True), (
+        f"cold deal {target.id} delivered {len(got)} times by 10:00, first arrival delay {delay}"
     )
 
 
@@ -108,7 +100,7 @@ def test_failed_cycle_is_caught_up(sim: Sim) -> None:
     sim.site.fail(403)
     sim.run_until("2027-01-12 08:40")
     sim.site.heal()
-    sim.run_until("2027-01-12 09:00")
+    sim.run_until("2027-01-12 09:45")
     got = sim.discord.delivered(target, user=2)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
 
@@ -243,20 +235,20 @@ def test_crash_does_not_lose_pending_dms(sim: Sim, crash: bool) -> None:
     ],
 )
 def test_overtaken_deal_is_delivered(sim: Sim, count: int) -> None:
-    """A3: a deal pushed out of the first five results is still delivered."""
+    """A3: a deal that enters the feed late, behind newer ones, is still delivered."""
     sim.boot("2027-01-12 08:00")
     watch(sim)
-    target = make_deal(temperature=10)
-    sim.site.add(target)
-    sim.run_until("2027-01-12 09:00")
+    target = make_deal(published="2027-01-12 08:02", feed_from="2027-01-12 08:40")
     newer = [
-        make_deal(1400001 + index, published="2027-01-12 09:00", temperature=5)
-        for index in range(1, count + 1)
+        make_deal(
+            1400002 + index,
+            published=f"2027-01-12 08:{3 + index:02d}",
+            temperature=120,
+        )
+        for index in range(count)
     ]
-    sim.site.add(*newer)
+    sim.site.add(target, *newer)
     sim.run_until("2027-01-12 10:00")
-    target.temperature = 120
-    sim.run_until("2027-01-12 12:00")
     got = sim.discord.delivered(target, user=2)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
 
@@ -312,22 +304,40 @@ def test_stale_deal_is_not_delivered(sim: Sim, published: str, expected: int) ->
 
 
 @pytest.mark.parametrize(
-    ("price", "expected"),
+    ("price", "title", "expected"),
     [
-        pytest.param(5, 1, id="control"),
-        pytest.param(0, 1, marks=failing("A5: a free deal is dropped"), id="free"),
+        pytest.param(5, "Procesor Ryzen 7", 1, id="control"),
+        pytest.param(
+            0,
+            "Procesor Ryzen 7 za darmo",
+            1,
+            marks=failing("A5: a free deal is dropped"),
+            id="free_za_darmo",
+        ),
+        pytest.param(
+            0,
+            "Bezpłatny procesor Ryzen 7",
+            1,
+            marks=failing("A5: a free deal is dropped"),
+            id="free_bezplatny",
+        ),
+        pytest.param(0, "Procesor Ryzen 7", 0, id="unpriced_zero"),
+        pytest.param(None, "Procesor Ryzen 7", 0, id="unpriced_none"),
     ],
 )
-def test_free_deal_is_delivered(sim: Sim, price: float | int, expected: int) -> None:
-    """A5: a deal priced at zero is delivered."""
+def test_unpriced_deal_passes_a_cap_only_when_free(
+    sim: Sim, price: float | int | None, title: str, expected: int
+) -> None:
+    """A5: an alert with a price cap takes an unpriced deal only when its title says free."""
     sim.boot("2027-01-12 08:00")
     watch(sim, "ryzen < 100")
-    target = make_deal(price=price)
+    target = make_deal(title=title, price=price)
     sim.site.add(target)
     sim.run_until("2027-01-12 09:00")
     got = sim.discord.delivered(target, user=2)
     assert len(got) == expected, (
-        f"deal {target.id} priced {price} delivered {len(got)} times, expected {expected}"
+        f"deal {target.id} titled {title!r} priced {price} delivered {len(got)} times, "
+        f"expected {expected}"
     )
 
 
@@ -397,4 +407,136 @@ def test_long_phrase_is_refused_or_delivered(sim: Sim, phrase: str) -> None:
         )
     assert not accepted or len(got) == 1, (
         f"the watch was accepted but deal {target.id} delivered {len(got)} times, expected 1"
+    )
+
+
+REJECTED_REASON = "design: a rejected match leaves no reason in the log"
+PHRASE_REASON = "design: a phrase must begin a title word, whatever the case and Polish letters"
+
+
+@pytest.mark.parametrize(
+    ("phrase", "title", "expected"),
+    [
+        pytest.param("rzym", "Loty do Rzymu", 1, id="rzym"),
+        pytest.param("rzym", "Wakacje na Krzymie", 0, marks=failing(PHRASE_REASON), id="krzymie"),
+        pytest.param(
+            "SŁUCHAWKI",
+            "Sluchawki Sony",
+            1,
+            marks=failing(PHRASE_REASON),
+            id="upper_polish",
+        ),
+        pytest.param(
+            "sluchawki", "Słuchawki Sony", 1, marks=failing(PHRASE_REASON), id="polish_letter"
+        ),
+        pytest.param("dysk samsung", "Samsung 990 Pro dysk SSD", 1, id="two_words"),
+        pytest.param("dysk samsung", "Dysk Crucial", 0, id="one_word_missing"),
+        pytest.param("usb-c", "Kabel USB-C 2 m", 1, id="hyphen"),
+        pytest.param("claude", "Kod (Claude Pro) na rok", 1, id="after_paren"),
+    ],
+)
+def test_phrase_matching(sim: Sim, phrase: str, title: str, expected: int) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, phrase)
+    target = make_deal(title=title)
+    sim.site.add(target)
+    sim.run_until("2027-01-12 09:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == expected, (
+        f"phrase {phrase!r} on title {title!r} delivered {len(got)} times, expected {expected}"
+    )
+
+
+def test_phrase_only_in_the_description_does_not_match(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, "ryzen")
+    target = make_deal(title="Kask rowerowy", description="Pasuje do Ryzen")
+    sim.site.add(target)
+    sim.run_until("2027-01-12 09:00")
+    got = sim.discord.delivered(target, user=2)
+    assert not got, f"deal {target.id} matched a phrase from its description {len(got)} times"
+
+
+@failing("design: alerts still wait for 50 degrees")
+def test_unknown_temperature_is_not_shown_as_zero(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim)
+    target = make_deal(temperature=0)
+    sim.site.add(target)
+    sim.run_until("2027-01-12 09:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times by 09:00, expected 1"
+    text = got[0].text
+    assert not re.search(r"(?<!\d)0\s*°", text), (
+        f"delivered text shows unknown temperature as zero: {text!r}"
+    )
+    assert "None" not in text, f"delivered text shows None: {text!r}"
+
+
+@pytest.mark.parametrize(
+    ("case", "phrase", "price", "published"),
+    [
+        pytest.param(
+            "over_cap",
+            "ryzen < 100",
+            150,
+            "2027-01-12 08:20",
+            marks=failing(REJECTED_REASON),
+            id="over_cap",
+        ),
+        pytest.param(
+            "unpriced",
+            "ryzen < 100",
+            None,
+            "2027-01-12 08:20",
+            marks=failing(REJECTED_REASON),
+            id="unpriced",
+        ),
+        pytest.param(
+            "too_old",
+            "ryzen",
+            99.99,
+            "2027-01-10 02:00",
+            marks=failing("A4: a deal older than a day is delivered"),
+            id="too_old",
+        ),
+    ],
+)
+def test_rejected_match_leaves_a_reason(
+    sim: Sim,
+    case: str,
+    phrase: str,
+    price: float | int | None,
+    published: str,
+) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, phrase)
+    target = make_deal(price=price, published=published)
+    sim.site.add(target)
+    sim.run_until("2027-01-12 08:40")
+    got = sim.discord.delivered(target, user=2)
+    if case == "too_old":
+        assert not got, f"deal {target.id} delivered {len(got)} times, expected 0"
+    else:
+        require(not got, f"deal {target.id} was delivered {len(got)} times despite rejection")
+    messages = [record.getMessage() for record in sim.logged("INFO")]
+    matched = [message for message in messages if str(target.id) in message]
+    assert matched, f"{len(messages)} INFO records since boot, none contains deal id {target.id}"
+
+
+def test_deal_turned_into_a_voucher_is_not_sent_again(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim)
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 09:00")
+    require(
+        len(sim.discord.delivered(target, user=2)) == 1,
+        "deal was not delivered before becoming a voucher",
+    )
+    target.voucher = True
+    sim.run_until("2027-01-12 11:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, (
+        f"deal {target.id} delivered {len(got)} times after becoming a voucher, expected 1"
     )

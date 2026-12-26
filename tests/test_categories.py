@@ -8,7 +8,7 @@ from support.clock import WARSAW, local
 from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
-from support.steps import add_schedule, try_add_schedule
+from support.steps import add_schedule
 
 SLUG = "podzespoly-komputerowe"
 CHANNEL = 1001
@@ -65,6 +65,28 @@ def test_daily_digest_delivers_deal_once(sim: Sim) -> None:
         visit(sim, day)
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_expired_deal_on_the_group_page_is_not_in_the_digest(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    normal = make_deal()
+    expired = Deal(
+        1400002,
+        "Fotel biurowy",
+        temperature=300,
+        published="2027-01-12 08:20",
+        expired=True,
+        category="Dom i mieszkanie",
+    )
+    sim.site.add(normal, expired)
+    visit(sim, "2027-01-12")
+    require(
+        len(sim.discord.delivered(normal, channel=CHANNEL)) == 1,
+        f"the normal deal {normal.id} was not delivered",
+    )
+    got = sim.discord.delivered(expired, channel=CHANNEL)
+    assert not got, f"expired deal {expired.id} was delivered {len(got)} times"
 
 
 @pytest.mark.parametrize("time", ["00:00", "23:59"])
@@ -216,8 +238,8 @@ def test_bot_started_before_schedule_sends_digest(sim: Sim) -> None:
         ),
     ],
 )
-def test_overflowing_digest_delivers_every_deal(sim: Sim, extra: int) -> None:
-    """C1: every deal counted in the digest is delivered by the third morning."""
+def test_overflowing_digest_shows_every_deal_the_same_morning(sim: Sim, extra: int) -> None:
+    """C1: every deal counted in the digest is shown in that morning's messages."""
     old = boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     deals = [
@@ -225,10 +247,15 @@ def test_overflowing_digest_delivers_every_deal(sim: Sim, extra: int) -> None:
         for index in range(extra)
     ]
     sim.site.add(*deals)
-    for day in ("2027-01-12", "2027-01-13", "2027-01-14"):
-        visit(sim, day)
-    never = [deal.id for deal in [old, *deals] if not sim.discord.delivered(deal, channel=CHANNEL)]
-    assert not never, f"deals {never} were marked as sent without ever being shown"
+    visit(sim, "2027-01-12")
+    messages = digests(sim)
+    expected_messages = 1 if extra == 9 else 2
+    counts = {deal.id: len(sim.discord.delivered(deal, channel=CHANNEL)) for deal in [old, *deals]}
+    wrong = {deal_id: count for deal_id, count in counts.items() if count != 1}
+    assert (len(messages), wrong) == (expected_messages, {}), (
+        f"{len(messages)} digest messages were sent for {extra + 1} deals, expected "
+        f"{expected_messages}, and deals were delivered {wrong} times"
+    )
 
 
 @pytest.mark.parametrize(
@@ -289,10 +316,10 @@ def test_failure_inside_window_is_retried_same_day(sim: Sim, fault: str | None) 
     add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday")
     target = make_deal()
     sim.site.add(target)
-    skip_to(sim, "2027-01-12 08:50")
     if fault == "site_403":
         sim.site.fail(403)
-    elif fault == "send_500":
+    skip_to(sim, "2027-01-12 08:50")
+    if fault == "send_500":
         sim.discord.fail("send", 500)
     sim.run_until("2027-01-12 09:20")
     if fault == "site_403":
@@ -420,25 +447,29 @@ def test_discord_outage_does_not_disable_schedule(sim: Sim, outage: bool) -> Non
     assert len(got) == 1, f"deal {second.id} delivered {len(got)} times, expected 1"
 
 
+C8_REASON = "C8: a monthly schedule after day 28 skips shorter months"
+
+MONTHLY_DAYS = {
+    28: [date(2027, month, 28) for month in range(1, 5)],
+    29: [date(2027, 1, 29), date(2027, 2, 28), date(2027, 3, 29), date(2027, 4, 29)],
+    30: [date(2027, 1, 30), date(2027, 2, 28), date(2027, 3, 30), date(2027, 4, 30)],
+    31: [date(2027, 1, 31), date(2027, 2, 28), date(2027, 3, 31), date(2027, 4, 30)],
+}
+
+
 @pytest.mark.parametrize(
     "day_of_month",
     [
         pytest.param(28, id="control"),
-        pytest.param(
-            31,
-            marks=failing("C8: a monthly schedule on day 31 skips shorter months"),
-            id="day_31",
-        ),
+        pytest.param(29, marks=failing(C8_REASON), id="day_29"),
+        pytest.param(30, marks=failing(C8_REASON), id="day_30"),
+        pytest.param(31, marks=failing(C8_REASON), id="day_31"),
     ],
 )
-def test_monthly_schedule_never_skips_a_month(sim: Sim, day_of_month: int) -> None:
+def test_monthly_schedule_runs_every_month_on_the_right_day(sim: Sim, day_of_month: int) -> None:
     """C8: every month gets a monthly digest even when the chosen day is missing."""
     boot_sim(sim)
-    accepted = try_add_schedule(sim, f"{SLUG} monthly 09:00 <#{CHANNEL}> {day_of_month}")
-    if day_of_month == 28:
-        require(accepted, "the control monthly schedule was not accepted")
-    elif not accepted:
-        return
+    add_schedule(sim, f"{SLUG} monthly 09:00 <#{CHANNEL}> {day_of_month}")
     deals = [
         make_deal(1400001, published="2027-01-12 12:00"),
         make_deal(1400002, title="Karta graficzna RTX", published="2027-02-01 12:00"),
@@ -456,15 +487,13 @@ def test_monthly_schedule_never_skips_a_month(sim: Sim, day_of_month: int) -> No
         visits.append(date(2027, month + 1, 1))
     for day in visits:
         visit(sim, day.isoformat())
-    covered: set[int] = set()
-    for message in digests(sim):
-        day = message.at.date()
-        month = day.month
-        if day.day == 1:
-            month = 12 if month == 1 else month - 1
-        covered.add(month)
-    missing = [month for month in range(1, 5) if month not in covered]
-    assert not missing, f"months {missing} had no digest with a monthly day {day_of_month}"
+    sent_days = sorted({message.at.date() for message in digests(sim)})
+    expected_days = MONTHLY_DAYS[day_of_month]
+    assert sent_days == expected_days, (
+        f"monthly digests on day {day_of_month} came on "
+        f"{[day.isoformat() for day in sent_days]}, expected "
+        f"{[day.isoformat() for day in expected_days]}"
+    )
 
 
 @pytest.mark.parametrize(

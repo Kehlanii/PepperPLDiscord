@@ -11,6 +11,10 @@ def _phrase_prefix(query: str) -> str:
     return phrase[:20]
 
 
+def words_option(*words: str) -> str:
+    return "words:" + ", ".join(words)
+
+
 def try_watch(
     sim: Sim,
     query: str,
