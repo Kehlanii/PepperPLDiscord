@@ -7,6 +7,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from utils.db import Database
+from utils.outbox import Outbox
 from utils.scraper import PepperScraper
 from utils.source import PepperSource
 
@@ -36,6 +37,7 @@ class PepperBot(commands.Bot):
         self.db = Database()
         self.source: PepperSource | None = None
         self.scraper: PepperScraper | None = None
+        self.outbox: Outbox | None = None
 
     async def setup_hook(self) -> None:
         connector = aiohttp.TCPConnector(
@@ -52,6 +54,7 @@ class PepperBot(commands.Bot):
         )
 
         await self.db.init()
+        self.outbox = Outbox(self, self.db)
         self.source = PepperSource(self.session, self.db)
         self.scraper = PepperScraper(self.session, self.source)
 

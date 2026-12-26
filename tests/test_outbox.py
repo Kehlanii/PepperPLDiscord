@@ -1,0 +1,584 @@
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import datetime
+import json
+import sys
+from typing import Any, cast
+
+import discord
+from support.sim import Sim
+
+DAY = "2027-01-12"
+USER = 2
+OTHER = 3
+CHANNEL = 1001
+UNKNOWN_CHANNEL = 1999
+BAD_DEAL = 1400002
+CLOSED_DM_REASON = "HTTP 403 (50007): Cannot send messages to this user"
+
+
+def module(sim: Sim, name: str) -> Any:
+    return cast(Any, sys.modules[f"utils.{name}"])
+
+
+def make_deal(
+    sim: Sim,
+    thread_id: int,
+    *,
+    title: str | None = None,
+    link: str | None = None,
+) -> Any:
+    deal_class = module(sim, "deal").Deal
+    return deal_class(
+        thread_id,
+        title if title is not None else f"Okazja {thread_id}",
+        link if link is not None else f"https://www.pepper.pl/promocje/okazja-{thread_id}",
+        datetime.datetime(2027, 1, 12, 9, 0, tzinfo=datetime.timezone.utc),
+    )
+
+
+def person(sim: Sim, user_id: int) -> Any:
+    return module(sim, "outbox").person(user_id)
+
+
+def digest(sim: Sim, name: str, channel_id: int) -> Any:
+    return module(sim, "outbox").digest(name, channel_id)
+
+
+def render_links(deals: list[Any]) -> discord.Embed:
+    embed = discord.Embed(title="Okazje")
+    for deal in deals:
+        embed.add_field(name=deal.title, value=deal.link, inline=False)
+    return embed
+
+
+def offer(sim: Sim, recipient: Any, deals: list[Any]) -> None:
+    async def run(bot: Any) -> None:
+        await bot.outbox.offer(recipient, deals)
+
+    sim.call(run)
+
+
+def flush(sim: Sim, recipient: Any, render: Any = render_links) -> Any:
+    async def run(bot: Any) -> Any:
+        return await bot.outbox.flush(recipient, render)
+
+    return sim.call(run)
+
+
+def rows(sim: Sim, recipient_key: str) -> list[tuple[Any, ...]]:
+    return sim.sql(
+        "SELECT thread_id, state, nonce, attempt_at, message_id, reason"
+        " FROM deliveries WHERE recipient = ? ORDER BY thread_id",
+        recipient_key,
+    )
+
+
+def record_bodies(sim: Sim, calls: list[tuple[str, str]] | None = None) -> list[dict[str, Any]]:
+    bodies: list[dict[str, Any]] = []
+    original = sim.discord.dispatch
+
+    async def dispatch(method: str, url: Any, body: Any) -> tuple[int, Any]:
+        if calls is not None:
+            calls.append((method, url.path))
+        if method == "POST" and url.path.endswith("/messages"):
+            bodies.append(body)
+        return await original(method, url, body)
+
+    sim.monkeypatch.setattr(sim.discord, "dispatch", dispatch)
+    return bodies
+
+
+def delivered_messages(sim: Sim, thread_id: int, **filters: Any) -> list[Any]:
+    return sim.discord.delivered(thread_id, **filters)
+
+
+def test_offer_and_flush_send_one_message_once(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = person(sim, USER)
+    deal = make_deal(sim, 1400001)
+    offer(sim, recipient, [deal])
+    result = flush(sim, recipient)
+    sent = sim.discord.sent(user=USER)
+    assert len(sent) == 1, f"flush sent {len(sent)} messages, expected 1"
+    assert result.sent == 1, f"Flushed.sent was {result.sent}, expected 1"
+    assert result.waiting == 0, f"Flushed.waiting was {result.waiting}, expected 0"
+    assert result.reason is None, f"Flushed.reason was {result.reason!r}, expected None"
+    stored = rows(sim, f"user:{USER}")
+    assert len(stored) == 1, f"stored {len(stored)} rows, expected 1"
+    assert stored[0][1] == "sent", f"row state was {stored[0][1]!r}, expected 'sent'"
+    assert sent[0].id in {message.id for message in sim.discord.messages}, (
+        f"message {sent[0].id} is not among {[m.id for m in sim.discord.messages]}"
+    )
+    assert stored[0][4] == sent[0].id, (
+        f"message_id was {stored[0][4]}, expected the sent message {sent[0].id}"
+    )
+
+    changed = make_deal(
+        sim,
+        1400001,
+        title="Inny tytul",
+        link="https://www.pepper.pl/promocje/inna-1400001",
+    )
+    offer(sim, recipient, [changed])
+    second = flush(sim, recipient)
+    assert len(sim.discord.sent(user=USER)) == 1, (
+        f"second flush sent more than one message: {len(sim.discord.sent(user=USER))}"
+    )
+    assert (second.sent, second.waiting, second.reason) == (0, 0, None), (
+        f"second Flushed was {second}, expected nothing sent or waiting"
+    )
+
+
+def test_twenty_three_deals_go_out_in_three_messages(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = person(sim, USER)
+    deals = [make_deal(sim, 1400000 + index) for index in range(23)]
+    offer(sim, recipient, deals)
+    result = flush(sim, recipient)
+    sent = sim.discord.sent(user=USER)
+    sizes = [len(message.embeds[0]["fields"]) for message in sent]
+    assert sizes == [10, 10, 3], f"message field counts were {sizes}, expected [10, 10, 3]"
+    assert result.sent == 23, f"Flushed.sent was {result.sent}, expected 23"
+    assert result.waiting == 0, f"Flushed.waiting was {result.waiting}, expected 0"
+    stored = rows(sim, f"user:{USER}")
+    assert len(stored) == 23, f"stored {len(stored)} rows, expected 23"
+    for thread_id, state, _nonce, _attempt_at, message_id, _reason in stored:
+        matching = delivered_messages(sim, thread_id, user=USER)
+        assert state == "sent", f"deal {thread_id} state was {state!r}, expected 'sent'"
+        assert len(matching) == 1, (
+            f"deal {thread_id} appears in {len(matching)} messages, expected 1"
+        )
+        assert message_id == matching[0].id, (
+            f"deal {thread_id} stored message {message_id}, sent in {matching[0].id}"
+        )
+
+
+def test_embed_over_six_thousand_characters_is_split(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+
+    def render_long(deals: list[Any]) -> discord.Embed:
+        embed = render_links(deals)
+        embed.description = "x" * (700 * len(deals))
+        return embed
+
+    recipient = person(sim, USER)
+    deals = [make_deal(sim, 1400000 + index) for index in range(10)]
+    offer(sim, recipient, deals)
+    result = flush(sim, recipient, render_long)
+    sent = sim.discord.sent(user=USER)
+    assert len(sent) == 2, f"sent {len(sent)} messages, expected 2"
+    assert result.sent == 10, f"Flushed.sent was {result.sent}, expected 10"
+    assert result.waiting == 0, f"Flushed.waiting was {result.waiting}, expected 0"
+    for deal in deals:
+        matching = delivered_messages(sim, deal.thread_id, user=USER)
+        assert len(matching) == 1, (
+            f"deal {deal.thread_id} appears in {len(matching)} messages, expected 1"
+        )
+    stored = rows(sim, f"user:{USER}")
+    assert all(row[1] == "sent" for row in stored), (
+        f"states after the split were {[row[1] for row in stored]}, expected all sent"
+    )
+
+
+def test_overlong_field_value_leaves_only_that_deal_waiting(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+
+    def render_one_long(deals: list[Any]) -> discord.Embed:
+        embed = discord.Embed(title="Okazje")
+        for deal in deals:
+            value = deal.link
+            if deal.thread_id == BAD_DEAL:
+                value = f"{deal.link} {'y' * 1100}"
+            embed.add_field(name=deal.title, value=value, inline=False)
+        return embed
+
+    recipient = person(sim, USER)
+    deals = [make_deal(sim, 1400001 + index) for index in range(4)]
+    offer(sim, recipient, deals)
+    result = flush(sim, recipient, render_one_long)
+    assert result.sent == 3, f"Flushed.sent was {result.sent}, expected 3"
+    assert result.waiting == 1, f"Flushed.waiting was {result.waiting}, expected 1"
+    for deal in deals:
+        if deal.thread_id == BAD_DEAL:
+            continue
+        matching = delivered_messages(sim, deal.thread_id, user=USER)
+        assert len(matching) == 1, (
+            f"deal {deal.thread_id} appears in {len(matching)} messages, expected 1"
+        )
+    assert not delivered_messages(sim, BAD_DEAL, user=USER), (
+        f"the overlong deal reached Discord in {delivered_messages(sim, BAD_DEAL, user=USER)}"
+    )
+    bad = [row for row in rows(sim, f"user:{USER}") if row[0] == BAD_DEAL]
+    assert len(bad) == 1, f"bad deal has {len(bad)} rows, expected 1"
+    state, message_id, reason = bad[0][1], bad[0][4], bad[0][5]
+    assert state == "waiting", f"bad deal state was {state!r}, expected 'waiting'"
+    assert message_id is None, f"bad deal has message_id {message_id}, expected None"
+    assert reason is not None, "bad deal has no reason stored"
+
+
+def check_single_bad_deal(sim: Sim, render: Any) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = person(sim, USER)
+    deals = [make_deal(sim, 1400001 + index) for index in range(4)]
+    offer(sim, recipient, deals)
+    result = flush(sim, recipient, render)
+    assert result.sent == 3, f"Flushed.sent was {result.sent}, expected 3"
+    assert result.waiting == 1, f"Flushed.waiting was {result.waiting}, expected 1"
+    for deal in deals:
+        if deal.thread_id == BAD_DEAL:
+            continue
+        matching = delivered_messages(sim, deal.thread_id, user=USER)
+        assert len(matching) == 1, (
+            f"deal {deal.thread_id} appears in {len(matching)} messages, expected 1"
+        )
+    bad = [row for row in rows(sim, f"user:{USER}") if row[0] == BAD_DEAL]
+    assert len(bad) == 1, f"bad deal has {len(bad)} rows, expected 1"
+    assert bad[0][1] == "waiting", f"bad deal state was {bad[0][1]!r}, expected 'waiting'"
+    assert bad[0][4] is None, f"bad deal message_id was {bad[0][4]}, expected None"
+    assert bad[0][5] is not None, "bad deal has no reason stored"
+
+
+def test_render_that_raises_leaves_that_deal_waiting(sim: Sim) -> None:
+    def render_raises(deals: list[Any]) -> discord.Embed:
+        if any(deal.thread_id == BAD_DEAL for deal in deals):
+            raise ValueError("render gave up")
+        return render_links(deals)
+
+    check_single_bad_deal(sim, render_raises)
+
+
+def test_render_that_leaves_out_a_deal_leaves_it_waiting(sim: Sim) -> None:
+    def render_omits(deals: list[Any]) -> discord.Embed:
+        return render_links([deal for deal in deals if deal.thread_id != BAD_DEAL])
+
+    check_single_bad_deal(sim, render_omits)
+
+
+def test_closed_dm_waits_and_logs_one_warning(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.discord.fail("send", 403, 50007, "Cannot send messages to this user", user=USER)
+    recipient = person(sim, USER)
+    other = person(sim, OTHER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    offer(sim, other, [make_deal(sim, 1400002)])
+    mark = len(sim.logs)
+    first = flush(sim, recipient)
+    assert first.sent == 0, f"Flushed.sent was {first.sent}, expected 0"
+    assert first.waiting == 1, f"Flushed.waiting was {first.waiting}, expected 1"
+    assert first.reason == CLOSED_DM_REASON, (
+        f"Flushed.reason was {first.reason!r}, expected {CLOSED_DM_REASON!r}"
+    )
+    other_result = flush(sim, other)
+    assert other_result.sent == 1, (
+        f"the other recipient got Flushed.sent {other_result.sent}, expected 1"
+    )
+    assert len(sim.discord.sent(user=OTHER)) == 1, (
+        f"the other recipient received {len(sim.discord.sent(user=OTHER))} messages, expected 1"
+    )
+    for _ in range(4):
+        result = flush(sim, recipient)
+        assert result.sent == 0, f"refused flush sent {result.sent}, expected 0"
+    stored = rows(sim, f"user:{USER}")
+    assert len(stored) == 1, f"stored {len(stored)} rows, expected 1"
+    state, nonce, _attempt_at, message_id, reason = (
+        stored[0][1],
+        stored[0][2],
+        stored[0][3],
+        stored[0][4],
+        stored[0][5],
+    )
+    assert state == "waiting", f"row state was {state!r}, expected 'waiting'"
+    assert nonce is None, f"nonce was {nonce!r}, expected None"
+    assert message_id is None, f"message_id was {message_id}, expected None"
+    assert reason == CLOSED_DM_REASON, f"stored reason was {reason!r}"
+    warnings = sim.logged("WARNING", since=mark)
+    assert len(warnings) == 1, (
+        f"five refused flushes logged {len(warnings)} WARNING records, expected 1: "
+        f"{[record.getMessage() for record in warnings]}"
+    )
+    message = warnings[0].getMessage()
+    assert f"user:{USER}" in message, f"WARNING {message!r} does not name user:{USER}"
+    assert "1" in message, f"WARNING {message!r} does not name the waiting count"
+
+    sim.discord.heal()
+    healed = flush(sim, recipient)
+    assert healed.sent == 1, f"after heal Flushed.sent was {healed.sent}, expected 1"
+    assert len(delivered_messages(sim, 1400001, user=USER)) == 1, (
+        f"after heal the deal arrived {len(delivered_messages(sim, 1400001, user=USER))} times"
+    )
+
+
+def test_invalid_recipient_keeps_the_deal_waiting(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.discord.fail("open_dm", 400, 50033, "Invalid Recipient(s)", user=USER)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    result = flush(sim, recipient)
+    assert result.sent == 0, f"Flushed.sent was {result.sent}, expected 0"
+    assert result.waiting == 1, f"Flushed.waiting was {result.waiting}, expected 1"
+    assert result.reason == "HTTP 400 (50033): Invalid Recipient(s)", (
+        f"Flushed.reason was {result.reason!r}"
+    )
+    stored = rows(sim, f"user:{USER}")
+    assert len(stored) == 1, f"stored {len(stored)} rows, expected 1"
+    assert stored[0][1] == "waiting", f"row state was {stored[0][1]!r}, expected 'waiting'"
+    assert stored[0][5] == "HTTP 400 (50033): Invalid Recipient(s)", (
+        f"stored reason was {stored[0][5]!r}"
+    )
+
+
+def test_server_error_leaves_the_row_sending_until_healed(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    sim.discord.fail("send", 503, user=USER)
+    mark = len(sim.logs)
+    result = flush(sim, recipient)
+    assert result.sent == 0, f"Flushed.sent was {result.sent}, expected 0"
+    assert result.waiting == 1, f"Flushed.waiting was {result.waiting}, expected 1"
+    stored = rows(sim, f"user:{USER}")
+    assert stored[0][1] == "sending", f"row state was {stored[0][1]!r}, expected 'sending'"
+    assert stored[0][2] is not None, f"nonce was {stored[0][2]!r}, expected kept"
+    warnings = sim.logged("WARNING", since=mark)
+    assert any(
+        "unknown" in record.getMessage() and "1400001" in record.getMessage()
+        for record in warnings
+    ), f"no WARNING names the unknown outcome and 1400001: {[r.getMessage() for r in warnings]}"
+
+    sim.discord.heal()
+    healed = flush(sim, recipient)
+    assert healed.sent == 1, f"after heal Flushed.sent was {healed.sent}, expected 1"
+    assert healed.waiting == 0, f"after heal Flushed.waiting was {healed.waiting}, expected 0"
+    assert len(delivered_messages(sim, 1400001, user=USER)) == 1, (
+        f"after heal the deal arrived {len(delivered_messages(sim, 1400001, user=USER))} times"
+    )
+    stored = rows(sim, f"user:{USER}")
+    assert stored[0][1] == "sent", f"after heal row state was {stored[0][1]!r}, expected 'sent'"
+
+
+def test_digest_to_a_known_channel_sends(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    result = flush(sim, recipient)
+    sent = sim.discord.sent(channel=CHANNEL)
+    assert len(sent) == 1, f"digest sent {len(sent)} messages, expected 1"
+    assert result.sent == 1, f"Flushed.sent was {result.sent}, expected 1"
+    stored = rows(sim, "flights")
+    assert len(stored) == 1, f"stored {len(stored)} rows, expected 1"
+    assert stored[0][1] == "sent", f"row state was {stored[0][1]!r}, expected 'sent'"
+    assert stored[0][4] == sent[0].id, (
+        f"message_id was {stored[0][4]}, expected {sent[0].id}"
+    )
+
+
+def test_digest_to_an_unknown_channel_keeps_the_deal(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", UNKNOWN_CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    result = flush(sim, recipient)
+    assert result.unknown_channel is True, (
+        f"Flushed.unknown_channel was {result.unknown_channel}, expected True"
+    )
+    assert result.sent == 0, f"Flushed.sent was {result.sent}, expected 0"
+    assert result.waiting == 1, f"Flushed.waiting was {result.waiting}, expected 1"
+    stored = rows(sim, "flights")
+    assert stored[0][1] == "waiting", f"row state was {stored[0][1]!r}, expected 'waiting'"
+    assert stored[0][5] is not None, "no reason was stored for the unknown channel"
+
+
+def test_channel_fetch_server_error_is_not_an_unknown_channel(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.discord.fail("fetch_channel", 503, channel=UNKNOWN_CHANNEL)
+    recipient = digest(sim, "flights", UNKNOWN_CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    result = flush(sim, recipient)
+    assert result.unknown_channel is False, (
+        f"Flushed.unknown_channel was {result.unknown_channel}, expected False"
+    )
+    assert result.sent == 0, f"Flushed.sent was {result.sent}, expected 0"
+    assert result.waiting == 1, f"Flushed.waiting was {result.waiting}, expected 1"
+    stored = rows(sim, "flights")
+    assert stored[0][1] == "waiting", f"row state was {stored[0][1]!r}, expected 'waiting'"
+    assert stored[0][5] is not None, "no reason was stored for the failed channel lookup"
+
+
+def test_two_concurrent_flushes_send_two_messages(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = person(sim, USER)
+    deals = [make_deal(sim, 1400000 + index) for index in range(12)]
+    offer(sim, recipient, deals)
+
+    async def both(bot: Any) -> Any:
+        return await asyncio.gather(
+            bot.outbox.flush(recipient, render_links),
+            bot.outbox.flush(recipient, render_links),
+        )
+
+    results = sim.call(both)
+    sent = sim.discord.sent(user=USER)
+    assert len(sent) == 2, f"two concurrent flushes sent {len(sent)} messages, expected 2"
+    counts = sorted(result.sent for result in results)
+    assert counts == [0, 12], f"Flushed.sent values were {counts}, expected [0, 12]"
+    stored = rows(sim, f"user:{USER}")
+    assert all(row[1] == "sent" for row in stored), (
+        f"states after concurrent flushes were {[row[1] for row in stored]}, expected all sent"
+    )
+
+
+def test_nonce_is_short_enforced_unique_and_reused(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    bodies = record_bodies(sim)
+    first = make_deal(sim, 1400001)
+    second = make_deal(sim, 1400002)
+    third = make_deal(sim, 1400003)
+    two = person(sim, USER)
+    three = person(sim, OTHER)
+    offer(sim, two, [first, second])
+    flush(sim, two)
+    offer(sim, three, [first, second])
+    flush(sim, three)
+    assert len(bodies) == 2, f"expected 2 message bodies, saw {len(bodies)}"
+    nonce_two = bodies[0]["nonce"]
+    nonce_three = bodies[1]["nonce"]
+    for body in bodies:
+        nonce = body.get("nonce")
+        assert isinstance(nonce, str), f"nonce {nonce!r} is not a string"
+        assert len(nonce) <= 25, (
+            f"nonce {nonce!r} is longer than 25 characters"
+        )
+        assert body.get("enforce_nonce") is True, (
+            f"enforce_nonce was {body.get('enforce_nonce')!r}, expected True"
+        )
+    assert nonce_two != nonce_three, (
+        f"both users got the same nonce {nonce_two!r} for the same deals"
+    )
+
+    four = person(sim, 5)
+    sim.discord.fail("send", 503, user=5)
+    offer(sim, four, [first, second])
+    mark = len(bodies)
+    failed_result = flush(sim, four)
+    assert failed_result.waiting == 2, (
+        f"Flushed.waiting after 503 was {failed_result.waiting}, expected 2"
+    )
+    failed = bodies[mark:]
+    assert failed, "the 503 flush made no request"
+    failed_nonces = {body["nonce"] for body in failed}
+    assert len(failed_nonces) == 1, f"retried bodies used nonces {failed_nonces}"
+    failed_nonce = failed_nonces.pop()
+
+    sim.discord.heal()
+    offer(sim, four, [third])
+    after_mark = len(bodies)
+    healed = flush(sim, four)
+    assert healed.sent == 3, f"after heal Flushed.sent was {healed.sent}, expected 3"
+    after = bodies[after_mark:]
+    assert len(after) == 2, f"after heal {len(after)} message bodies arrived, expected 2"
+    assert after[0]["nonce"] == failed_nonce, (
+        f"resent batch used nonce {after[0]['nonce']!r}, expected {failed_nonce!r}"
+    )
+    assert after[1]["nonce"] != failed_nonce, (
+        f"the new deal reused the old nonce {failed_nonce!r}"
+    )
+    for thread_id in (1400001, 1400002, 1400003):
+        matching = delivered_messages(sim, thread_id, user=5)
+        assert len(matching) == 1, (
+            f"deal {thread_id} appears in {len(matching)} messages, expected 1"
+        )
+
+
+def test_sending_is_committed_before_the_post(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    seen: list[tuple[Any, ...]] = []
+    original = sim.discord.dispatch
+
+    async def dispatch(method: str, url: Any, body: Any) -> tuple[int, Any]:
+        if method == "POST" and url.path.endswith("/messages"):
+            found = sim.sql(
+                "SELECT state, nonce, attempt_at FROM deliveries WHERE recipient = ?",
+                f"user:{USER}",
+            )
+            seen.append(found[0] if found else ())
+        return await original(method, url, body)
+
+    sim.monkeypatch.setattr(sim.discord, "dispatch", dispatch)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    flush(sim, recipient)
+    assert len(seen) == 1, f"saw {len(seen)} message posts, expected 1"
+    state, nonce, attempt_at = seen[0]
+    assert state == "sending", f"row state during the POST was {state!r}, expected 'sending'"
+    assert nonce is not None, f"nonce during the POST was {nonce!r}, expected set"
+    assert attempt_at is not None, f"attempt_at during the POST was {attempt_at!r}, expected set"
+
+
+def test_flush_with_nothing_waiting_makes_no_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    calls: list[tuple[str, str]] = []
+    record_bodies(sim, calls)
+    result = flush(sim, person(sim, USER))
+    assert (result.sent, result.waiting, result.reason) == (0, 0, None), (
+        f"Flushed was {result}, expected nothing sent, waiting or refused"
+    )
+    assert calls == [], f"Discord received requests {calls}, expected none"
+
+
+def test_deal_json_round_trip(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    deal_class = module(sim, "deal").Deal
+    stamp = datetime.datetime(2027, 1, 12, 9, 30, tzinfo=datetime.timezone.utc)
+    full = deal_class(
+        1400001,
+        "Pelny deal",
+        "https://www.pepper.pl/promocje/pelny-1400001",
+        stamp,
+        price=199.5,
+        previous_price=249.0,
+        merchant="sklep",
+        description="Opis, ktory nie jest zapisywany",
+        picture="https://www.pepper.pl/obraz-1400001.jpg",
+        category="Elektronika",
+        temperature=300.0,
+        expired=False,
+        voucher_code="KOD10",
+    )
+    minimal = deal_class(
+        1400002,
+        "Minimalny deal",
+        "https://www.pepper.pl/promocje/minimalny-1400002",
+        stamp,
+    )
+    recipient = person(sim, USER)
+    received: list[Any] = []
+
+    def capture(deals: list[Any]) -> discord.Embed:
+        received.extend(deals)
+        return render_links(deals)
+
+    offer(sim, recipient, [full, minimal])
+    flush(sim, recipient, capture)
+    by_id = {deal.thread_id: deal for deal in received}
+    assert len(by_id) == 2, f"render received {sorted(by_id)}, expected two deals"
+    assert by_id[1400001] == dataclasses.replace(full, description=""), (
+        f"full deal came back as {by_id[1400001]!r}"
+    )
+    assert by_id[1400002] == minimal, (
+        f"minimal deal came back as {by_id[1400002]!r}"
+    )
+    raw = sim.sql(
+        "SELECT deal FROM deliveries WHERE recipient = ? AND thread_id = ?",
+        f"user:{USER}",
+        1400001,
+    )
+    assert len(raw) == 1, f"full deal has {len(raw)} rows, expected 1"
+    stored = json.loads(raw[0][0])
+    assert "description" not in stored, (
+        f"description was stored among {sorted(stored)}"
+    )
+    assert isinstance(stored["posted_at"], (int, float)), (
+        f"posted_at was stored as {stored['posted_at']!r}, expected unix seconds"
+    )
