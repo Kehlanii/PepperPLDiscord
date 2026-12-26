@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 
 from utils.db import Database
 from utils.scraper import PepperScraper
+from utils.source import PepperSource
 
 load_dotenv()
 
@@ -33,6 +34,7 @@ class PepperBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.session: aiohttp.ClientSession | None = None
         self.db = Database()
+        self.source: PepperSource | None = None
         self.scraper: PepperScraper | None = None
 
     async def setup_hook(self) -> None:
@@ -49,10 +51,9 @@ class PepperBot(commands.Bot):
             headers={"Connection": "keep-alive", "Accept-Encoding": "gzip, deflate"},
         )
 
-        # Single scraper for all cogs — no more @property re-instantiation
-        self.scraper = PepperScraper(self.session)
-
         await self.db.init()
+        self.source = PepperSource(self.session, self.db)
+        self.scraper = PepperScraper(self.session, self.source.gate)
 
         for cog in COGS:
             try:

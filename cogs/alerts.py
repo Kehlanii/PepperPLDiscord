@@ -9,6 +9,7 @@ from discord.ext import commands, tasks
 from utils.alerts import AlertsManager
 from utils.config import Config
 from utils.embeds import safe_delete, temperature_icon
+from utils.source import SourceUnavailable
 
 logger = logging.getLogger("PepperBot.AlertsCog")
 
@@ -31,11 +32,21 @@ class AlertsCog(commands.Cog):
 
     @tasks.loop(minutes=Config.WATCH_INTERVAL_MINUTES)
     async def alerts_task(self) -> None:
+        await self._read_feed()
         await self._process_alerts()
 
     @alerts_task.before_loop
     async def before_alerts(self) -> None:
         await self.bot.wait_until_ready()
+
+    async def _read_feed(self) -> None:
+        # alerts still search; this keeps the store filled
+        try:
+            await self.bot.source.new_deals()
+        except SourceUnavailable:
+            pass
+        except Exception as e:
+            logger.error("Feed read error: %s", e, exc_info=True)
 
     async def _process_alerts(self) -> None:
         try:

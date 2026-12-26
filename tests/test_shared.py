@@ -33,8 +33,6 @@ BOT_CHECK_HTML = (
 NEW_LAYOUT_HTML = group_page().replace("ThreadMainListItemNormalizer", "ThreadCardNext")
 BROKEN_COMPONENT = json.dumps({"name": "ThreadMainListItemNormalizer", "props": None})
 
-X1 = "X1: a whole day of site failures leaves no ERROR record"
-X2 = "X2: a page the bot cannot read is treated as a quiet day"
 X3 = "X3: a changed field type is swallowed without a record"
 X4 = "X4: one broken component hides the rest of the page"
 X5 = "X5: one deal without a title stops the whole message"
@@ -113,8 +111,8 @@ def test_morning_delivers_the_deal_on_every_path(sim: Sim, path: str) -> None:
     "path",
     [
         pytest.param("category", id="category-control"),
-        pytest.param("alert", marks=failing(X1), id="alert-outage"),
-        pytest.param("flight", marks=failing(X1), id="flight-outage"),
+        pytest.param("alert", id="alert-outage"),
+        pytest.param("flight", id="flight-outage"),
     ],
 )
 def test_day_long_outage_is_logged_as_an_error(sim: Sim, path: str) -> None:
@@ -138,11 +136,11 @@ def test_day_long_outage_is_logged_as_an_error(sim: Sim, path: str) -> None:
         pytest.param("category", None, id="category-control"),
         pytest.param("flight", None, id="flight-control"),
         pytest.param("alert", "no_match", id="alert-no_match"),
-        pytest.param("alert", "bot_check", marks=failing(X2), id="alert-bot_check"),
-        pytest.param("category", "bot_check", marks=failing(X2), id="category-bot_check"),
-        pytest.param("flight", "bot_check", marks=failing(X2), id="flight-bot_check"),
-        pytest.param("category", "new_layout", marks=failing(X2), id="category-new_layout"),
-        pytest.param("flight", "new_layout", marks=failing(X2), id="flight-new_layout"),
+        pytest.param("alert", "bot_check", id="alert-bot_check"),
+        pytest.param("category", "bot_check", id="category-bot_check"),
+        pytest.param("flight", "bot_check", id="flight-bot_check"),
+        pytest.param("category", "new_layout", id="category-new_layout"),
+        pytest.param("flight", "new_layout", id="flight-new_layout"),
     ],
 )
 def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, case: str | None) -> None:

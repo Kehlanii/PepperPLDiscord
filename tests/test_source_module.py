@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+import email.utils
+import sys
+from typing import Any, cast
+
+import pytest
+from support.clock import local
+from support.pepper import Deal
+from support.sim import Sim
+from support.steps import newcomers
+
+DAY = "2027-01-12"
+
+
+def feed_status(sim: Sim) -> Any:
+    return sim.call(lambda bot: bot.source.status()).feed
+
+
+def refused(sim: Sim, status: int) -> list[Any]:
+    return [request for request in sim.site.requests if request.status == status]
+
+
+def test_new_deals_returns_a_deal_with_its_fields(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    added = Deal(
+        1400001,
+        "Procesor Ryzen 7",
+        published=f"{DAY} 09:55",
+        price=199.5,
+        merchant="x-kom",
+        category="Elektronika",
+        description="Opis okazji",
+    )
+    sim.site.add(added)
+    deals = sim.call(lambda bot: bot.source.new_deals())
+    found = [item for item in deals if item.thread_id == added.id]
+    assert len(found) == 1, (
+        f"deal {added.id} found {len(found)} times among {len(deals)} kept deals"
+    )
+    item = found[0]
+    assert item.title == added.title, f"title {item.title!r}"
+    assert item.link == added.url, f"link {item.link!r}, expected {added.url!r}"
+    assert item.posted_at == local(f"{DAY} 09:55"), f"posted_at {item.posted_at}"
+    assert item.price == 199.5, f"price {item.price!r}"
+    assert item.merchant == "x-kom", f"merchant {item.merchant!r}"
+    assert item.description == "Opis okazji", f"description {item.description!r}"
+    assert item.category == "Elektronika", f"category {item.category!r}"
+    picture = item.picture or ""
+    assert picture.endswith(f"/{added.id}_1.jpg"), f"picture {item.picture!r}"
+    extra = (item.temperature, item.expired, item.voucher_code, item.previous_price)
+    assert extra == (None, None, None, None), f"feed deal carries extra fields {extra}"
+
+
+def test_deal_that_left_the_feed_stays_in_kept_deals(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    gone = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:50")
+    sim.site.add(gone)
+    sim.call(lambda bot: bot.source.new_deals())
+    sim.site.remove(gone)
+    sim.site.add(*newcomers(30, f"{DAY} 10:00", spacing=0.01))
+    sim.call(lambda bot: bot.source.new_deals())
+    kept = sim.call(lambda bot: bot.source.kept_deals())
+    ids = {item.thread_id for item in kept}
+    assert gone.id in ids, (
+        f"deal {gone.id} left the feed but is missing from {len(kept)} kept deals"
+    )
+
+
+def test_kept_deals_survive_a_restart(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    gone = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:50")
+    sim.site.add(gone)
+    sim.call(lambda bot: bot.source.new_deals())
+    sim.site.remove(gone)
+    sim.site.add(*newcomers(30, f"{DAY} 10:00", spacing=0.01))
+    sim.call(lambda bot: bot.source.new_deals())
+    sim.kill()
+    sim.boot(f"{DAY} 10:20")
+    kept = sim.call(lambda bot: bot.source.kept_deals())
+    ids = {item.thread_id for item in kept}
+    assert gone.id in ids, (
+        f"after a restart deal {gone.id} is missing from {len(kept)} kept deals"
+    )
+
+
+def test_edited_deal_moved_to_vouchers_stays_one_deal(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    changed = Deal(7903, "Kupon testowy", published=f"{DAY} 09:50")
+    sim.site.add(changed)
+    sim.call(lambda bot: bot.source.new_deals())
+    changed.title = "Nowy kupon testowy"
+    changed.voucher = True
+    sim.call(lambda bot: bot.source.new_deals())
+    kept = sim.call(lambda bot: bot.source.kept_deals())
+    mine = [item for item in kept if item.thread_id == changed.id]
+    assert len(mine) == 1, (
+        f"deal {changed.id} appears {len(mine)} times among {len(kept)} kept deals"
+    )
+    assert mine[0].title == "Nowy kupon testowy", f"title {mine[0].title!r}"
+    assert mine[0].link == changed.url, f"link {mine[0].link!r}, expected {changed.url!r}"
+
+
+def test_kept_deals_keeps_only_deals_within_max_age(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    old = Deal(1400001, "Stary procesor", published=f"{DAY} 09:00")
+    fresh = Deal(1400002, "Nowy procesor", published=f"{DAY} 09:55")
+    sim.site.add(old, fresh)
+    sim.call(lambda bot: bot.source.new_deals())
+    kept = sim.call(
+        lambda bot: bot.source.kept_deals(datetime.timedelta(minutes=30))
+    )
+    ids = {item.thread_id for item in kept}
+    assert fresh.id in ids, f"deal {fresh.id} posted minutes ago is not in {ids}"
+    assert old.id not in ids, f"deal {old.id} posted an hour ago is in {ids}"
+
+
+def test_rows_older_than_sixty_days_are_deleted(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    stale = (sim.now - datetime.timedelta(days=61)).timestamp()
+
+    async def insert_stale(bot: Any) -> None:
+        await bot.db.conn.execute(
+            "INSERT INTO feed_deals (thread_id, title, link, posted_at, description,"
+            " seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                990001,
+                "Stara okazja",
+                "https://www.pepper.pl/promocje/stara-990001",
+                stale,
+                "",
+                stale,
+            ),
+        )
+        await bot.db.conn.commit()
+
+    sim.call(insert_stale)
+    sim.run_until(f"{DAY} 10:16")
+    rows = sim.sql("SELECT thread_id FROM feed_deals WHERE thread_id = ?", 990001)
+    assert not rows, f"row older than sixty days still in feed_deals: {rows}"
+
+
+def test_blocked_feed_refuses_without_a_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    kept_deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:55")
+    sim.site.add(kept_deal)
+    sim.run_until(f"{DAY} 10:16")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 10:31")
+    refusals = refused(sim, 403)
+    assert refusals, "no feed request was refused with 403"
+    mark = len(sim.site.requests)
+    errors_before = len(sim.logged("ERROR"))
+    unavailable = cast(Any, sys.modules["utils.source"]).SourceUnavailable
+    with pytest.raises(unavailable) as caught:
+        sim.call(lambda bot: bot.source.new_deals())
+    error = caught.value
+    assert type(error).__name__ == "SourceUnavailable", f"raised {type(error).__name__}"
+    assert getattr(error, "problem", None) == "blocked", (
+        f"problem {getattr(error, 'problem', None)!r}"
+    )
+    assert getattr(error, "since", None) == refusals[0].at, (
+        f"since {getattr(error, 'since', None)} is not the refusal at {refusals[0].at}"
+    )
+    assert len(sim.site.requests) == mark, (
+        f"{len(sim.site.requests) - mark} requests made while blocked"
+    )
+    assert len(sim.logged("ERROR")) == errors_before, "a refusal without a request logged"
+    kept = sim.call(lambda bot: bot.source.kept_deals())
+    ids = {item.thread_id for item in kept}
+    assert kept_deal.id in ids, f"kept_deals lost deal {kept_deal.id} while blocked"
+
+
+def test_status_reports_a_readable_feed(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    status = sim.call(lambda bot: bot.source.status())
+    feed = status.feed
+    assert feed.state == "ok", f"state {feed.state!r}"
+    assert feed.failures == 0, f"failures {feed.failures}"
+    assert feed.next_attempt is None, f"next_attempt {feed.next_attempt}"
+    assert feed.last_read is not None, "last_read is None after a readable poll"
+    assert feed.since == feed.last_read, (
+        f"since {feed.since} differs from last_read {feed.last_read}"
+    )
+    pages = status.pages
+    pages_fields = (pages.state, pages.since, pages.failures, pages.last_read)
+    assert pages_fields == ("ok", None, 0, None), f"pages status {pages}"
+
+
+def test_status_reports_blocked_feed_failures(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 10:16")
+    refusals = refused(sim, 403)
+    first = feed_status(sim)
+    assert len(refusals) == 1, f"{len(refusals)} refusals by 10:16"
+    assert (first.state, first.failures) == ("blocked", 1), f"first status {first}"
+    assert first.since == refusals[0].at, (
+        f"since {first.since} is not the first refusal at {refusals[0].at}"
+    )
+    assert local(f"{DAY} 11:15") <= first.next_attempt < local(f"{DAY} 11:16"), (
+        f"next_attempt {first.next_attempt} is not an hour after the first refusal"
+    )
+    sim.run_until(f"{DAY} 11:16")
+    second = feed_status(sim)
+    refusals = refused(sim, 403)
+    assert len(refusals) == 2, f"{len(refusals)} refusals by 11:16"
+    assert (second.state, second.failures) == ("blocked", 2), f"second status {second}"
+    assert second.since == first.since, (
+        f"since moved from {first.since} to {second.since} on a second refusal"
+    )
+
+
+def test_status_reports_an_unreadable_feed(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.replace("<rss><channel>", "/rss", content_type="text/xml; charset=utf-8")
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert feed.state == "unreadable", f"state {feed.state!r}"
+    assert feed.failures == 1, f"failures {feed.failures}"
+    assert feed.next_attempt is None, f"next_attempt {feed.next_attempt}"
+    assert feed.last_read is not None, "last_read lost after an unreadable poll"
+    errors = sim.logged("ERROR", since=f"{DAY} 10:05")
+    assert any("unreadable" in record.getMessage() for record in errors), (
+        f"no ERROR names the unreadable feed: {[r.getMessage()[:80] for r in errors]}"
+    )
+
+
+def test_status_reports_a_down_feed(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(503, "/rss")
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert feed.state == "down", f"state {feed.state!r}"
+    assert feed.failures == 1, f"failures {feed.failures}"
+    assert feed.next_attempt is None, f"next_attempt {feed.next_attempt}"
+    warnings = sim.logged("WARNING", since=f"{DAY} 10:05")
+    errors = sim.logged("ERROR", since=f"{DAY} 10:05")
+    assert warnings, "a 503 logged no WARNING"
+    assert not errors, f"a 503 logged {len(errors)} ERROR records before three hours"
+
+
+def test_status_survives_a_restart(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 10:16")
+    before = feed_status(sim)
+    mark = len(sim.site.requests)
+    sim.kill()
+    sim.boot(f"{DAY} 10:20")
+    sim.run_until(f"{DAY} 10:40")
+    after = feed_status(sim)
+    fields = (after.state, after.since, after.failures, after.last_read, after.next_attempt)
+    expected = (before.state, before.since, before.failures, before.last_read, before.next_attempt)
+    assert fields == expected, f"status changed across a restart: {before} -> {after}"
+    feed = [
+        request
+        for request in sim.site.requests[mark:]
+        if request.path_qs.startswith("/rss")
+    ]
+    assert not feed, f"{len(feed)} feed requests after restart while still blocked"
+
+
+def test_server_error_while_blocked_keeps_the_block(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 10:16")
+    blocked = feed_status(sim)
+    sim.site.fail(503, "/rss")
+    sim.run_until(f"{DAY} 11:16")
+    after = feed_status(sim)
+    fields = (after.state, after.failures, after.since, after.next_attempt)
+    expected = ("blocked", blocked.failures, blocked.since, blocked.next_attempt)
+    assert fields == expected, f"a 503 while blocked changed the state: {blocked} -> {after}"
+    server_errors = refused(sim, 503)
+    assert len(server_errors) == 1, f"{len(server_errors)} requests got 503 by 11:16"
+    sim.run_until(f"{DAY} 11:31")
+    server_errors = refused(sim, 503)
+    assert len(server_errors) == 2, (
+        f"{len(server_errors)} requests got 503 by 11:31, expected the next poll to ask again"
+    )
+
+
+def test_retry_after_http_date_is_respected(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    retry_when = local(f"{DAY} 12:05").astimezone(datetime.timezone.utc)
+    header = email.utils.format_datetime(retry_when, usegmt=True)
+    sim.site.fail(429, "/rss", retry_after=cast(Any, header))
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert feed.state == "blocked", f"state {feed.state!r}"
+    assert feed.next_attempt == retry_when, (
+        f"next_attempt {feed.next_attempt}, expected the Retry-After date {retry_when}"
+    )
+    sim.run_until(f"{DAY} 12:04")
+    refusals = refused(sim, 429)
+    assert len(refusals) == 1, f"{len(refusals)} feed refusals by 12:04"
+    sim.run_until(f"{DAY} 12:20")
+    refusals = refused(sim, 429)
+    assert len(refusals) == 2, (
+        f"{len(refusals)} feed refusals by 12:20, expected one after {retry_when}"
+    )
+
+
+def test_three_hours_of_server_errors_log_one_error(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(503, "/rss")
+    sim.run_until(f"{DAY} 14:00")
+    errors = sim.logged("ERROR", since=f"{DAY} 10:05")
+    assert len(errors) == 1, (
+        f"{len(errors)} ERROR records during three hours of 503: "
+        f"{[record.getMessage()[:80] for record in errors]}"
+    )
+    assert "down" in errors[0].getMessage(), (
+        f"ERROR record {errors[0].getMessage()!r} does not name the down feed"
+    )
+
+
+def test_poll_that_comes_early_waits_for_next_attempt(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(429, "/rss", retry_after=7230)
+    sim.run_until(f"{DAY} 10:16")
+    feed = feed_status(sim)
+    assert feed.state == "blocked", f"state {feed.state!r}"
+    target = feed.next_attempt
+    retry = cast(Any, sys.modules["utils.source"]).SourceUnavailable
+    mark = len(sim.site.requests)
+    sim.run_until(target - datetime.timedelta(seconds=20))
+    with pytest.raises(retry):
+        sim.call(lambda bot: bot.source.new_deals())
+    added = [
+        request
+        for request in sim.site.requests[mark:]
+        if request.path_qs.startswith("/rss")
+    ]
+    assert len(added) == 1, f"{len(added)} feed requests after an early poll"
+    assert added[0].at >= target, (
+        f"the early poll asked at {added[0].at}, before next_attempt {target}"
+    )
+
+
+def test_two_concurrent_reads_share_one_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    mark = len(sim.site.requests)
+
+    async def two_reads(bot: Any) -> list[Any]:
+        results: list[Any] = list(
+            await asyncio.gather(
+                bot.source.new_deals(), bot.source.new_deals(), return_exceptions=True
+            )
+        )
+        return results
+
+    results = sim.call(two_reads)
+    added = sim.site.requests[mark:]
+    assert len(added) == 1, (
+        f"{len(added)} requests made by two simultaneous readers: "
+        f"{[(request.path_qs, request.status) for request in added]}"
+    )
+    problems = [getattr(result, "problem", None) for result in results]
+    assert problems == ["blocked", "blocked"], f"results were {results}"
+    first_since = getattr(results[0], "since", None)
+    second_since = getattr(results[1], "since", None)
+    assert first_since is not None, f"the first refusal has no since: {results[0]}"
+    assert first_since == second_since, (
+        f"the two refusals began at {first_since} and {second_since}"
+    )
+
+
+def test_request_gate_spaces_turns_three_seconds(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+
+    async def two_turns(bot: Any) -> tuple[float, float]:
+        gate = bot.source.gate
+        loop = asyncio.get_running_loop()
+        async with gate.turn():
+            pass
+        ended = loop.time()
+        async with gate.turn():
+            started = loop.time()
+        return ended, started
+
+    ended, started = sim.call(two_turns)
+    gap = started - ended
+    assert gap >= 3.0, f"second turn started {gap:.3f} s after the first ended"
+
+
+def test_request_gate_counts_from_the_end_of_a_failed_turn(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+
+    async def failed_then_turn(bot: Any) -> tuple[float, float]:
+        gate = bot.source.gate
+        loop = asyncio.get_running_loop()
+        ended = 0.0
+        try:
+            async with gate.turn():
+                raise ValueError("boom")
+        except ValueError:
+            ended = loop.time()
+        async with gate.turn():
+            started = loop.time()
+        return ended, started
+
+    ended, started = sim.call(failed_then_turn)
+    gap = started - ended
+    assert gap >= 3.0, f"second turn started {gap:.3f} s after a failed turn ended"
+
+
+def test_blocked_feed_answering_503_for_hours_logs_warnings(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 10:16")
+    mark = len(sim.logs)
+    sim.site.fail(503, "/rss")
+    sim.run_until(f"{DAY} 14:30")
+    server_errors = refused(sim, 503)
+    warnings = sim.logged("WARNING", since=mark)
+    errors = sim.logged("ERROR", since=mark)
+    assert server_errors, "no feed request got 503 while the feed was blocked"
+    assert warnings, (
+        f"{len(server_errors)} 503 answers while blocked logged {len(warnings)} WARNING records"
+    )
+    assert not errors, (
+        f"{len(server_errors)} 503 answers over three hours while blocked logged "
+        f"{len(errors)} ERROR records: {[record.getMessage()[:80] for record in errors]}"
+    )
+
+
+def test_blocked_feed_that_answers_again_is_readable(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 10:16")
+    blocked = feed_status(sim)
+    mark = len(sim.logs)
+    sim.site.heal()
+    sim.run_until(f"{DAY} 11:16")
+    infos = [record.getMessage() for record in sim.logged("INFO", since=mark)]
+    feed = feed_status(sim)
+    assert any("readable again" in message for message in infos), (
+        f"{len(infos)} INFO records after the feed answered again, none says readable again: "
+        f"{infos[:5]}"
+    )
+    fields = (feed.state, feed.failures, feed.next_attempt)
+    assert fields == ("ok", 0, None), f"status after the feed answered again is {feed}"
+    assert feed.since is not None, f"since is None after the feed answered again: {feed}"
+    assert feed.since != blocked.since, (
+        f"since stayed at the blocked moment {blocked.since} instead of moving to {feed.since}"
+    )
+    assert feed.since == feed.last_read, (
+        f"since {feed.since} differs from last_read {feed.last_read}"
+    )

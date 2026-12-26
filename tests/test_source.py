@@ -182,9 +182,9 @@ def test_new_alert_sees_a_deal_that_left_the_feed(sim: Sim) -> None:
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param("shared", marks=failing(FEED_REASON), id="shared"),
-        pytest.param("gap", marks=failing(FEED_REASON), id="gap"),
-        pytest.param("restart", marks=failing(FEED_REASON), id="restart"),
+        pytest.param("shared", id="shared"),
+        pytest.param("gap", id="gap"),
+        pytest.param("restart", id="restart"),
     ],
 )
 def test_feed_gap_is_logged(sim: Sim, case: str) -> None:
@@ -229,7 +229,6 @@ def test_scheduled_work_never_asks_search(sim: Sim) -> None:
     )
 
 
-@failing(FEED_REASON)
 def test_feed_is_polled_every_fifteen_minutes(sim: Sim) -> None:
     requests = run_a_day(sim)
     feed = [request for request in requests if request.path_qs.startswith("/rss")]
@@ -262,7 +261,6 @@ def test_each_digest_asks_its_page_once_a_day(sim: Sim) -> None:
     )
 
 
-@failing("design: requests to Pepper are not spaced three seconds apart")
 def test_requests_are_three_seconds_apart(sim: Sim) -> None:
     requests = run_a_day(sim)
     assert len(requests) >= 2, f"only {len(requests)} Pepper requests during the day"
@@ -279,9 +277,9 @@ def test_requests_are_three_seconds_apart(sim: Sim) -> None:
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param("403", marks=failing(FEED_REASON), id="403"),
-        pytest.param("429", marks=failing(FEED_REASON), id="429"),
-        pytest.param("bot_check", marks=failing(FEED_REASON), id="bot_check"),
+        pytest.param("403", id="403"),
+        pytest.param("429", id="429"),
+        pytest.param("bot_check", id="bot_check"),
     ],
 )
 def test_blocked_feed_is_asked_ever_more_rarely(sim: Sim, case: str) -> None:
@@ -310,8 +308,8 @@ def test_blocked_feed_is_asked_ever_more_rarely(sim: Sim, case: str) -> None:
 @pytest.mark.parametrize(
     ("retry_after", "low_minutes"),
     [
-        pytest.param(7200, 120, marks=failing(FEED_REASON), id="7200"),
-        pytest.param(60, 60, marks=failing(FEED_REASON), id="60"),
+        pytest.param(7200, 120, id="7200"),
+        pytest.param(60, 60, id="60"),
     ],
 )
 def test_retry_after_is_respected(sim: Sim, retry_after: int, low_minutes: int) -> None:
@@ -336,8 +334,8 @@ def test_retry_after_is_respected(sim: Sim, retry_after: int, low_minutes: int) 
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param("503", marks=failing(FEED_REASON), id="503"),
-        pytest.param("timeout", marks=failing(FEED_REASON), id="timeout"),
+        pytest.param("503", id="503"),
+        pytest.param("timeout", id="timeout"),
     ],
 )
 def test_feed_error_waits_for_the_next_poll(sim: Sim, case: str) -> None:
@@ -357,7 +355,6 @@ def test_feed_error_waits_for_the_next_poll(sim: Sim, case: str) -> None:
     ), f"gaps between feed requests were {[minutes(gap) for gap in deltas]} min: {stamps(feed)}"
 
 
-@failing(FEED_REASON)
 def test_restart_does_not_ask_a_blocked_feed_again(sim: Sim) -> None:
     boot(sim, f"{DAY} 10:00")
     sim.run_until(f"{DAY} 10:05")
@@ -453,11 +450,11 @@ def test_blocked_group_page_is_asked_only_for_a_digest(sim: Sim) -> None:
 @pytest.mark.parametrize(
     "field",
     [
-        pytest.param("title", marks=failing(FEED_REASON), id="title"),
-        pytest.param("link", marks=failing(FEED_REASON), id="link"),
-        pytest.param("pubDate", marks=failing(FEED_REASON), id="pubDate"),
-        pytest.param("no_items", marks=failing(FEED_REASON), id="no_items"),
-        pytest.param("not_xml", marks=failing(FEED_REASON), id="not_xml"),
+        pytest.param("title", id="title"),
+        pytest.param("link", id="link"),
+        pytest.param("pubDate", id="pubDate"),
+        pytest.param("no_items", id="no_items"),
+        pytest.param("not_xml", id="not_xml"),
     ],
 )
 def test_feed_without_a_required_field_is_an_error(sim: Sim, field: str) -> None:

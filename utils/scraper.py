@@ -9,20 +9,15 @@ import aiohttp
 from selectolax.parser import HTMLParser
 
 from .config import Config
+from .source import HEADERS, RequestGate
 
 logger = logging.getLogger("PepperBot.Scraper")
 
 
 class PepperScraper:
-    HEADERS = {
-        "User-Agent": Config.USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "pl,en-US;q=0.7,en;q=0.3",
-        "Referer": f"{Config.BASE_URL}/",
-    }
-
-    def __init__(self, session: aiohttp.ClientSession):
+    def __init__(self, session: aiohttp.ClientSession, gate: RequestGate):
         self.session = session
+        self.gate = gate
 
     async def search_deals(
         self, query: str, limit: int = 7, sort: str = "relevance",
@@ -48,17 +43,27 @@ class PepperScraper:
     ) -> dict[str, Any]:
         for attempt in range(retries):
             try:
-                async with self.session.get(url, headers=self.HEADERS) as resp:
-                    if resp.status != 200:
-                        logger.warning("HTTP %d for %s", resp.status, url)
-                        if resp.status in (429, 500, 502, 503, 504):
-                            await asyncio.sleep(2 * (attempt + 1))
-                            continue
-                        return {"success": False, "error": f"HTTP {resp.status}", "deals": []}
-
-                    html = await resp.text()
-                    deals = self._extract_deals(html)
-                    return {"success": True, "deals": deals[:limit], "total": len(deals)}
+                retry = False
+                html = ""
+                async with self.gate.turn():
+                    async with self.session.get(url, headers=HEADERS) as resp:
+                        if resp.status != 200:
+                            logger.warning("HTTP %d for %s", resp.status, url)
+                            if resp.status in (429, 500, 502, 503, 504):
+                                retry = True
+                            else:
+                                return {
+                                    "success": False,
+                                    "error": f"HTTP {resp.status}",
+                                    "deals": [],
+                                }
+                        else:
+                            html = await resp.text()
+                if retry:
+                    await asyncio.sleep(2 * (attempt + 1))
+                    continue
+                deals = self._extract_deals(html)
+                return {"success": True, "deals": deals[:limit], "total": len(deals)}
 
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning("Network error (%s): %s", context, e)

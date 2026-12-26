@@ -1,4 +1,5 @@
 import os
+from zoneinfo import ZoneInfo
 
 
 class Config:
@@ -18,8 +19,10 @@ class Config:
         "Chrome/131.0.0.0 Safari/537.36"
     )
     BASE_URL = "https://www.pepper.pl"
+    FEED_URL = f"{BASE_URL}/rss/wszystkie"
     FLIGHT_CATEGORY_URL = f"{BASE_URL}/grupa/bilety-lotnicze"
     GROUP_URL_TEMPLATE = f"{BASE_URL}/grupa/{{}}"
+    TIMEZONE = ZoneInfo("Europe/Warsaw")
 
     # From .env with hardcoded fallback for backwards compat
     FLIGHT_CHANNEL_ID = int(os.getenv("FLIGHT_CHANNEL_ID", "1448267942826475574"))
