@@ -88,31 +88,9 @@ class Database:
         ) as cur:
             return [dict(row) for row in await cur.fetchall()]
 
-    async def get_all_unique_queries(self) -> list[str]:
-        async with self.conn.execute("SELECT DISTINCT query FROM alerts") as cur:
-            return [row[0] for row in await cur.fetchall()]
-
-    async def get_alerts_by_query(self, query: str) -> list[dict[str, Any]]:
-        async with self.conn.execute(
-            "SELECT * FROM alerts WHERE query = ?", (query,)
-        ) as cur:
+    async def get_all_alerts(self) -> list[dict[str, Any]]:
+        async with self.conn.execute("SELECT * FROM alerts ORDER BY user_id, id") as cur:
             return [dict(row) for row in await cur.fetchall()]
-
-    async def is_deal_seen_by_alert(self, alert_id: int, deal_id: str) -> bool:
-        async with self.conn.execute(
-            "SELECT 1 FROM alert_history WHERE alert_id = ? AND deal_id = ?",
-            (alert_id, deal_id),
-        ) as cur:
-            return await cur.fetchone() is not None
-
-    async def mark_deals_seen_batch(self, records: list[tuple]) -> None:
-        if not records:
-            return
-        async with self.transaction() as conn:
-            await conn.executemany(
-                "INSERT OR IGNORE INTO alert_history (alert_id, deal_id) VALUES (?, ?)",
-                records,
-            )
 
     # Category configs
 

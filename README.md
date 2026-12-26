@@ -130,7 +130,9 @@ Any valid Pepper.pl group slug works — these are just the ones with built-in e
 │   ├── source_parsers.py   # Feed and page parsers (selectolax)
 │   ├── deal.py             # Deal
 │   ├── scraper.py          # Search page, old dict results for the cogs
-│   ├── alerts.py           # AlertsManager (check/add/remove)
+│   ├── alerts.py           # Alert commands, which phrases a deal fits
+│   ├── phrases.py          # Phrase and price cap rules
+│   ├── outbox.py           # Deliveries: what was sent, waits or expired
 │   ├── category_manager.py # Schedule validation, should_run_now
 │   ├── deal_filter.py      # Temperature/freshness/price filters
 │   ├── pricing.py          # Polish price string parser

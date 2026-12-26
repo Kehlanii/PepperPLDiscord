@@ -30,6 +30,7 @@ LOOKUP_MARGIN = datetime.timedelta(minutes=5)
 _CONTENT_CODES = frozenset({200000, 200001, 240000})
 _HISTORY_DENIED = "the bot may not read message history"
 _UNREADABLE_DEAL = "unreadable stored deal"
+_QUERY_CHUNK = 500
 _REQUIRED_FIELDS = frozenset({"thread_id", "title", "link", "posted_at", "description"})
 _OPTIONAL_FIELDS = tuple(f.name for f in fields(Deal) if f.name not in _REQUIRED_FIELDS)
 
@@ -260,16 +261,18 @@ class Outbox:
             rows = await cur.fetchall()
         return [int(row[0]) for row in rows]
 
-    async def delivered(self, recipient: Recipient, thread_ids: Iterable[int]) -> set[int]:
-        found: set[int] = set()
-        for thread_id in thread_ids:
+    async def states(self, recipient: Recipient, thread_ids: Iterable[int]) -> dict[int, str]:
+        ids = [int(thread_id) for thread_id in thread_ids]
+        found: dict[int, str] = {}
+        for start in range(0, len(ids), _QUERY_CHUNK):
+            chunk = json.dumps(ids[start : start + _QUERY_CHUNK])
             async with self.db.conn.execute(
-                "SELECT 1 FROM deliveries "
-                "WHERE recipient = ? AND state = 'sent' AND thread_id = ?",
-                (recipient.key, int(thread_id)),
+                "SELECT thread_id, state FROM deliveries "
+                "WHERE recipient = ? AND thread_id IN (SELECT value FROM json_each(?))",
+                (recipient.key, chunk),
             ) as cur:
-                if await cur.fetchone() is not None:
-                    found.add(int(thread_id))
+                rows = await cur.fetchall()
+            found.update((int(row["thread_id"]), str(row["state"])) for row in rows)
         return found
 
     async def _flush(

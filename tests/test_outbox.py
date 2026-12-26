@@ -72,6 +72,15 @@ def flush(sim: Sim, recipient: Any, render: Any = render_links, wanted: Any = No
     return sim.call(run)
 
 
+def stop_alert_checks(sim: Sim) -> None:
+    """The bot's own check would flush these people first."""
+
+    async def stop(bot: Any) -> None:
+        bot.get_cog("AlertsCog").alerts_task.cancel()
+
+    sim.call(stop)
+
+
 def rows(sim: Sim, recipient_key: str) -> list[tuple[Any, ...]]:
     return sim.sql(
         "SELECT thread_id, state, nonce, attempt_at, message_id, reason"
@@ -134,6 +143,21 @@ def test_offer_and_flush_send_one_message_once(sim: Sim) -> None:
     assert (second.sent, second.waiting, second.reason) == (0, 0, None), (
         f"second Flushed was {second}, expected nothing sent or waiting"
     )
+
+
+def test_states_reports_every_known_row_across_query_chunks(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    flush(sim, recipient)
+    offer(sim, recipient, [make_deal(sim, 1401200)])
+
+    async def run(bot: Any) -> Any:
+        return await bot.outbox.states(recipient, range(1400000, 1401300))
+
+    got = sim.call(run)
+    expected = {1400001: "sent", 1401200: "waiting"}
+    assert got == expected, f"states gave {got}, expected {expected}"
 
 
 def test_twenty_three_deals_go_out_in_three_messages(sim: Sim) -> None:
@@ -662,6 +686,7 @@ def test_a_refused_deal_is_reported_once(sim: Sim) -> None:
 
 def test_accepted_send_with_unknown_result_is_found_next_time(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
     recipient = person(sim, USER)
     deals = [make_deal(sim, 1400001), make_deal(sim, 1400002)]
     offer(sim, recipient, deals)
@@ -692,6 +717,7 @@ def test_accepted_send_with_unknown_result_is_found_next_time(sim: Sim) -> None:
 
 def test_refused_send_with_unknown_result_is_sent_once_later(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
     recipient = person(sim, USER)
     deals = [make_deal(sim, 1400001), make_deal(sim, 1400002)]
     offer(sim, recipient, deals)
@@ -864,6 +890,7 @@ def test_a_reply_or_a_partial_message_does_not_count_as_the_delivery(sim: Sim) -
 
 def test_a_waiting_deal_for_a_person_expires_after_one_day(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
     posted = datetime.datetime(2027, 1, 11, 9, 10, tzinfo=datetime.timezone.utc)
     mine = make_deal(sim, 1400001, posted_at=posted)
     others = make_deal(sim, 1400002, posted_at=posted)
@@ -919,6 +946,7 @@ def test_a_waiting_deal_for_a_person_expires_after_one_day(sim: Sim) -> None:
 
 def test_an_old_uncertain_delivery_found_in_history_is_sent(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
     posted = datetime.datetime(2027, 1, 11, 9, 30, tzinfo=datetime.timezone.utc)
     deal = make_deal(sim, 1400001, posted_at=posted)
     recipient = person(sim, USER)
@@ -943,6 +971,7 @@ def test_an_old_uncertain_delivery_found_in_history_is_sent(sim: Sim) -> None:
 
 def test_an_old_uncertain_delivery_not_found_expires_without_sending(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
     posted = datetime.datetime(2027, 1, 11, 9, 30, tzinfo=datetime.timezone.utc)
     deal = make_deal(sim, 1400001, posted_at=posted)
     recipient = person(sim, USER)

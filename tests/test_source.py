@@ -21,8 +21,6 @@ BOT_CHECK_HTML = (
     "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
     "<body><p>Checking your browser</p></body></html>"
 )
-FEED_REASON = "design: the bot does not read the feed yet"
-MISSING_FIELD_REASON = "design: a deal with a missing field is still shown"
 
 
 def boot(sim: Sim, when: str) -> None:
@@ -131,7 +129,6 @@ def run_a_day(sim: Sim) -> list[Request]:
     return sim.site.requests[mark:]
 
 
-@failing(FEED_REASON)
 def test_saved_feed_is_read(sim: Sim) -> None:
     feed_text = FEED_XML.read_text("utf-8")
     sim.site.replace(feed_text, "/rss", content_type="text/xml; charset=utf-8")
@@ -216,7 +213,6 @@ def test_feed_gap_is_logged(sim: Sim, case: str) -> None:
     )
 
 
-@failing("design: alerts still ask /search, which robots.txt disallows")
 def test_scheduled_work_never_asks_search(sim: Sim) -> None:
     requests = run_a_day(sim)
     search = [request for request in requests if request.path_qs.startswith("/search")]
@@ -471,9 +467,9 @@ def test_feed_without_a_required_field_is_an_error(sim: Sim, field: str) -> None
 @pytest.mark.parametrize(
     "field",
     [
-        pytest.param("title", marks=failing(MISSING_FIELD_REASON), id="title"),
-        pytest.param("link", marks=failing(MISSING_FIELD_REASON), id="link"),
-        pytest.param("pubDate", marks=failing(MISSING_FIELD_REASON), id="pubDate"),
+        pytest.param("title", id="title"),
+        pytest.param("link", id="link"),
+        pytest.param("pubDate", id="pubDate"),
     ],
 )
 def test_one_bad_feed_item_is_skipped_and_logged(sim: Sim, field: str) -> None:

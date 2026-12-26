@@ -8,7 +8,6 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule, watch
@@ -21,7 +20,6 @@ USER = 2
 DEAL_ID = 1400001
 DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
-A2_F3 = "A2/F3: a crash while sending loses or repeats the deal"
 
 
 def unwatch(sim: Sim, query: str = "ryzen") -> None:
@@ -104,8 +102,8 @@ def crash_during_first_send(
     [
         pytest.param("alert", True, 1, id="alert-accepted-1"),
         pytest.param("alert", True, 60, id="alert-accepted-60"),
-        pytest.param("alert", False, 1, marks=failing(A2_F3), id="alert-refused-1"),
-        pytest.param("alert", False, 60, marks=failing(A2_F3), id="alert-refused-60"),
+        pytest.param("alert", False, 1, id="alert-refused-1"),
+        pytest.param("alert", False, 60, id="alert-refused-60"),
         pytest.param("category", True, 1, id="category-accepted-1"),
         pytest.param("category", True, 60, id="category-accepted-60"),
         pytest.param("category", False, 1, id="category-refused-1"),
@@ -133,9 +131,9 @@ def test_crash_while_sending_delivers_exactly_once(
         pytest.param("alert", True, "forbidden", id="alert-accepted-forbidden"),
         pytest.param("alert", True, "empty", id="alert-accepted-empty"),
         pytest.param(
-            "alert", False, "forbidden", marks=failing(A2_F3), id="alert-refused-forbidden"
+            "alert", False, "forbidden", id="alert-refused-forbidden"
         ),
-        pytest.param("alert", False, "empty", marks=failing(A2_F3), id="alert-refused-empty"),
+        pytest.param("alert", False, "empty", id="alert-refused-empty"),
         pytest.param("category", True, "forbidden", id="category-accepted-forbidden"),
         pytest.param("category", True, "empty", id="category-accepted-empty"),
         pytest.param("category", False, "forbidden", id="category-refused-forbidden"),
@@ -177,7 +175,6 @@ def test_quick_restart_with_unreadable_history_does_not_repeat(sim: Sim, path: s
     )
 
 
-@failing("design: two phrases still send the deal twice")
 def test_two_phrases_for_one_deal_send_one_message_naming_both(sim: Sim) -> None:
     sim.boot(f"{DAY_ONE} 08:00")
     deal = Deal(
@@ -202,7 +199,6 @@ def test_two_phrases_for_one_deal_send_one_message_naming_both(sim: Sim) -> None
     )
 
 
-@failing("design: a removed alert forgets what it sent")
 def test_readded_alert_does_not_repeat_the_deal(sim: Sim) -> None:
     deal = setup(sim, "alert", f"{DAY_ONE} 08:00")
     sim.run_until(f"{DAY_ONE} 08:20")
@@ -235,7 +231,6 @@ def test_manual_category_run_is_not_recorded(sim: Sim) -> None:
     )
 
 
-@failing("design: a refused deal is never tried again")
 def test_closed_dm_is_retried_while_the_deal_is_fresh(sim: Sim) -> None:
     sim.boot(f"{DAY_ONE} 08:00")
     watch(sim)
@@ -264,7 +259,6 @@ def test_closed_dm_is_retried_while_the_deal_is_fresh(sim: Sim) -> None:
     )
 
 
-@failing("design: a deal that could not be delivered leaves no trace")
 def test_closed_dm_expires_after_a_day(sim: Sim) -> None:
     sim.boot(f"{DAY_ONE} 08:00")
     watch(sim)

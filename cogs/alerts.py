@@ -1,17 +1,70 @@
 import asyncio
+import datetime
 import logging
-from collections import defaultdict
+from typing import Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utils.alerts import AlertsManager
+from utils.alerts import AlertsManager, deals_title, judge
 from utils.config import Config
+from utils.deal import Deal
 from utils.embeds import safe_delete, temperature_icon
+from utils.outbox import PERSON_MAX_AGE, person
+from utils.pricing import price_text
 from utils.source import SourceUnavailable
 
 logger = logging.getLogger("PepperBot.AlertsCog")
+
+REPORT_AGE = datetime.timedelta(days=7)
+_TITLE_CUT = 70
+_DESCRIPTION_CUT = 2000
+_PHRASES_CUT = 300
+_FIELD_PHRASE_CUT = 200
+
+
+def _price_label(price: float | None) -> str:
+    if price is None:
+        return "price not given"
+    if price == 0:
+        return "za darmo"
+    return str(price_text(float(price)))
+
+
+def _render(alerts: list[dict[str, Any]], deals: list[Deal]) -> discord.Embed:
+    accepted = [judge(alerts, deal).phrases for deal in deals]
+    named = [
+        query
+        for query in dict.fromkeys(str(alert["query"]) for alert in alerts)
+        if any(query in phrases for phrases in accepted)
+    ]
+    description = "Dla: " + ", ".join(f"**{query}**" for query in named)
+    embed = discord.Embed(
+        title=deals_title(len(deals)),
+        description=description[:_DESCRIPTION_CUT],
+        color=Config.COLOR_SUCCESS,
+    )
+    for i, (deal, phrases) in enumerate(zip(deals, accepted, strict=True), 1):
+        line = f"💰 **{_price_label(deal.price)}**"
+        if deal.merchant:
+            line += f" | 🏪 {deal.merchant}"
+        if deal.temperature is not None:
+            temp = int(deal.temperature)
+            line += f" | {temperature_icon(temp)} {temp}°"
+        lines = [line]
+        if len(named) > 1:
+            lines.append(f"🔎 {', '.join(phrases)}"[:_PHRASES_CUT])
+        lines.append(f"[🔗 Zobacz okazję]({deal.link})")
+        title = deal.title
+        if len(title) > _TITLE_CUT:
+            title = title[:_TITLE_CUT] + "…"
+        embed.add_field(name=f"{i}. {title}", value="\n".join(lines), inline=False)
+    picture = next((deal.picture for deal in deals if deal.picture), None)
+    if picture:
+        embed.set_thumbnail(url=picture)
+    embed.set_footer(text="PepperWatch • Sprawdzam co 15 minut")
+    return embed
 
 
 class AlertsCog(commands.Cog):
@@ -23,6 +76,8 @@ class AlertsCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.alerts_manager = AlertsManager(self.bot.db)
+        # (user, deal, phrase, kind) of every reason already logged
+        self._reported: set[tuple[int, int, str, str]] = set()
         self.alerts_task.start()
 
     async def cog_unload(self) -> None:
@@ -32,88 +87,114 @@ class AlertsCog(commands.Cog):
 
     @tasks.loop(minutes=Config.WATCH_INTERVAL_MINUTES)
     async def alerts_task(self) -> None:
-        await self._read_feed()
-        await self._process_alerts()
-
-    @alerts_task.before_loop
-    async def before_alerts(self) -> None:
-        await self.bot.wait_until_ready()
-
-    async def _read_feed(self) -> None:
-        # alerts still search; this keeps the store filled
         try:
             await self.bot.source.new_deals()
         except SourceUnavailable:
             pass
         except Exception as e:
             logger.error("Feed read error: %s", e, exc_info=True)
-
-    async def _process_alerts(self) -> None:
         try:
-            notifications = await self.alerts_manager.check_alerts(self.bot.scraper)
-
-            grouped: dict[int, dict[str, list]] = defaultdict(
-                lambda: defaultdict(list),
-            )
-            for n in notifications:
-                grouped[n["user_id"]][n["query"]].append(n["deal"])
-
-            for user_id, queries_dict in grouped.items():
-                user = self.bot.get_user(user_id)
-                if not user:
-                    try:
-                        user = await self.bot.fetch_user(user_id)
-                    except (discord.NotFound, Exception) as e:
-                        logger.warning("Could not fetch user %d: %s", user_id, e)
-                        continue
-
-                for query, deals in queries_dict.items():
-                    try:
-                        deals.sort(
-                            key=lambda d: d.get("temperature", 0), reverse=True,
-                        )
-                        top = deals[:5]
-
-                        embed = discord.Embed(
-                            title=(
-                                f"🚨 {len(deals)} "
-                                f"{'nowa okazja' if len(deals) == 1 else 'nowych okazji'}"
-                                f" dla: {query}"
-                            ),
-                            color=Config.COLOR_SUCCESS,
-                        )
-                        for i, deal in enumerate(top, 1):
-                            temp = deal.get("temperature", 0)
-                            icon = temperature_icon(temp)
-                            embed.add_field(
-                                name=f"{i}. {deal['title'][:70]}...",
-                                value=(
-                                    f"💰 **{deal['price']}** | {icon} {temp}°\n"
-                                    f"[🔗 Zobacz okazję]({deal['link']})"
-                                ),
-                                inline=False,
-                            )
-
-                        if top[0].get("image_url"):
-                            embed.set_thumbnail(url=top[0]["image_url"])
-                        embed.set_footer(text="PepperWatch • Sprawdzam co 15 minut")
-
-                        await user.send(embed=embed)
-                        await asyncio.sleep(0.5)
-
-                    except discord.Forbidden:
-                        logger.warning(
-                            "Cannot DM user %s (%d)", user.name, user_id,
-                        )
-                    except Exception as e:
-                        logger.error(
-                            "Error sending alert to %d: %s",
-                            user_id, e, exc_info=True,
-                        )
-
+            await self._deliver_all()
         except Exception as e:
             logger.error("Alert task error: %s", e, exc_info=True)
 
+    @alerts_task.before_loop
+    async def before_alerts(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def _deliver_all(self) -> None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            deals = await self.bot.source.kept_deals(REPORT_AGE)
+        except Exception as e:
+            # what already waits in the outbox must still go out
+            logger.error("Stored deals cannot be read: %s", e, exc_info=True)
+            deals = []
+        else:
+            kept = {deal.thread_id for deal in deals}
+            self._reported = {key for key in self._reported if key[1] in kept}
+        alerts: dict[int, list[dict[str, Any]]] = {}
+        for alert in await self.bot.db.get_all_alerts():
+            alerts.setdefault(int(alert["user_id"]), []).append(alert)
+        users = dict.fromkeys([*alerts, *await self.bot.outbox.waiting_people()])
+        await asyncio.gather(
+            *(self._deliver_safely(user, alerts.get(user, []), deals, now) for user in users)
+        )
+
+    async def _deliver_safely(
+        self,
+        user_id: int,
+        alerts: list[dict[str, Any]],
+        deals: list[Deal],
+        now: datetime.datetime,
+    ) -> None:
+        try:
+            await self._deliver_to(user_id, alerts, deals, now)
+        except Exception as e:
+            logger.error("Alert delivery to user:%d failed: %s", user_id, e, exc_info=True)
+
+    async def _deliver_to(
+        self,
+        user_id: int,
+        alerts: list[dict[str, Any]],
+        deals: list[Deal],
+        now: datetime.datetime,
+    ) -> None:
+        try:
+            await self._offer_new(user_id, alerts, deals, now)
+        except Exception as e:
+            logger.error("Choosing deals for user:%d failed: %s", user_id, e, exc_info=True)
+        await self.bot.outbox.flush(
+            person(user_id),
+            lambda batch: _render(alerts, batch),
+            wanted=lambda deal: bool(judge(alerts, deal).phrases),
+        )
+
+    async def _offer_new(
+        self,
+        user_id: int,
+        alerts: list[dict[str, Any]],
+        deals: list[Deal],
+        now: datetime.datetime,
+    ) -> None:
+        recipient = person(user_id)
+        states = await self.bot.outbox.states(recipient, [deal.thread_id for deal in deals])
+        offered: list[Deal] = []
+        sent_for: list[tuple[int, int, str, str]] = []
+        for deal in reversed(deals):
+            judged = judge(alerts, deal)
+            state = states.get(deal.thread_id)
+            age = now - deal.posted_at
+            fresh = age < PERSON_MAX_AGE
+            if judged.phrases:
+                if fresh and state is None:
+                    offered.append(deal)
+                    sent_for.extend(
+                        (user_id, deal.thread_id, phrase, "repeat") for phrase in judged.phrases
+                    )
+                elif fresh and state == "sent":
+                    for phrase in judged.phrases:
+                        self._report(user_id, deal, phrase, "repeat", "already delivered")
+                elif not fresh and state is None:
+                    hours = int(age.total_seconds() // 3600)
+                    why = f"posted {hours} hours ago, older than 24 hours"
+                    for phrase in judged.phrases:
+                        self._report(user_id, deal, phrase, "age", why)
+            elif state is None:
+                kind = "price" if deal.price is None else "cap"
+                for phrase, why in judged.refused:
+                    self._report(user_id, deal, phrase, kind, why)
+        await self.bot.outbox.offer(recipient, offered)
+        self._reported.update(sent_for)
+
+    def _report(self, user_id: int, deal: Deal, phrase: str, kind: str, why: str) -> None:
+        key = (user_id, deal.thread_id, phrase, kind)
+        if key in self._reported:
+            return
+        self._reported.add(key)
+        logger.info(
+            "deal %d not sent to user:%d for '%s': %s", deal.thread_id, user_id, phrase, why
+        )
 
     def _alerts_embed(self, alerts: list[dict]) -> discord.Embed:
         embed = discord.Embed(
@@ -124,7 +205,7 @@ class AlertsCog(commands.Cog):
         for i, a in enumerate(alerts, 1):
             price = f"**< {a['max_price']} zł**" if a["max_price"] else "Any price"
             embed.add_field(
-                name=f"{i}. {a['query']}", value=f"💰 {price}", inline=False,
+                name=f"{i}. {a['query'][:_FIELD_PHRASE_CUT]}", value=f"💰 {price}", inline=False,
             )
         embed.set_footer(text="Use p unwatch:query to remove")
         return embed
@@ -195,7 +276,7 @@ class AlertsCog(commands.Cog):
     ) -> None:
         await interaction.response.defer(ephemeral=True)
         _, msg = await self.alerts_manager.add_alert(
-            interaction.user.id, query, max_price,
+            interaction.user.id, query, max_price, polish=True,
         )
         await interaction.followup.send(msg, ephemeral=True)
 

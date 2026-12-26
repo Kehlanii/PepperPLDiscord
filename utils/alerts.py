@@ -1,26 +1,74 @@
-import asyncio
 import logging
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from .db import Database
-from .deal_filter import DealFilter
-from .pricing import parse_price
+from .deal import Deal
+from .phrases import matches, phrase_problem, rejection
 
 logger = logging.getLogger("PepperBot.Alerts")
 
 MAX_ALERTS_PER_USER = 10
 
+# (English, Polish)
+_PHRASE_PROBLEMS = {
+    "too_long": (
+        "❌ Phrase too long: max 100 characters.",
+        "❌ Fraza jest za długa: najwyżej 100 znaków.",
+    ),
+    "no_words": (
+        "❌ The phrase needs at least one letter or digit.",
+        "❌ Fraza musi zawierać literę lub cyfrę.",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Judged:
+    phrases: tuple[str, ...]
+    refused: tuple[tuple[str, str], ...]  # (phrase, reason)
+
+
+def judge(alerts: Sequence[Mapping[str, Any]], deal: Deal) -> Judged:
+    phrases: list[str] = []
+    refused: list[tuple[str, str]] = []
+    for alert in alerts:
+        query = str(alert["query"])
+        if not matches(query, deal.title):
+            continue
+        reason = rejection(alert["max_price"], deal.price, deal.title)
+        if reason is None:
+            phrases.append(query)
+        else:
+            refused.append((query, reason))
+    return Judged(tuple(phrases), tuple(refused))
+
+
+def deals_title(count: int) -> str:
+    if count == 1:
+        noun = "nowa okazja"
+    elif count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        noun = "nowe okazje"
+    else:
+        noun = "nowych okazji"
+    return f"🚨 {count} {noun}"
+
 
 class AlertsManager:
-    """Owns full alert lifecycle: CRUD, validation, polling."""
+    """Owns the alert commands: add, remove, list."""
 
     def __init__(self, db: Database):
         self.db = db
 
     async def add_alert(
-        self, user_id: int, query: str, max_price: float | None = None,
+        self, user_id: int, query: str, max_price: float | None = None, *, polish: bool = False,
     ) -> tuple[bool, str]:
         """Add alert with limit enforcement. Returns (success, user-facing message)."""
+        problem = phrase_problem(query)
+        if problem is not None:
+            return False, _PHRASE_PROBLEMS[problem][polish]
+
         current = await self.db.get_user_alerts(user_id)
         if len(current) >= MAX_ALERTS_PER_USER:
             return False, f"❌ Max {MAX_ALERTS_PER_USER} alerts. Remove some first."
@@ -44,69 +92,3 @@ class AlertsManager:
 
     async def get_alerts(self, user_id: int) -> list[dict[str, Any]]:
         return await self.db.get_user_alerts(user_id)
-
-    async def check_alerts(self, scraper) -> list[dict[str, Any]]:
-        """Poll all unique queries, return notifications for new matching deals."""
-        notifications: list[dict[str, Any]] = []
-        batch_seen: list[tuple] = []
-        seen_in_cycle: set[tuple] = set()
-
-        queries = await self.db.get_all_unique_queries()
-        logger.info("Checking %d unique alert queries", len(queries))
-
-        for query in queries:
-            result = await scraper.search_deals(query, limit=5, sort="new")
-            if not result["success"]:
-                continue
-
-            subscribers = await self.db.get_alerts_by_query(query)
-            if not subscribers:
-                continue
-
-            deals = DealFilter.filter_deals(
-                result["deals"],
-                check_freshness=True,
-                check_temperature=True,
-                check_price=True,
-            )
-
-            for deal in deals:
-                deal_id = deal["link"]
-                for sub in subscribers:
-                    alert_id = sub["id"]
-                    cache_key = (alert_id, deal_id)
-                    if cache_key in seen_in_cycle:
-                        continue
-
-                    if await self.db.is_deal_seen_by_alert(alert_id, deal_id):
-                        seen_in_cycle.add(cache_key)
-                        continue
-
-                    # Per-subscriber price cap
-                    if sub["max_price"] is not None:
-                        deal_price = parse_price(deal.get("price"))
-                        if deal_price is None:
-                            continue  # unknown price, user set cap — skip
-                        if deal_price > 0 and deal_price > sub["max_price"]:
-                            continue
-
-                    notifications.append({
-                        "user_id": sub["user_id"],
-                        "deal": deal,
-                        "query": query,
-                    })
-                    batch_seen.append(cache_key)
-                    seen_in_cycle.add(cache_key)
-
-            # Rate limit between scraper requests
-            if len(queries) > 5:
-                await asyncio.sleep(1.5)
-
-        if batch_seen:
-            await self.db.mark_deals_seen_batch(batch_seen)
-
-        logger.info(
-            "Alert check: %d notifications, %d cached",
-            len(notifications), len(seen_in_cycle) - len(batch_seen),
-        )
-        return notifications

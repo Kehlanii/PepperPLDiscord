@@ -6,7 +6,6 @@ from typing import Any
 
 import pytest
 from support.clock import local
-from support.marks import failing
 from support.pepper import Deal, group_page
 from support.sim import Sim, require
 from support.steps import add_schedule, watch
@@ -32,9 +31,6 @@ BOT_CHECK_HTML = (
 )
 NEW_LAYOUT_HTML = group_page().replace("ThreadMainListItemNormalizer", "ThreadCardNext")
 BROKEN_COMPONENT = json.dumps({"name": "ThreadMainListItemNormalizer", "props": None})
-
-X5 = "X5: one deal without a title stops the whole message"
-X6 = "X6: an edited title makes a deal new again"
 
 
 def groups_for(path: str) -> tuple[str, ...]:
@@ -235,7 +231,7 @@ def test_broken_component_does_not_hide_the_deal(sim: Sim, path: str, broken: bo
         pytest.param("alert", {}, id="alert-control"),
         pytest.param("category", {}, id="category-control"),
         pytest.param("flight", {}, id="flight-control"),
-        pytest.param("alert", {"title": None}, marks=failing(X5), id="alert-no_title"),
+        pytest.param("alert", {"title": None}, id="alert-no_title"),
         pytest.param("category", {"title": None}, id="category-no_title"),
         pytest.param("flight", {"title": None}, id="flight-no_title"),
     ],
@@ -270,7 +266,7 @@ def test_deal_without_title_does_not_stop_the_message(
         pytest.param("alert", "control", id="alert-control"),
         pytest.param("category", "control", id="category-control"),
         pytest.param("flight", "control", id="flight-control"),
-        pytest.param("alert", "retitle", marks=failing(X6), id="alert-retitle"),
+        pytest.param("alert", "retitle", id="alert-retitle"),
         pytest.param("category", "retitle", id="category-retitle"),
         pytest.param("flight", "retitle", id="flight-retitle"),
     ],

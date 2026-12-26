@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import datetime
 import re
+from typing import Any
 
 import pytest
 from support.clock import local
-from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import try_watch, watch
+
+from utils.alerts import Judged, deals_title, judge
+from utils.deal import Deal as StoredDeal
 
 PUBLISHED = "2027-01-12 08:20"
 LONG_PHRASE = ("ryzen " * 40).strip()
@@ -76,7 +79,6 @@ def test_price_cap_filters_deals(sim: Sim) -> None:
     assert len(got) == 1, f"deal {cheap.id} delivered {len(got)} times, expected 1"
 
 
-@failing("design: alerts still wait for 50 degrees")
 def test_cold_deal_is_sent_without_waiting(sim: Sim) -> None:
     sim.boot("2027-01-12 08:00")
     watch(sim)
@@ -159,15 +161,12 @@ def test_clock_change_delivery_is_timely(sim: Sim, day: str, published: str) -> 
     assert delay <= datetime.timedelta(minutes=16), f"deal {target.id} took {delay}"
 
 
-A1_REASON = "A1: marked as seen before Discord accepts the message"
-
-
 @pytest.mark.parametrize(
     "fault",
     [
         pytest.param(None, id="control"),
-        pytest.param(("send", 500, 0, ""), marks=failing(A1_REASON), id="send_500"),
-        pytest.param(("fetch_user", 500, 0, ""), marks=failing(A1_REASON), id="user_lookup_500"),
+        pytest.param(("send", 500, 0, ""), id="send_500"),
+        pytest.param(("fetch_user", 500, 0, ""), id="user_lookup_500"),
     ],
 )
 def test_failed_delivery_is_retried(sim: Sim, fault: tuple[str, int, int, str] | None) -> None:
@@ -199,7 +198,6 @@ def test_failed_delivery_is_retried(sim: Sim, fault: tuple[str, int, int, str] |
         pytest.param(False, id="control"),
         pytest.param(
             True,
-            marks=failing("A2: crash while sending loses the messages not yet attempted"),
             id="crash",
         ),
     ],
@@ -229,7 +227,6 @@ def test_crash_does_not_lose_pending_dms(sim: Sim, crash: bool) -> None:
         pytest.param(4, id="control"),
         pytest.param(
             5,
-            marks=failing("A3: only the first five search results are read"),
             id="overtaken",
         ),
     ],
@@ -259,7 +256,6 @@ def test_overtaken_deal_is_delivered(sim: Sim, count: int) -> None:
         pytest.param(5, id="control"),
         pytest.param(
             7,
-            marks=failing("A3: only the first five search results are read"),
             id="burst",
         ),
     ],
@@ -285,7 +281,6 @@ def test_burst_of_deals_is_delivered(sim: Sim, count: int) -> None:
         pytest.param(
             "2027-01-07 08:00",
             0,
-            marks=failing("A4: age is never checked, because publishedAt is now a number"),
             id="five_days_old",
         ),
     ],
@@ -311,14 +306,12 @@ def test_stale_deal_is_not_delivered(sim: Sim, published: str, expected: int) ->
             0,
             "Procesor Ryzen 7 za darmo",
             1,
-            marks=failing("A5: a free deal is dropped"),
             id="free_za_darmo",
         ),
         pytest.param(
             0,
             "Bezpłatny procesor Ryzen 7",
             1,
-            marks=failing("A5: a free deal is dropped"),
             id="free_bezplatny",
         ),
         pytest.param(0, "Procesor Ryzen 7", 0, id="unpriced_zero"),
@@ -348,9 +341,6 @@ def test_unpriced_deal_passes_a_cap_only_when_free(
         pytest.param(
             None,
             1,
-            marks=failing(
-                "A6: a deal without a price is dropped, although the alert list says Any price"
-            ),
             id="no_price",
         ),
     ],
@@ -391,7 +381,6 @@ def test_deal_without_price_is_delivered(
         pytest.param("ryzen", id="control"),
         pytest.param(
             LONG_PHRASE,
-            marks=failing("A7: a long phrase makes the message title longer than Discord allows"),
             id="long_phrase",
         ),
     ],
@@ -416,24 +405,19 @@ def test_long_phrase_is_refused_or_delivered(sim: Sim, phrase: str) -> None:
     )
 
 
-REJECTED_REASON = "design: a rejected match leaves no reason in the log"
-PHRASE_REASON = "design: a phrase must begin a title word, whatever the case and Polish letters"
-
-
 @pytest.mark.parametrize(
     ("phrase", "title", "expected"),
     [
         pytest.param("rzym", "Loty do Rzymu", 1, id="rzym"),
-        pytest.param("rzym", "Wakacje na Krzymie", 0, marks=failing(PHRASE_REASON), id="krzymie"),
+        pytest.param("rzym", "Wakacje na Krzymie", 0, id="krzymie"),
         pytest.param(
             "SŁUCHAWKI",
             "Sluchawki Sony",
             1,
-            marks=failing(PHRASE_REASON),
             id="upper_polish",
         ),
         pytest.param(
-            "sluchawki", "Słuchawki Sony", 1, marks=failing(PHRASE_REASON), id="polish_letter"
+            "sluchawki", "Słuchawki Sony", 1, id="polish_letter"
         ),
         pytest.param("dysk samsung", "Samsung 990 Pro dysk SSD", 1, id="two_words"),
         pytest.param("dysk samsung", "Dysk Crucial", 0, id="one_word_missing"),
@@ -463,7 +447,6 @@ def test_phrase_only_in_the_description_does_not_match(sim: Sim) -> None:
     assert not got, f"deal {target.id} matched a phrase from its description {len(got)} times"
 
 
-@failing("design: alerts still wait for 50 degrees")
 def test_unknown_temperature_is_not_shown_as_zero(sim: Sim) -> None:
     sim.boot("2027-01-12 08:00")
     watch(sim)
@@ -488,7 +471,6 @@ def test_unknown_temperature_is_not_shown_as_zero(sim: Sim) -> None:
             150,
             "2027-01-12 08:20",
             r"\b(price|cap)\b",
-            marks=failing(REJECTED_REASON),
             id="over_cap",
         ),
         pytest.param(
@@ -497,7 +479,6 @@ def test_unknown_temperature_is_not_shown_as_zero(sim: Sim) -> None:
             None,
             "2027-01-12 08:20",
             r"\b(price|cap)\b",
-            marks=failing(REJECTED_REASON),
             id="unpriced",
         ),
         pytest.param(
@@ -506,7 +487,6 @@ def test_unknown_temperature_is_not_shown_as_zero(sim: Sim) -> None:
             99.99,
             "2027-01-10 02:00",
             r"\b(age|old|older|hours?)\b",
-            marks=failing("A4: a deal older than a day is delivered"),
             id="too_old",
         ),
     ],
@@ -555,3 +535,275 @@ def test_deal_turned_into_a_voucher_is_not_sent_again(sim: Sim) -> None:
     assert len(got) == 1, (
         f"deal {target.id} delivered {len(got)} times after becoming a voucher, expected 1"
     )
+
+
+def reasons(sim: Sim, deal: Deal, phrase: str, user: int = 2) -> list[str]:
+    prefix = f"deal {deal.id} not sent to user:{user} for '{phrase}': "
+    return [
+        message
+        for record in sim.logged("INFO")
+        if (message := record.getMessage()).startswith(prefix)
+    ]
+
+
+def not_sent(sim: Sim) -> list[str]:
+    return [
+        record.getMessage()
+        for record in sim.logged("INFO")
+        if "not sent to" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "price", "published", "expected"),
+    [
+        pytest.param(
+            "ryzen < 100", 150, PUBLISHED, "price 150 zł is over the cap of 100 zł", id="cap"
+        ),
+        pytest.param(
+            "ryzen < 100",
+            None,
+            PUBLISHED,
+            "no price given and the alert has a cap of 100 zł",
+            id="unpriced",
+        ),
+        pytest.param("ryzen", 90, "2027-01-10 02:00", "older than 24 hours", id="age"),
+    ],
+)
+def test_rejection_reason_is_logged_once(
+    sim: Sim, phrase: str, price: int | None, published: str, expected: str
+) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, phrase)
+    target = make_deal(price=price, published=published)
+    sim.site.add(target)
+    sim.run_until("2027-01-12 12:30")
+    got = reasons(sim, target, "ryzen")
+    assert len(got) == 1, f"expected one reason line for deal {target.id}, saw {got}"
+    assert expected in got[0], f"reason line was {got[0]!r}, expected {expected!r}"
+    assert not sim.discord.delivered(target, user=2), f"rejected deal {target.id} was delivered"
+
+
+def test_phrase_added_after_delivery_gets_one_repeat_line(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, "ryzen")
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 08:40")
+    watch(sim, "procesor")
+    sim.run_until("2027-01-12 12:45")
+    added = reasons(sim, target, "procesor")
+    assert [line.rsplit(": ", 1)[1] for line in added] == ["already delivered"], (
+        f"expected one 'already delivered' line for procesor, saw {added}"
+    )
+    first = reasons(sim, target, "ryzen")
+    assert not first, f"expected no line for the phrase the deal was sent for, saw {first}"
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_normal_delivery_leaves_no_reason(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim)
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 10:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    assert not not_sent(sim), f"expected no 'not sent' line, saw {not_sent(sim)}"
+
+
+def test_waiting_deal_is_delivered_while_the_feed_is_blocked(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim)
+    sim.discord.fail("send", 403, 50007, "Cannot send messages to this user")
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 08:40")
+    require("send" in sim.discord.fault_hits, "the closed DM fault was never hit")
+    blocked_at = sim.now
+    mark = len(sim.site.requests)
+    sim.site.fail(403, "/rss")
+    sim.run_until("2027-01-12 12:00")
+    sim.discord.heal()
+    sim.run_until("2027-01-12 13:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    asked = [r for r in sim.site.requests[mark:] if r.path_qs.startswith("/rss")]
+    statuses = {r.status for r in asked}
+    assert statuses == {403}, f"expected only refused feed requests, saw {statuses}"
+    errors = [record.getMessage() for record in sim.logged("ERROR", since=blocked_at)]
+    assert len(errors) == len(asked), (
+        f"expected one ERROR per feed request ({len(asked)}), saw {errors}"
+    )
+
+
+def test_removed_alert_drops_the_waiting_deal(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim)
+    sim.discord.fail("send", 403, 50007, "Cannot send messages to this user")
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 08:40")
+    require("send" in sim.discord.fault_hits, "the closed DM fault was never hit")
+    sim.say(2, "p unwatch:ryzen")
+    sim.discord.heal()
+    sim.run_until("2027-01-12 10:00")
+    got = sim.discord.delivered(target, user=2)
+    assert not got, f"deal {target.id} arrived {len(got)} times after its alert was removed"
+    dropped = [
+        record.getMessage()
+        for record in sim.logged("INFO")
+        if "dropped" in record.getMessage() and str(target.id) in record.getMessage()
+    ]
+    assert len(dropped) == 1, f"expected one 'dropped' line, saw {dropped}"
+    watch(sim)
+    sim.run_until("2027-01-12 11:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_one_failing_delivery_does_not_stop_the_other_user(
+    sim: Sim, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, user=2)
+    watch(sim, user=3)
+    original = sim.bot.outbox.flush
+
+    async def flush(recipient: Any, render: Any, wanted: Any = None) -> Any:
+        if recipient.user_id == 2:
+            raise RuntimeError("broken delivery")
+        return await original(recipient, render, wanted)
+
+    monkeypatch.setattr(sim.bot.outbox, "flush", flush)
+    first = make_deal(1400001)
+    second = make_deal(1400002, published="2027-01-12 08:50")
+    sim.site.add(first, second)
+    for deal, until in ((first, "2027-01-12 08:40"), (second, "2027-01-12 09:10")):
+        sim.run_until(until)
+        got = sim.discord.delivered(deal, user=3)
+        assert len(got) == 1, f"deal {deal.id} delivered {len(got)} times to user 3, expected 1"
+    errors = [record.getMessage() for record in sim.logged("ERROR")]
+    assert errors, "expected ERROR lines naming user:2, saw none"
+    others = [message for message in errors if "user:2" not in message]
+    assert not others, f"expected ERROR lines naming user:2 only, saw {others}"
+
+
+@pytest.mark.parametrize(
+    ("phrase", "english", "polish"),
+    [
+        pytest.param(
+            "!!!",
+            "❌ The phrase needs at least one letter or digit.",
+            "❌ Fraza musi zawierać literę lub cyfrę.",
+            id="no_words",
+        ),
+        pytest.param(
+            "a" * 101,
+            "❌ Phrase too long: max 100 characters.",
+            "❌ Fraza jest za długa: najwyżej 100 znaków.",
+            id="too_long",
+        ),
+    ],
+)
+def test_unusable_phrase_is_refused(sim: Sim, phrase: str, english: str, polish: str) -> None:
+    sim.boot("2027-01-12 08:00")
+    mark = len(sim.discord.messages)
+    sim.say(2, f"p watch:{phrase}")
+    replies = [message.text for message in sim.discord.messages[mark:]]
+    assert english in replies, f"expected {english!r}, saw {replies}"
+    mark = len(sim.discord.messages)
+    sim.slash(2, "pepperwatch add", query=phrase)
+    replies = [message.text for message in sim.discord.messages[mark:]]
+    assert polish in replies, f"expected {polish!r}, saw {replies}"
+    stored = sim.sql("SELECT query FROM alerts")
+    assert not stored, f"expected no stored alert, saw {stored}"
+
+
+def test_many_deals_go_out_in_three_messages(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim)
+    deals = [make_deal(1400001 + index) for index in range(25)]
+    sim.site.add(*deals)
+    sim.run_until("2027-01-12 10:00")
+    titles = [message.embeds[0]["title"] for message in sim.discord.sent(user=2) if message.embeds]
+    expected = ["🚨 10 nowych okazji", "🚨 10 nowych okazji", "🚨 5 nowych okazji"]
+    assert titles == expected, f"message titles were {titles}, expected {expected}"
+    counts = {deal.id: len(sim.discord.delivered(deal, user=2)) for deal in deals}
+    wrong = {deal_id: count for deal_id, count in counts.items() if count != 1}
+    assert not wrong, f"deals not delivered exactly once: {wrong}"
+
+
+def test_price_dropping_below_the_cap_delivers_once(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, "ryzen < 100")
+    target = make_deal(price=150)
+    sim.site.add(target)
+    sim.run_until("2027-01-12 09:00")
+    require(not sim.discord.delivered(target, user=2), "a deal over the cap was delivered")
+    target.price = 90
+    sim.run_until("2027-01-12 11:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_delivery_rows_name_the_message_that_shows_the_deal(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, user=2)
+    watch(sim, user=3)
+    deals = [make_deal(1400001), make_deal(1400002, published="2027-01-12 09:05")]
+    sim.site.add(*deals)
+    sim.run_until("2027-01-12 10:00")
+    rows = sim.sql("SELECT recipient, thread_id, state, message_id FROM deliveries")
+    assert len(rows) == 4, f"expected 4 delivery rows, saw {rows}"
+    for recipient, thread_id, state, message_id in rows:
+        user = int(recipient.removeprefix("user:"))
+        shown = [message.id for message in sim.discord.delivered(thread_id, user=user)]
+        assert (state, shown) == ("sent", [message_id]), (
+            f"row {recipient}/{thread_id} is {state!r} with message {message_id}, shown in {shown}"
+        )
+
+
+def stored_deal(title: str = "Procesor Ryzen 7", price: float | None = 150.0) -> StoredDeal:
+    return StoredDeal(
+        thread_id=1400001,
+        title=title,
+        link="https://www.pepper.pl/promocje/procesor-1400001",
+        posted_at=local(PUBLISHED),
+        price=price,
+    )
+
+
+def test_judge_splits_phrases_into_accepted_and_refused() -> None:
+    alerts: list[dict[str, Any]] = [
+        {"query": "ryzen", "max_price": 100.0},
+        {"query": "procesor", "max_price": None},
+        {"query": "laptop", "max_price": None},
+    ]
+    got = judge(alerts, stored_deal())
+    expected = Judged(("procesor",), (("ryzen", "price 150 zł is over the cap of 100 zł"),))
+    assert got == expected, f"judge gave {got}, expected {expected}"
+
+
+def test_judge_of_an_unmatched_deal_is_empty() -> None:
+    got = judge([{"query": "ryzen", "max_price": None}], stored_deal("Kask rowerowy"))
+    assert got == Judged((), ()), f"judge gave {got}, expected two empty tuples"
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (1, "🚨 1 nowa okazja"),
+        (2, "🚨 2 nowe okazje"),
+        (4, "🚨 4 nowe okazje"),
+        (5, "🚨 5 nowych okazji"),
+        (12, "🚨 12 nowych okazji"),
+        (14, "🚨 14 nowych okazji"),
+        (22, "🚨 22 nowe okazje"),
+        (25, "🚨 25 nowych okazji"),
+    ],
+)
+def test_title_uses_the_polish_plural(count: int, expected: str) -> None:
+    got = deals_title(count)
+    assert got == expected, f"deals_title({count}) gave {got!r}, expected {expected!r}"
