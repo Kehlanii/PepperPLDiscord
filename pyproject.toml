@@ -40,6 +40,10 @@ line-length = 100
 select = ["F", "E", "W", "I", "B", "S", "A", "C4", "PT", "UP"]
 ignore = ["S101", "E501"]
 
+[tool.ruff.lint.per-file-ignores]
+# .env is loaded before the settings are imported
+"bot.py" = ["E402"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["utils", "cogs"]
 
@@ -50,7 +54,7 @@ indent-style = "space"
 [tool.mypy]
 python_version = "3.10"
 # grows with every rewritten module until it covers the whole bot
-files = ["tests", "cogs/digests.py", "utils/db.py", "utils/deal.py", "utils/digests.py", "utils/migrations.py", "utils/alerts.py", "utils/outbox.py", "utils/phrases.py", "utils/pricing.py", "utils/source.py", "utils/source_parsers.py", "utils/timetable.py", "utils/words.py"]
+files = ["tests", "cogs/digests.py", "utils/db.py", "utils/deal.py", "utils/digest_content.py", "utils/digests.py", "utils/migrations.py", "utils/alerts.py", "utils/outbox.py", "utils/phrases.py", "utils/pricing.py", "utils/source.py", "utils/source_parsers.py", "utils/timetable.py", "utils/words.py"]
 follow_imports = "silent"
 disallow_untyped_defs = true
 warn_return_any = true

@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import discord
 import pytest
-from support.sim import Sim
+from support.sim import Sim, require
 
 DAY = "2027-01-12"
 USER = 2
@@ -58,9 +58,9 @@ def render_links(deals: list[Any]) -> discord.Embed:
     return embed
 
 
-def offer(sim: Sim, recipient: Any, deals: list[Any]) -> Any:
+def offer(sim: Sim, recipient: Any, deals: list[Any], listed: tuple[int, ...] = ()) -> Any:
     async def run(bot: Any) -> Any:
-        return await bot.outbox.offer(recipient, deals)
+        return await bot.outbox.offer(recipient, deals, listed=listed)
 
     return sim.call(run)
 
@@ -1640,6 +1640,102 @@ def test_offering_again_refreshes_only_the_time_of_an_open_deal(sim: Sim, state:
         assert second >= now, f"offered_at was {second}, expected at least {now}"
     else:
         assert second == first, f"offered_at changed from {first} to {second}"
+
+
+def bring_to(sim: Sim, recipient: Any, state: str) -> None:
+    """Brings the deal offered by boot_with() to the state and lets an hour pass."""
+    if state == "sending":
+        sim.discord.fail("send", 503, channel=CHANNEL)
+    if state in ("sending", "sent"):
+        flush(sim, recipient)
+    sim.run_for(hours=1)
+    if state == "expired":
+        flush(sim, recipient, limit=age_limit(sim))
+    require(states(sim) == {1400001: state}, f"states were {states(sim)}")
+
+
+def dismiss(sim: Sim, recipient: Any, deals: list[Any]) -> None:
+    async def run(bot: Any) -> None:
+        await bot.outbox.dismiss(recipient, deals, "expired on Pepper")
+
+    sim.call(run)
+
+
+def test_a_listed_deal_comes_back_after_it_expired(sim: Sim) -> None:
+    recipient = boot_with(sim, [1400001, 1400002])
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+    flush(sim, recipient)
+    sim.discord.heal()
+    sim.run_for(hours=1)
+    flush(sim, recipient, limit=age_limit(sim))
+    require(states(sim) == {1400001: "expired", 1400002: "expired"}, f"{states(sim)}")
+    now = sim.now.timestamp()
+    again = [make_deal(sim, i, title="Inny tytul", posted_at=OLD_POST) for i in (1400001, 1400002)]
+    assert offer(sim, recipient, again, listed=(1400001, 1400003)) == 0
+    [(deal, offered, *rest)] = sim.sql(
+        "SELECT deal, offered_at, nonce, attempt_at, finished_at, reason FROM deliveries "
+        "WHERE state = 'waiting'"
+    )
+    assert json.loads(deal)["title"] == "Inny tytul"
+    assert offered >= now, f"offered_at was {offered}, expected at least {now}"
+    assert rest == [None] * 4, f"the row kept {rest}"
+    assert flush(sim, recipient, limit=age_limit(sim)).sent == 1
+    assert states(sim) == {1400001: "sent", 1400002: "expired"}
+    check_once(sim, [1400001], channel=CHANNEL)
+
+
+@pytest.mark.parametrize("state", ["waiting", "sending", "sent"])
+def test_listed_changes_no_deal_that_has_not_expired(sim: Sim, state: str) -> None:
+    recipient = boot_with(sim, [1400001])
+    bring_to(sim, recipient, state)
+    columns = (
+        "SELECT state, deal, nonce, attempt_at, message_id, finished_at, reason FROM deliveries"
+    )
+    before = sim.sql(columns)
+    changed = make_deal(sim, 1400001, title="Inny tytul")
+    assert offer(sim, recipient, [changed], listed=(1400001,)) == 0
+    assert sim.sql(columns) == before, f"the row changed to {sim.sql(columns)}"
+
+
+def test_a_dismissed_deal_is_not_sent_until_it_is_listed(sim: Sim) -> None:
+    recipient = boot_with(sim, [])
+    deal = make_deal(sim, 1400001)
+    mark = len(sim.logs)
+    dismiss(sim, recipient, [])
+    dismiss(sim, recipient, [deal])
+    [row] = sim.sql("SELECT state, finished_at IS NOT NULL, reason FROM deliveries")
+    assert row == ("expired", 1, "expired on Pepper"), f"the row was {row}"
+    assert not [r for r in sim.logged("INFO", since=mark) if "dropped" in r.getMessage()]
+    assert offer(sim, recipient, [deal]) == 0
+    assert flush(sim, recipient).sent == 0
+    offer(sim, recipient, [deal], listed=(1400001,))
+    assert flush(sim, recipient).sent == 1
+    check_once(sim, [1400001], channel=CHANNEL)
+
+
+def test_dismissing_drops_a_waiting_deal(sim: Sim) -> None:
+    recipient = boot_with(sim, [1400001, 1400002])
+    mark = len(sim.logs)
+    dismiss(sim, recipient, [old_deal(sim, 1400001)])
+    lines = [r.getMessage() for r in sim.logged("INFO", since=mark)]
+    assert lines.count("deal 1400001 dropped for category:1: expired on Pepper") == 1, lines
+    [row] = sim.sql(
+        "SELECT state, finished_at IS NOT NULL, reason FROM deliveries WHERE thread_id = 1400001"
+    )
+    assert row == ("expired", 1, "expired on Pepper"), f"the row was {row}"
+    assert flush(sim, recipient).sent == 1
+    assert states(sim) == {1400001: "expired", 1400002: "sent"}
+
+
+@pytest.mark.parametrize("state", ["sending", "sent", "expired"])
+def test_dismissing_leaves_the_other_states(sim: Sim, state: str) -> None:
+    recipient = boot_with(sim, [1400001])
+    bring_to(sim, recipient, state)
+    before = sim.sql("SELECT * FROM deliveries")
+    mark = len(sim.logs)
+    dismiss(sim, recipient, [old_deal(sim, 1400001)])
+    assert sim.sql("SELECT * FROM deliveries") == before
+    assert not [r for r in sim.logged("INFO", since=mark) if "dropped" in r.getMessage()]
 
 
 NOTICE = discord.Embed(title="Podzespoly", description="Group pages blocked")

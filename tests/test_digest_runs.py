@@ -213,10 +213,11 @@ def test_digest_paused_between_offer_and_send(sim: Sim) -> None:
     original = outbox.offer
     offered: list[int] = []
 
-    async def offer(recipient: Any, deals: Any) -> None:
-        await original(recipient, deals)
+    async def offer(recipient: Any, deals: Any, **more: Any) -> int:
+        found: int = await original(recipient, deals, **more)
         offered.append(len(deals))
         await database.update_category_status(800, SLUG, "paused")
+        return found
 
     sim.monkeypatch.setattr(outbox, "offer", offer)
     sim.run_until(f"{DAY} 10:00")

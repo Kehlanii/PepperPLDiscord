@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
@@ -9,6 +10,8 @@ if TYPE_CHECKING:
     from bot import PepperBot
 
 logger = logging.getLogger("PepperBot.Digests")
+
+FEED_WAIT = 60.0
 
 
 class DigestsCog(commands.Cog):
@@ -38,6 +41,14 @@ class DigestsCog(commands.Cog):
             await self.digests.start()
         except Exception as e:
             logger.error("Digest startup error: %s", e, exc_info=True)
+        await self._wait_for_feed()
+
+    async def _wait_for_feed(self) -> None:
+        assert self.bot.source is not None
+        try:
+            await asyncio.wait_for(self.bot.source.first_poll.wait(), FEED_WAIT)
+        except asyncio.TimeoutError:
+            logger.warning("Digests start before the first read of the feed")
 
 
 async def setup(bot: "PepperBot") -> None:

@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 from support.clock import WARSAW, local
-from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule
@@ -296,7 +295,6 @@ def test_digest_waits_for_scheduled_time(sim: Sim) -> None:
         pytest.param(None, id="control"),
         pytest.param(
             "site_403",
-            marks=failing("C4: a failure during the window loses the whole period"),
             id="site_403",
         ),
         pytest.param(
@@ -440,7 +438,7 @@ def test_many_slow_groups_do_not_delay_a_later_digest(sim: Sim) -> None:
 def test_page_down_at_nine_is_asked_again_now_and_then(sim: Sim) -> None:
     boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    target = make_deal()
+    target = make_deal(title="Monitor Dell")
     sim.site.add(target)
     sim.run_until("2027-01-12 08:55")
     sim.site.fail(503, "/grupa")

@@ -75,7 +75,7 @@ All text commands use the `p ` prefix (with a space).
 | `p fly` | Trigger flight report (admin only) |
 | `p clean [N]` | Delete bot's last N messages |
 | `p cat list` | List categories |
-| `p cat add:<slug> <freq> <time> <#channel> [day] [min:N] [max:N]` | Add category (admin) |
+| `p cat add:<slug> <freq> <time> <#channel> [day] [min:N] [max:N] [words:a, b]` | Add category (admin) |
 | `p cat rm:<slug>` | Remove category (admin) |
 | `p cat pause:<slug>` | Pause category (admin) |
 | `p cat resume:<slug>` | Resume category (admin) |
@@ -93,6 +93,9 @@ p cat add:gry weekly 18:00 #gaming monday min:100
 # Monthly on the 1st at 10:00 with max price 500 PLN
 p cat add:lego monthly 10:00 #lego 1 max:500
 
+# Also take deals from the news feed by words, without laptops
+p cat add:monitory daily 09:00 #deals words:monitor, oled, -laptop
+
 # Same thing with slash command
 /category add slug:elektronika frequency:daily time:09:00 channel:#deals
 ```
@@ -109,7 +112,7 @@ Any valid Pepper.pl group slug works — these are just the ones with built-in e
 
 - **Search**: scrapes Pepper.pl, filters by temperature (≥50°), freshness (<24h), and valid price
 - **Alerts (PepperWatch)**: checks every 15 minutes, sends DMs with new matches
-- **Categories**: scheduled notifications (daily/weekly/biweekly/monthly) to configured channels
+- **Categories**: scheduled notifications (daily/weekly/biweekly/monthly) to configured channels, from the group page and, by words, from the RSS feed
 - **Flights**: daily flight deal digest at configured hour (default 8:00)
 
 ## Project Structure
@@ -137,6 +140,8 @@ Any valid Pepper.pl group slug works — these are just the ones with built-in e
 │   ├── category_manager.py # Checks for the /category commands
 │   ├── timetable.py        # When a digest runs next, which run is due
 │   ├── digests.py          # Scheduled digests
+│   ├── digest_content.py   # Which deals a digest shows and how
+│   ├── words.py            # Digest words, starting lists per group
 │   ├── deal_filter.py      # Temperature/freshness/price filters
 │   ├── pricing.py          # Polish price string parser
 │   ├── embeds.py           # Shared embed helpers
@@ -244,7 +249,7 @@ FLIGHT_SCHEDULE_HOUR=8
 | `p fly` | Raport lotniczy (admin) |
 | `p clean [N]` | Usuń wiadomości bota |
 | `p cat list` | Lista kategorii |
-| `p cat add:<slug> <freq> <czas> <#kanał> [dzień] [min:N] [max:N]` | Dodaj kategorię (admin) |
+| `p cat add:<slug> <freq> <czas> <#kanał> [dzień] [min:N] [max:N] [words:a, b]` | Dodaj kategorię (admin) |
 | `p cat rm:<slug>` | Usuń kategorię (admin) |
 | `p cat pause:<slug>` | Wstrzymaj (admin) |
 | `p cat resume:<slug>` | Wznów (admin) |
@@ -261,13 +266,16 @@ p cat add:gry weekly 18:00 #gaming monday min:100
 
 # Co miesiąc 1. dnia o 10:00, max cena 500 zł
 p cat add:lego monthly 10:00 #lego 1 max:500
+
+# Także okazje z kanału RSS według słów, bez laptopów
+p cat add:monitory daily 09:00 #deals words:monitor, oled, -laptop
 ```
 
 ## Jak to działa
 
 - **Wyszukiwanie**: scrapuje Pepper.pl, filtruje po temperaturze (≥50°), świeżości (<24h) i cenie
 - **Alerty (PepperWatch)**: sprawdza co 15 minut, wysyła DM z nowymi okazjami
-- **Kategorie**: zaplanowane powiadomienia (dziennie/tygodniowo/dwutygodniowo/miesięcznie)
+- **Kategorie**: zaplanowane powiadomienia (dziennie/tygodniowo/dwutygodniowo/miesięcznie) ze strony grupy i, według słów, z kanału RSS
 - **Loty**: codzienny raport o lotach o skonfigurowanej godzinie (domyślnie 8:00)
 
 ## Uruchomienie jako serwis

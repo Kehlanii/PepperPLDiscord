@@ -19,7 +19,6 @@ DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
 OLD_ID = 1400000
 WORDS_REASON = "design: a digest has no words yet"
-CAP_REASON = "design: a price cap lets unpriced deals through"
 
 
 def boot(
@@ -56,7 +55,6 @@ def counts_in(sim: Sim, deals: list[Deal], channel: int = CHANNEL) -> dict[int, 
     return {deal.id: len(sim.discord.delivered(deal, channel=channel)) for deal in deals}
 
 
-@failing(WORDS_REASON)
 def test_weekly_words_reach_back_over_the_week_and_a_restart(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 09:30")
     add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday {words_option('zasilacz')}")
@@ -84,7 +82,6 @@ def test_weekly_words_reach_back_over_the_week_and_a_restart(sim: Sim) -> None:
     )
 
 
-@failing(WORDS_REASON)
 def test_blocked_digest_is_filled_by_its_own_words(sim: Sim) -> None:
     boot(sim)
     add_schedule(
@@ -140,7 +137,7 @@ def test_blocked_digest_is_filled_by_its_own_words(sim: Sim) -> None:
 @pytest.mark.parametrize(
     "path",
     [
-        pytest.param("category", marks=failing(WORDS_REASON), id="category"),
+        pytest.param("category", id="category"),
         pytest.param("flight", marks=failing(WORDS_REASON), id="flight"),
     ],
 )
@@ -183,7 +180,6 @@ def test_blocked_digest_uses_the_starting_words(sim: Sim, path: str) -> None:
     )
 
 
-@failing(WORDS_REASON)
 def test_words_add_deals_while_the_page_works(sim: Sim) -> None:
     boot(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {words_option('zasilacz')}")
@@ -239,7 +235,7 @@ def test_digest_goes_out_from_the_page_when_the_feed_is_blocked(sim: Sim) -> Non
     ("path", "blocked"),
     [
         pytest.param("category", False, id="pages_work"),
-        pytest.param("category", True, marks=failing(WORDS_REASON), id="pages_blocked"),
+        pytest.param("category", True, id="pages_blocked"),
         pytest.param("flight", True, marks=failing(WORDS_REASON), id="flight_pages_blocked"),
     ],
 )
@@ -288,7 +284,6 @@ def test_digest_says_that_the_pages_are_blocked(sim: Sim, path: str, blocked: bo
     )
 
 
-@failing(WORDS_REASON)
 def test_minimum_temperature_needs_a_known_temperature(sim: Sim) -> None:
     boot(sim, groups=(SLUG, MONITORS), flight_channel=CHANNEL)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> min:100 {words_option('zasilacz')}")
@@ -326,7 +321,6 @@ def test_minimum_temperature_needs_a_known_temperature(sim: Sim) -> None:
     )
 
 
-@failing(CAP_REASON)
 def test_digest_price_cap_and_unpriced_deals(sim: Sim) -> None:
     boot(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> max:100")

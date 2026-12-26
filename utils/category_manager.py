@@ -4,8 +4,9 @@ from typing import Any
 
 import discord
 
-from .scraper import PepperScraper
+from .source import PepperSource, UnknownGroup
 from .timetable import WEEKDAYS
+from .words import STARTING_WORDS, words_for
 
 logger = logging.getLogger("PepperBot.CategoryManager")
 
@@ -58,13 +59,24 @@ def format_schedule(cat: dict[str, Any]) -> str:
     return "Unknown schedule"
 
 
-async def validate_slug(
-    scraper: PepperScraper, slug: str,
-) -> tuple[bool, str | None]:
+def words_text(slug: str, stored: str | None) -> str:
+    words = words_for(slug, stored)
+    if words is None:
+        return "none: group page only"
+    if words is STARTING_WORDS.get(slug):
+        return f"starting list: {words.text}"
+    return words.text
+
+
+async def validate_slug(source: PepperSource, slug: str) -> tuple[bool, str | None]:
+    """Raises SourceUnavailable when the page cannot be read."""
     if not _SLUG_RE.match(slug) or len(slug) > 50:
         return False, "Invalid slug. Lowercase letters, numbers, hyphens only (max 50)."
-    result = await scraper.get_group_deals(slug, limit=1, for_digest=True)
-    if result["success"] and result["deals"]:
+    try:
+        deals = await source.group(slug, for_digest=True)
+    except UnknownGroup:
+        deals = []
+    if deals:
         return True, None
     return False, f"Category '{slug}' not found on Pepper.pl"
 
