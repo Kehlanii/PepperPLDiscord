@@ -18,6 +18,7 @@ WEEKDAYS = (
 )
 _TIME = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)")
 _DAY_LIMIT = 100
+MISSED_LIMIT = 1000
 # the old bot sent up to 2 minutes early
 _EARLY = datetime.timedelta(minutes=3)
 _UTC = datetime.timezone.utc
@@ -100,6 +101,18 @@ def next_run(schedule: Schedule, after: datetime.datetime) -> datetime.datetime:
     raise RuntimeError(f"no run of {schedule.text!r} within {_DAY_LIMIT} days")
 
 
+def runs_between(
+    schedule: Schedule, first: datetime.datetime, end: datetime.datetime
+) -> list[datetime.datetime]:
+    """The run at `first` and those after it, before `end`; stops above MISSED_LIMIT."""
+    runs: list[datetime.datetime] = []
+    moment = first
+    while moment < end and len(runs) <= MISSED_LIMIT:
+        runs.append(moment)
+        moment = next_run(schedule, moment)
+    return runs
+
+
 def _latest_run(schedule: Schedule, until: datetime.datetime) -> datetime.datetime:
     until = until.astimezone(_UTC)
     start = _local_day(until)
@@ -128,6 +141,8 @@ class Run:
     name: str
     schedule: Schedule  # biweekly: anchor is the local day of `planned`
     planned: datetime.datetime
+    first: datetime.datetime  # the oldest run that is not done
+    progress: str | None = None
 
 
 class Timetable:
@@ -159,15 +174,24 @@ class Timetable:
             if first > now:
                 continue
             planned = _latest_run(_anchored(entry.schedule, first), now)
-            runs.append(Run(entry.name, _anchored(entry.schedule, planned), planned))
+            schedule = _anchored(entry.schedule, planned)
+            runs.append(Run(entry.name, schedule, planned, first, row[2]))
         return runs
 
     async def done(self, run: Run) -> None:
         planned = next_run(run.schedule, run.planned)
         async with self.db.transaction() as conn:
             await conn.execute(
-                "UPDATE digest_runs SET next_run = ? WHERE digest = ? AND schedule = ?",
+                "UPDATE digest_runs SET next_run = ?, progress = NULL "
+                "WHERE digest = ? AND schedule = ?",
                 (planned.timestamp(), run.name, run.schedule.text),
+            )
+
+    async def save_progress(self, run: Run, text: str) -> None:
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE digest_runs SET progress = ? WHERE digest = ? AND schedule = ?",
+                (text, run.name, run.schedule.text),
             )
 
     async def resume(self, entry: Entry, now: datetime.datetime) -> None:
@@ -185,15 +209,16 @@ class Timetable:
         async with self.db.transaction() as conn:
             await conn.execute("DELETE FROM digest_runs WHERE digest = ?", (name,))
 
-    async def _rows(self) -> dict[str, tuple[str, datetime.datetime]]:
+    async def _rows(self) -> dict[str, tuple[str, datetime.datetime, str | None]]:
         async with self.db.conn.execute(
-            "SELECT digest, schedule, next_run FROM digest_runs"
+            "SELECT digest, schedule, next_run, progress FROM digest_runs"
         ) as cur:
             rows = await cur.fetchall()
         return {
             str(row["digest"]): (
                 str(row["schedule"]),
                 datetime.datetime.fromtimestamp(float(row["next_run"]), tz=_UTC),
+                row["progress"],
             )
             for row in rows
         }
@@ -203,6 +228,6 @@ class Timetable:
             await conn.execute(
                 "INSERT INTO digest_runs (digest, schedule, next_run) VALUES (?, ?, ?) "
                 "ON CONFLICT(digest) DO UPDATE SET "
-                "schedule = excluded.schedule, next_run = excluded.next_run",
+                "schedule = excluded.schedule, next_run = excluded.next_run, progress = NULL",
                 (name, schedule, planned.timestamp()),
             )

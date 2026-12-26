@@ -34,7 +34,13 @@ class PepperBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
-        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        super().__init__(
+            command_prefix="!",
+            intents=intents,
+            help_command=None,
+            # a longer wait for one channel would hold up every other digest
+            max_ratelimit_timeout=60.0,
+        )
         self.session: aiohttp.ClientSession | None = None
         self.db = Database()
         self.source: PepperSource | None = None

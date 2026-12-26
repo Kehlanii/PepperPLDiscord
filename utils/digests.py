@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -15,7 +16,15 @@ from .embeds import temperature_icon
 from .outbox import Flushed, Outbox, Recipient, digest
 from .pricing import price_text
 from .source import PepperSource, SourceUnavailable, UnknownGroup
-from .timetable import Entry, Run, Schedule, Timetable
+from .timetable import (
+    MISSED_LIMIT,
+    Entry,
+    Run,
+    Schedule,
+    Timetable,
+    next_run,
+    runs_between,
+)
 
 logger = logging.getLogger("PepperBot.Digests")
 
@@ -72,6 +81,14 @@ def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def _moment(stamp: float) -> datetime.datetime:
+    return datetime.datetime.fromtimestamp(stamp, tz=datetime.timezone.utc)
+
+
+def _local(moment: datetime.datetime) -> str:
+    return moment.astimezone(Config.TIMEZONE).strftime("%Y-%m-%d %H:%M")
+
+
 def _last_run(text: str | None) -> datetime.datetime | None:
     try:
         parsed = datetime.datetime.strptime(text or "", "%Y-%m-%d %H:%M:%S")
@@ -104,9 +121,38 @@ class Digest:
 @dataclass
 class _Try:
     planned: datetime.datetime
-    next_try: datetime.datetime
+    next_try: datetime.datetime | None = None
     page_pending: bool = True
     sent: int = 0
+    reason: str | None = None
+
+    @classmethod
+    def loads(cls, text: str) -> _Try:
+        try:
+            data = json.loads(text)
+            next_try = data["next_try"]
+            return cls(
+                planned=_moment(data["planned"]),
+                next_try=None if next_try is None else _moment(next_try),
+                page_pending=bool(data["page_pending"]),
+                sent=int(data["sent"]),
+                reason=data["reason"],
+            )
+        except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+            raise ValueError(f"{type(exc).__name__}: {exc}") from exc
+
+    def dumps(self) -> str:
+        # once the page is read, a restart may send at once
+        wait = self.next_try if self.page_pending else None
+        return json.dumps(
+            {
+                "planned": self.planned.timestamp(),
+                "next_try": None if wait is None else wait.timestamp(),
+                "page_pending": self.page_pending,
+                "sent": self.sent,
+                "reason": self.reason,
+            }
+        )
 
 
 class Digests:
@@ -124,7 +170,8 @@ class Digests:
         await self.timetable.due([item.entry for item in digests.values()], _now())
         for item in digests.values():
             try:
-                await self._flush(item)
+                if await self._is_active(item):
+                    await self._flush(item)
             except Exception as e:
                 logger.error("Category %s error: %s", item.slug, e, exc_info=True)
 
@@ -134,10 +181,11 @@ class Digests:
             digests = await self._active()
             now = _now()
             runs = await self.timetable.due([item.entry for item in digests.values()], now)
-            run = self._pick(runs, digests, now)
-            if run is None:
+            tries = {run.name: await self._current_try(run, digests[run.name]) for run in runs}
+            picked = self._pick(runs, tries, digests, now)
+            if picked is None:
                 return
-            await self._work(run, digests[run.name], now)
+            await self._work(picked, digests[picked.name], tries[picked.name], now)
 
     async def added(self, category_id: int) -> None:
         item = await self._find(category_id)
@@ -145,6 +193,7 @@ class Digests:
             await self.timetable.plan(item.entry, _now())
 
     async def resumed(self, category_id: int) -> None:
+        self._tries.pop(_key(category_id), None)
         item = await self._find(category_id)
         if item is not None:
             await self.timetable.resume(item.entry, _now())
@@ -168,6 +217,13 @@ class Digests:
             row = await cur.fetchone()
         return None if row is None else self._digest(dict(row))
 
+    async def _is_active(self, item: Digest) -> bool:
+        async with self.db.conn.execute(
+            "SELECT 1 FROM category_configs WHERE id = ? AND status = 'active'",
+            (item.category_id,),
+        ) as cur:
+            return await cur.fetchone() is not None
+
     def _digest(self, config: dict[str, Any]) -> Digest | None:
         key = _key(config["id"])
         try:
@@ -185,64 +241,133 @@ class Digests:
         return Digest(key, config["slug"], config["channel_id"], schedule, config)
 
     def _pick(
-        self, runs: list[Run], digests: dict[str, Digest], now: datetime.datetime
+        self,
+        runs: list[Run],
+        tries: dict[str, _Try],
+        digests: dict[str, Digest],
+        now: datetime.datetime,
     ) -> Run | None:
         ranked: list[tuple[bool, float, int, Run]] = []
         for run in runs:
-            attempt = self._tries.get(run.name)
-            tried = attempt is not None and attempt.planned == run.planned
-            if attempt is not None and tried and now < attempt.next_try:
+            next_try = tries[run.name].next_try
+            if next_try is not None and now < next_try:
                 continue
             category_id = digests[run.name].category_id
-            ranked.append((tried, -run.planned.timestamp(), category_id, run))
+            ranked.append((next_try is not None, -run.planned.timestamp(), category_id, run))
         if not ranked:
             return None
         return min(ranked, key=lambda item: item[:3])[3]
 
-    async def _work(self, run: Run, item: Digest, now: datetime.datetime) -> None:
-        attempt = self._tries.get(run.name)
-        if attempt is None or attempt.planned != run.planned:
-            attempt = self._tries[run.name] = _Try(run.planned, now + RETRY_AFTER)
+    async def _current_try(self, run: Run, item: Digest) -> _Try:
+        known = self._tries.get(run.name) or self._stored_try(run, item)
+        if known is not None and known.planned == run.planned:
+            self._tries[run.name] = known
+            return known
+        attempt = self._tries[run.name] = _Try(run.planned)
+        if run.first < run.planned:
+            self._report_undone(run, item, known)
+            # or a restart would report them again
+            await self._save(run, item, attempt)
+        return attempt
+
+    def _stored_try(self, run: Run, item: Digest) -> _Try | None:
+        if run.progress is None:
+            return None
+        try:
+            return _Try.loads(run.progress)
+        except ValueError as exc:
+            logger.warning("%s (%s): unreadable progress ignored: %s", item.key, item.slug, exc)
+            return None
+
+    def _report_undone(self, run: Run, item: Digest, last: _Try | None) -> None:
+        first = run.first
+        if last is not None and first <= last.planned < run.planned:
+            logger.warning(
+                "%s (%s): run of %s was not done: %s",
+                item.key, item.slug, _local(last.planned), last.reason or "interrupted",
+            )
+            first = next_run(run.schedule, last.planned)
+        missed = runs_between(run.schedule, first, run.planned)
+        if len(missed) > MISSED_LIMIT:
+            logger.warning(
+                "%s (%s): missed more than %d runs since %s, one late digest instead",
+                item.key, item.slug, MISSED_LIMIT, _local(first),
+            )
+        elif missed:
+            logger.warning(
+                "%s (%s): missed %d run(s) from %s to %s, one late digest instead",
+                item.key, item.slug, len(missed), _local(missed[0]), _local(missed[-1]),
+            )
+
+    async def _work(
+        self, run: Run, item: Digest, attempt: _Try, now: datetime.datetime
+    ) -> None:
         # before any await: a failure must not be retried at once
         attempt.next_try = now + RETRY_AFTER
         try:
-            if attempt.page_pending:
-                await self._read_page(item, attempt)
-            outcome = await self._flush(item)
-            attempt.sent += outcome.sent
-            if outcome.unknown_channel or outcome.waiting or attempt.page_pending:
-                return
-            await self.timetable.done(run)
-            await self.db.update_category_last_run(item.category_id)
-            logger.info(
-                "%s: run of %s done, %d deals sent",
-                item.key,
-                run.planned.astimezone(Config.TIMEZONE).strftime("%Y-%m-%d %H:%M"),
-                attempt.sent,
-            )
+            reason = await self._try_run(run, item, attempt)
         except Exception as e:
             logger.error("Category %s error: %s", item.slug, e, exc_info=True)
-            await self.db.update_category_stats(item.category_id, 0, 0, errors=1)
+            await self._count(item, errors=1)
+            reason = f"{type(e).__name__}: {e}"
+        if reason is not None and (attempt.page_pending or reason != attempt.reason):
+            attempt.reason = reason
+            await self._save(run, item, attempt)
 
-    async def _read_page(self, item: Digest, attempt: _Try) -> None:
-        try:
-            deals = await self.source.group(item.slug, for_digest=True)
-        except SourceUnavailable as exc:
-            if exc.problem == "down":
-                logger.warning("Scrape failed for %s: %s", item.slug, exc)
+    async def _try_run(self, run: Run, item: Digest, attempt: _Try) -> str | None:
+        """Why the run stays open; None when it is done, or its digest removed or paused."""
+        reasons: list[str] = []
+        if attempt.page_pending:
+            deals: list[Deal] = []
+            refusal: SourceUnavailable | UnknownGroup | None = None
+            try:
+                deals = await self.source.group(item.slug, for_digest=True)
+            except (SourceUnavailable, UnknownGroup) as exc:
+                refusal = exc
+            if not await self._is_active(item):
+                return None
+            if isinstance(refusal, SourceUnavailable) and refusal.problem == "down":
+                logger.warning("Scrape failed for %s: %s", item.slug, refusal)
+                reasons.append(f"page down: {refusal}")
             else:
-                logger.error("Scrape failed for %s: %s", item.slug, exc)
+                if isinstance(refusal, SourceUnavailable):
+                    logger.error("Scrape failed for %s: %s", item.slug, refusal)
+                elif refusal is not None:
+                    logger.warning("digest group %s has no page: %s", item.slug, refusal)
+                deals = [deal for deal in deals if not deal.expired]
+                await self.outbox.offer(item.recipient, digest_deals(item.config, deals))
                 attempt.page_pending = False
-            await self.db.update_category_stats(item.category_id, 0, 0, errors=1)
-        except UnknownGroup as exc:
-            logger.warning("digest group %s has no page: %s", item.slug, exc)
-            attempt.page_pending = False
-            await self.db.update_category_stats(item.category_id, 0, 0, errors=1)
-        else:
-            live = [deal for deal in deals if not deal.expired]
-            await self.outbox.offer(item.recipient, digest_deals(item.config, live))
-            attempt.page_pending = False
-            await self.db.update_category_stats(item.category_id, len(live), 0)
+                attempt.reason = None
+                await self._save(run, item, attempt)
+            await self._count(item, found=len(deals), errors=0 if refusal is None else 1)
+        if not await self._is_active(item):
+            return None
+        outcome = await self._flush(item)
+        attempt.sent += outcome.sent
+        if outcome.unknown_channel or outcome.waiting:
+            reasons.append(f"{outcome.waiting} deals waiting: {outcome.reason}")
+        if reasons:
+            return "; ".join(reasons)
+        await self.timetable.done(run)
+        logger.info(
+            "%s: run of %s done, %d deals sent", item.key, _local(run.planned), attempt.sent
+        )
+        await self.db.update_category_last_run(item.category_id)
+        return None
+
+    async def _save(self, run: Run, item: Digest, attempt: _Try) -> None:
+        try:
+            await self.timetable.save_progress(run, attempt.dumps())
+        except Exception as exc:
+            logger.warning("%s (%s): progress not saved: %s", item.key, item.slug, exc)
+
+    async def _count(
+        self, item: Digest, *, found: int = 0, sent: int = 0, errors: int = 0
+    ) -> None:
+        try:
+            await self.db.update_category_stats(item.category_id, found, sent, errors=errors)
+        except Exception as exc:
+            logger.warning("%s (%s): statistics not saved: %s", item.key, item.slug, exc)
 
     async def _flush(self, item: Digest) -> Flushed:
         outcome = await self.outbox.flush(
@@ -255,5 +380,5 @@ class Digests:
             )
         if outcome.sent > 0:
             logger.info("Sent %d deals for category %s", outcome.sent, item.slug)
-            await self.db.update_category_stats(item.category_id, 0, outcome.sent)
+            await self._count(item, sent=outcome.sent)
         return outcome

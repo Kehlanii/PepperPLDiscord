@@ -1258,3 +1258,42 @@ def test_a_refused_recipient_stops_after_one_post(sim: Sim, code: int) -> None:
         assert (result.sent, result.waiting) == (0, 12), (
             f"Flushed was {result}, expected nothing sent and 12 waiting"
         )
+
+
+@pytest.mark.parametrize(
+    ("limited", "left"),
+    [
+        pytest.param(["start_private_message"], "waiting", id="open"),
+        pytest.param(["send_message"], "sending", id="send"),
+        pytest.param(["send_message", "logs_from"], "sending", id="history"),
+    ],
+)
+def test_long_rate_limit_is_tried_again(sim: Sim, limited: list[str], left: str) -> None:
+    sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
+    hits: list[str] = []
+
+    def limit_once(name: str) -> None:
+        original = getattr(sim.bot.http, name)
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if name not in hits:
+                hits.append(name)
+                raise discord.RateLimited(1800)
+            return original(*args, **kwargs)
+
+        sim.monkeypatch.setattr(sim.bot.http, name, call)
+
+    for name in limited:
+        limit_once(name)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    for count in range(1, len(limited) + 1):
+        result = flush(sim, recipient)
+        assert hits == limited[:count], f"the rate limits hit were {hits}"
+        assert (result.sent, result.waiting) == (0, 1), f"flush {count} gave {result}"
+        assert "RateLimited" in result.reason, f"the reason was {result.reason!r}"
+        assert [row[1] for row in rows(sim, f"user:{USER}")] == [left]
+    assert flush(sim, recipient).sent == 1
+    got = delivered_messages(sim, 1400001, user=USER)
+    assert len(got) == 1, f"the deal arrived {len(got)} times, expected 1"

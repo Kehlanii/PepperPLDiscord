@@ -9,7 +9,15 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from utils.db import Database
-from utils.timetable import Entry, Run, Schedule, Timetable, next_run
+from utils.timetable import (
+    MISSED_LIMIT,
+    Entry,
+    Run,
+    Schedule,
+    Timetable,
+    next_run,
+    runs_between,
+)
 
 WARSAW = ZoneInfo("Europe/Warsaw")
 NAME = "category:1"
@@ -402,5 +410,77 @@ def test_forget_and_resume_without_a_row(tmp_path: Path) -> None:
         assert await stored(timetable) is None
         await timetable.resume(entry, at("2027-01-12 10:00"))
         assert await stored(timetable) == "2027-01-13 09:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize(
+    ("text", "anchor", "first", "end", "expected"),
+    [
+        pytest.param(
+            "daily 09:00",
+            None,
+            "2027-01-12 09:00",
+            "2027-01-14 09:00",
+            ["2027-01-12", "2027-01-13"],
+            id="daily",
+        ),
+        pytest.param(
+            "biweekly 09:00 monday",
+            "2027-02-15",
+            "2027-01-18 09:00",
+            "2027-02-15 09:00",
+            ["2027-01-18", "2027-02-01"],
+            id="biweekly",
+        ),
+        pytest.param(
+            "daily 09:00", None, "2027-01-12 09:00", "2027-01-12 09:00", [], id="none"
+        ),
+    ],
+)
+def test_runs_between(
+    text: str, anchor: str | None, first: str, end: str, expected: list[str]
+) -> None:
+    runs = runs_between(schedule(text, anchor), at(first), at(end))
+    assert [run.astimezone(WARSAW).strftime("%Y-%m-%d") for run in runs] == expected
+
+
+def test_runs_between_is_bounded() -> None:
+    runs = runs_between(schedule("daily 09:00"), at("2027-01-12 09:00"), at("2037-01-12 09:00"))
+    assert len(runs) == MISSED_LIMIT + 1
+
+
+async def progress(timetable: Timetable) -> str | None:
+    async with timetable.db.conn.execute(
+        "SELECT progress FROM digest_runs WHERE digest = ?", (NAME,)
+    ) as cur:
+        row = await cur.fetchone()
+    assert row is not None
+    return None if row[0] is None else str(row[0])
+
+
+@pytest.mark.parametrize("ending", ["done", "plan", "resume", "changed"])
+def test_progress_lives_as_long_as_the_run(tmp_path: Path, ending: str) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+    changed = Entry(NAME, schedule("daily 10:00"))
+    now = "2027-01-13 09:30"
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        run = await one_due(timetable, entry, now)
+        assert run.first == at("2027-01-12 09:00")
+        assert run.progress is None
+        await timetable.save_progress(run, "half")
+        assert (await one_due(timetable, entry, now)).progress == "half"
+        if ending == "done":
+            await timetable.done(run)
+        elif ending == "plan":
+            await timetable.plan(entry, at(now))
+        elif ending == "resume":
+            await timetable.resume(entry, at(now))
+        else:
+            await timetable.due([changed], at(now))
+            await timetable.save_progress(run, "late")
+        assert await progress(timetable) is None
 
     with_timetable(tmp_path, scenario)

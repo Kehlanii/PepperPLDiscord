@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+import logging
+from typing import Any
+
+import discord
+import pytest
+from support.clock import WARSAW, local, real_connect
+from support.pepper import Deal
+from support.sim import Sim, require
+from support.steps import add_schedule
+
+SLUG = "podzespoly-komputerowe"
+OTHER = "lampy"
+CHANNEL = 1001
+DAY = "2027-01-12"
+NEXT_DAY = "2027-01-13"
+NINE = f"{DAY} 09:00"
+MINUTE = datetime.timedelta(minutes=1)
+
+
+def boot(sim: Sim, when: str = f"{DAY} 08:00") -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "1002"
+    sim.boot(when)
+
+
+def deal(number: int = 1, *, published: str = f"{DAY} 07:00", slug: str = SLUG) -> Deal:
+    return Deal(1400000 + number, f"Okazja {number}", published=published, groups=(slug,))
+
+
+def start(sim: Sim, when: str = f"{DAY} 08:00", schedule: str = "daily 09:00") -> Deal:
+    boot(sim, when)
+    booted = local(when)
+    target = deal(published=(booted - datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M"))
+    sim.site.add(target)
+    add_schedule(sim, f"{SLUG} {schedule} <#{CHANNEL}>")
+    return target
+
+
+def offline_sql(sim: Sim, *statements: str) -> None:
+    require(not sim.alive, "the bot still uses the database")
+    conn = real_connect(str(sim.db_path))
+    try:
+        for statement in statements:
+            conn.execute(statement)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def page_requests(sim: Sim, slug: str = SLUG, since: str = NINE) -> list[datetime.datetime]:
+    return [
+        request.at
+        for request in sim.site.requests
+        if request.path_qs == f"/grupa/{slug}" and request.at >= local(since)
+    ]
+
+
+def digest_times(sim: Sim) -> list[str]:
+    return [
+        message.at.astimezone(WARSAW).strftime("%Y-%m-%d %H:%M")
+        for message in sim.discord.sent(channel=CHANNEL)
+    ]
+
+
+def next_run(sim: Sim) -> str:
+    [(stamp,)] = sim.sql("SELECT next_run FROM digest_runs WHERE digest = 'category:1'")
+    return datetime.datetime.fromtimestamp(stamp, tz=WARSAW).strftime("%Y-%m-%d %H:%M")
+
+
+def warnings(sim: Sim, part: str) -> list[str]:
+    records = sim.logged(logging.WARNING)
+    return [record.getMessage() for record in records if part in record.getMessage()]
+
+
+def slow_page(sim: Sim, slug: str, seconds: float = 20) -> list[datetime.datetime]:
+    asked: list[datetime.datetime] = []
+    original = sim.site.handle
+
+    async def handle(session: Any, method: str, url: Any, timeout: Any) -> Any:
+        if url.path == f"/grupa/{slug}":
+            asked.append(sim.now)
+            await asyncio.sleep(seconds)
+        return await original(session, method, url, timeout)
+
+    sim.monkeypatch.setattr(sim.site, "handle", handle)
+    return asked
+
+
+def run_until_asked(sim: Sim, asked: list[datetime.datetime]) -> None:
+    for _ in range(180):
+        if asked:
+            return
+        sim.run_for(seconds=1)
+    require(False, "the page was never asked")
+
+
+@pytest.mark.parametrize(
+    ("schedule", "last_run", "boot_at", "expected"),
+    [
+        pytest.param(
+            "daily 09:00",
+            "2027-01-12 07:58:30",
+            "2027-01-12 08:59",
+            "2027-01-13 09:00",
+            id="sent_early_today",
+        ),
+        pytest.param(
+            "daily 09:00",
+            "2027-01-11 07:58:30",
+            "2027-01-12 08:30",
+            "2027-01-12 09:00",
+            id="sent_yesterday",
+        ),
+        # Monday 00:28:30 in Poland is still Sunday in UTC
+        pytest.param(
+            "biweekly 00:30 monday",
+            "2027-01-10 23:28:30",
+            "2027-01-18 00:10",
+            "2027-01-25 00:30",
+            id="biweekly_off_week",
+        ),
+    ],
+)
+def test_first_digest_after_the_upgrade(
+    sim: Sim, schedule: str, last_run: str, boot_at: str, expected: str
+) -> None:
+    before = (local(boot_at) - datetime.timedelta(minutes=9)).strftime("%Y-%m-%d %H:%M")
+    start(sim, before, schedule)
+    sim.kill()
+    offline_sql(
+        sim,
+        "DROP TABLE digest_runs",
+        "PRAGMA user_version = 3",
+        f"UPDATE category_configs SET last_run = '{last_run}'",  # noqa: S608
+    )
+    sim.boot(boot_at)
+    require(sim.sql("PRAGMA user_version") == [(4,)], "the database was not upgraded")
+    sim.run_for(hours=3)
+    due = local(expected)
+    if due > sim.now:
+        assert digest_times(sim) == [], f"digests left at {digest_times(sim)} on the first day"
+        sim.skip_to(due - 10 * MINUTE)
+        sim.run_until(due + 10 * MINUTE)
+    messages = sim.discord.sent(channel=CHANNEL)
+    assert len(messages) == 1, f"digests left at {digest_times(sim)}, expected one at {expected}"
+    assert due <= messages[0].at <= due + 2 * MINUTE, f"the digest left at {messages[0].at}"
+
+
+def test_refused_digest_asks_the_page_once_and_sends_now_and_then(sim: Sim) -> None:
+    target = start(sim)
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+    sim.run_until(f"{DAY} 12:00")
+    assert len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}"
+    tries = [refusal["at"] for refusal in sim.discord.refused]
+    assert len(tries) >= 10, f"only {len(tries)} sends in three hours"
+    gaps = [later - earlier for earlier, later in zip(tries, tries[1:], strict=False)]
+    assert min(gaps) >= 14 * MINUTE, f"gaps between the sends were {gaps}"
+    logged = warnings(sim, "category:1")
+    assert len(logged) == 1, f"one outage was logged as {logged}"
+    sim.discord.heal()
+    sim.run_until(f"{DAY} 12:20")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_group_without_a_page_ends_the_run(sim: Sim) -> None:
+    target = start(sim)
+    sim.site.remove(target)
+    sim.run_until(f"{DAY} 12:00")
+    assert len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}"
+    assert next_run(sim) == f"{NEXT_DAY} 09:00", f"the next run is {next_run(sim)}"
+    logged = warnings(sim, SLUG)
+    assert len(logged) == 1, f"warnings were {logged}"
+
+
+@pytest.mark.parametrize("command", ["rm", "pause"])
+def test_digest_stopped_while_its_page_is_read(sim: Sim, command: str) -> None:
+    target = start(sim)
+    lamp = deal(2, slug=OTHER)
+    sim.site.add(lamp)
+    add_schedule(sim, f"{OTHER} daily 09:00 <#{CHANNEL}>")
+    asked = slow_page(sim, SLUG)
+    sim.run_until(f"{DAY} 08:59")
+    run_until_asked(sim, asked)
+    require(not page_requests(sim, OTHER), "the other digest was first")
+    sim.say(2, f"p cat {command}:{SLUG}", admin=True)
+    sim.run_until(f"{DAY} 10:00")
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR)]
+    assert not errors, f"errors were {errors}"
+    assert not sim.discord.delivered(target, channel=CHANNEL), "the stopped digest was sent"
+    left = sim.sql("SELECT thread_id, state FROM deliveries WHERE recipient = 'category:1'")
+    assert not left, f"the stopped digest left deliveries {left}"
+    assert len(asked) == 1, f"the page of the stopped digest was asked at {asked}"
+    got = sim.discord.delivered(lamp, channel=CHANNEL)
+    assert len(got) == 1, f"the other digest came {len(got)} times"
+    assert got[0].at <= asked[0] + MINUTE, f"the other digest left at {got[0].at}"
+    if command == "pause":
+        assert next_run(sim) == NINE, f"pausing moved the run to {next_run(sim)}"
+    else:
+        assert not sim.sql("SELECT 1 FROM digest_runs WHERE digest = 'category:1'")
+
+
+def test_digest_paused_between_offer_and_send(sim: Sim) -> None:
+    start(sim)
+    outbox = sim.bot.outbox
+    database = sim.bot.db
+    original = outbox.offer
+    offered: list[int] = []
+
+    async def offer(recipient: Any, deals: Any) -> None:
+        await original(recipient, deals)
+        offered.append(len(deals))
+        await database.update_category_status(800, SLUG, "paused")
+
+    sim.monkeypatch.setattr(outbox, "offer", offer)
+    sim.run_until(f"{DAY} 10:00")
+    require(offered == [1], f"offers were {offered}")
+    assert digest_times(sim) == [], f"a paused digest was sent at {digest_times(sim)}"
+    assert next_run(sim) == NINE, f"the run moved to {next_run(sim)}"
+
+
+def test_broken_statistics_do_not_stop_a_delivery(sim: Sim) -> None:
+    target = start(sim)
+    lamp = deal(2, slug=OTHER)
+    sim.site.add(lamp)
+    add_schedule(sim, f"{OTHER} daily 09:00 <#{CHANNEL}>")
+    sim.kill()
+    offline_sql(
+        sim,
+        "CREATE TRIGGER no_stats BEFORE INSERT ON category_stats "
+        "BEGIN SELECT RAISE(ABORT, 'no statistics'); END",
+    )
+    sim.boot(f"{DAY} 08:50")
+    sim.run_until(f"{DAY} 09:02")
+    for item in (target, lamp):
+        got = sim.discord.delivered(item, channel=CHANNEL)
+        assert len(got) == 1, f"deal {item.id} delivered {len(got)} times, expected 1"
+    late = deal(3, published=f"{NEXT_DAY} 07:00")
+    sim.site.add(late)
+    sim.discord.crash_on_send(accepted=False)
+    sim.run_until(f"{NEXT_DAY} 09:05")
+    require(not sim.alive, "the planned crash did not happen")
+    sim.boot(f"{NEXT_DAY} 10:00")
+    got = sim.discord.delivered(late, channel=CHANNEL)
+    assert len(got) == 1, f"the leftover was delivered {len(got)} times after the boot"
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR)]
+    assert not errors, f"errors were {errors}"
+    assert warnings(sim, "no statistics"), "the failed statistics were not logged"
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_crash_during_the_send_leaves_one_digest(sim: Sim, accepted: bool) -> None:
+    target = start(sim)
+    sim.discord.crash_on_send(accepted=accepted)
+    sim.run_until(f"{DAY} 09:10")
+    require(not sim.alive, "the planned crash did not happen")
+    late = deal(2, published=f"{DAY} 09:30")
+    sim.site.add(late)
+    sim.boot(f"{DAY} 10:05")
+    sim.run_until(f"{DAY} 11:00")
+    assert len(digest_times(sim)) == 1, f"digests for one run left at {digest_times(sim)}"
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    assert len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}"
+    assert next_run(sim) == f"{NEXT_DAY} 09:00", f"the next run is {next_run(sim)}"
+    sim.skip_to(f"{NEXT_DAY} 08:50")
+    sim.run_until(f"{NEXT_DAY} 09:10")
+    got = sim.discord.delivered(late, channel=CHANNEL)
+    assert len(got) == 1, f"deal {late.id} delivered {len(got)} times the next day"
+
+
+def test_restarts_do_not_ask_a_broken_page_again(sim: Sim) -> None:
+    target = start(sim)
+    sim.site.fail(503, "/grupa")
+    sim.run_until(f"{DAY} 09:02")
+    require(len(page_requests(sim)) == 1, "the page was not asked at nine")
+    for _ in range(10):
+        sim.boot(sim.now + datetime.timedelta(seconds=45))
+        sim.run_for(seconds=5)
+    assert len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}"
+    sim.site.heal()
+    sim.run_until(f"{DAY} 09:20")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_death_while_the_page_is_read_is_tried_at_the_next_boot(sim: Sim) -> None:
+    target = start(sim)
+    asked = slow_page(sim, SLUG, seconds=10)
+    sim.run_until(f"{DAY} 08:59")
+    run_until_asked(sim, asked)
+    sim.boot(sim.now + MINUTE)
+    sim.run_for(seconds=30)
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+@pytest.mark.parametrize("text", ["{", "[]", "null", '{"planned": "x"}'])
+def test_unreadable_progress_counts_as_none(sim: Sim, text: str) -> None:
+    start(sim)
+    sim.kill()
+    offline_sql(sim, f"UPDATE digest_runs SET progress = '{text}'")  # noqa: S608
+    sim.boot(f"{DAY} 09:30")
+    sim.run_until(f"{DAY} 10:00")
+    assert len(digest_times(sim)) == 1, f"digests left at {digest_times(sim)}"
+    logged = warnings(sim, "unreadable progress")
+    assert len(logged) == 1, f"warnings were {logged}"
+
+
+@pytest.mark.parametrize("restarts", [False, True], ids=["running", "restarts"])
+@pytest.mark.parametrize("fault", ["send", "page"])
+def test_each_replaced_run_is_logged_once(sim: Sim, fault: str, restarts: bool) -> None:
+    start(sim)
+    if fault == "send":
+        sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+        reason = "1 deals waiting: HTTP 403 (50013): Missing Permissions"
+    else:
+        sim.site.fail(503, "/grupa")
+        reason = "page down: group pages down since 2027-01-12 09:"
+    for day in range(12, 16):
+        if restarts and day > 12:
+            sim.skip_to(f"2027-01-{day} 08:50")
+        sim.run_until(f"2027-01-{day} 09:10")
+    if restarts:
+        sim.boot(sim.now + MINUTE)
+        sim.run_for(minutes=20)
+    logged = warnings(sim, "was not done")
+    assert len(logged) == 3, f"warnings were {logged}"
+    for day, text in zip((12, 13, 14), logged, strict=True):
+        start_of_text = f"category:1 ({SLUG}): run of 2027-01-{day} 09:00 was not done: {reason}"
+        assert text.startswith(start_of_text), f"the warning for day {day} was {text!r}"
+    assert not warnings(sim, "missed"), f"tried runs were called missed: {warnings(sim, 'missed')}"
+
+
+@pytest.mark.parametrize("failed_first", [False, True], ids=["off", "failed_then_off"])
+def test_runs_missed_while_the_bot_was_off_are_logged_once(sim: Sim, failed_first: bool) -> None:
+    start(sim)
+    if failed_first:
+        sim.site.fail(503, "/grupa")
+        sim.run_until(f"{DAY} 09:10")
+    sim.kill()
+    sim.site.fail(503, "/grupa")
+    sim.boot("2027-01-15 12:00")
+    sim.run_for(minutes=2)
+    sim.boot(sim.now + MINUTE)
+    sim.run_for(minutes=30)
+    count, first = (2, "2027-01-13") if failed_first else (3, DAY)
+    expected = (
+        f"category:1 ({SLUG}): missed {count} run(s) from {first} 09:00 to 2027-01-14 09:00, "
+        "one late digest instead"
+    )
+    assert warnings(sim, "missed") == [expected]
+    assert len(warnings(sim, "was not done")) == int(failed_first)
+    sim.site.heal()
+    sim.run_for(minutes=20)
+    assert len(digest_times(sim)) == 1, f"digests left at {digest_times(sim)}"
+
+
+def test_missed_runs_are_logged_once_when_the_late_try_dies(sim: Sim) -> None:
+    start(sim)
+    sim.kill()
+    asked = slow_page(sim, SLUG, seconds=10)
+    sim.boot("2027-01-15 12:00")
+    run_until_asked(sim, asked)
+    sim.boot(sim.now + MINUTE)
+    sim.run_for(minutes=2)
+    assert len(warnings(sim, "missed 3 run(s)")) == 1, f"warnings were {warnings(sim, 'missed')}"
+    assert len(digest_times(sim)) == 1, f"digests left at {digest_times(sim)}"
+
+
+def test_long_rate_limit_neither_loses_nor_doubles_a_deal(sim: Sim) -> None:
+    target = start(sim)
+    http = sim.bot.http
+    assert http.max_ratelimit_timeout == 60.0
+    original = http.send_message
+    raised: list[datetime.datetime] = []
+
+    def send_message(channel_id: int, *, params: Any) -> Any:
+        if channel_id == CHANNEL and not raised:
+            raised.append(sim.now)
+            raise discord.RateLimited(1800)
+        return original(channel_id, params=params)
+
+    sim.monkeypatch.setattr(http, "send_message", send_message)
+    sim.run_until(f"{DAY} 09:05")
+    require(len(raised) == 1, "the rate limit was never hit")
+    states = sim.sql("SELECT state FROM deliveries WHERE recipient = 'category:1'")
+    assert states == [("sending",)], f"after the rate limit the rows were {states}"
+    assert digest_times(sim) == [], f"digests left at {digest_times(sim)}"
+    sim.run_until(f"{DAY} 12:00")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    assert next_run(sim) == f"{NEXT_DAY} 09:00", f"the next run is {next_run(sim)}"
