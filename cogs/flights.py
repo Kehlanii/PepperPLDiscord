@@ -52,7 +52,7 @@ class FlightsCog(commands.Cog):
             return
 
         try:
-            result = await self.bot.scraper.get_flight_deals(limit=20)
+            result = await self.bot.scraper.get_flight_deals(limit=20, for_digest=not manual)
             if not result["success"]:
                 if interaction:
                     await interaction.followup.send(

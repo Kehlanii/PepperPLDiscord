@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import quote
 
@@ -9,15 +10,41 @@ import aiohttp
 from selectolax.parser import HTMLParser
 
 from .config import Config
-from .source import HEADERS, RequestGate
+from .deal import Deal
+from .source import HEADERS, PepperSource, SourceUnavailable, UnknownGroup
 
 logger = logging.getLogger("PepperBot.Scraper")
 
 
+def _price_text(value: float | None) -> str | None:
+    if value is None:
+        return None
+    if value.is_integer():
+        return f"{int(value)} zł"
+    return f"{value} zł"
+
+
+def _deal_dict(deal: Deal) -> dict[str, Any]:
+    return {
+        "title": deal.title,
+        "link": deal.link,
+        "price": _price_text(deal.price),
+        "next_best_price": _price_text(deal.previous_price),
+        "temperature": 0 if deal.temperature is None else int(deal.temperature),
+        "merchant": deal.merchant or "Nieznany",
+        "image_url": deal.picture,
+        "voucher_code": deal.voucher_code or "",
+        # page commands filter on posted_timestamp, which would hide most page deals
+        "posted_timestamp": None,
+        "status": "unknown",
+    }
+
+
 class PepperScraper:
-    def __init__(self, session: aiohttp.ClientSession, gate: RequestGate):
+    def __init__(self, session: aiohttp.ClientSession, source: PepperSource) -> None:
         self.session = session
-        self.gate = gate
+        self.source = source
+        self.gate = source.gate
 
     async def search_deals(
         self, query: str, limit: int = 7, sort: str = "relevance",
@@ -27,16 +54,33 @@ class PepperScraper:
         return await self._fetch_and_parse(url, limit, context=f"search:{query}")
 
     async def get_hot_deals(self, limit: int = 7) -> dict[str, Any]:
-        return await self._fetch_and_parse(Config.BASE_URL, limit, context="hot")
+        return await self._page_result(self.source.front_page, limit)
 
-    async def get_group_deals(self, slug: str, limit: int = 7) -> dict[str, Any]:
-        url = Config.GROUP_URL_TEMPLATE.format(slug)
-        return await self._fetch_and_parse(url, limit, context=f"group:{slug}")
-
-    async def get_flight_deals(self, limit: int = 10) -> dict[str, Any]:
-        return await self._fetch_and_parse(
-            Config.FLIGHT_CATEGORY_URL, limit, context="flights",
+    async def get_group_deals(
+        self, slug: str, limit: int = 7, *, for_digest: bool = False
+    ) -> dict[str, Any]:
+        return await self._page_result(
+            lambda: self.source.group(slug, for_digest=for_digest), limit
         )
+
+    async def get_flight_deals(
+        self, limit: int = 10, *, for_digest: bool = False
+    ) -> dict[str, Any]:
+        return await self._page_result(
+            lambda: self.source.group("bilety-lotnicze", for_digest=for_digest), limit
+        )
+
+    async def _page_result(
+        self, fetch: Callable[[], Awaitable[list[Deal]]], limit: int
+    ) -> dict[str, Any]:
+        try:
+            deals = await fetch()
+        except SourceUnavailable as exc:
+            return {"success": False, "error": str(exc), "deals": []}
+        except UnknownGroup:
+            return {"success": False, "error": "HTTP 404", "deals": []}
+        deals_out = [_deal_dict(deal) for deal in deals if not deal.expired]
+        return {"success": True, "deals": deals_out[:limit], "total": len(deals_out)}
 
     async def _fetch_and_parse(
         self, url: str, limit: int, context: str, retries: int = 3,

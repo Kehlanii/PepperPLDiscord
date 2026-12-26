@@ -68,7 +68,7 @@ async def validate_slug(
 ) -> tuple[bool, str | None]:
     if not _SLUG_RE.match(slug) or len(slug) > 50:
         return False, "Invalid slug. Lowercase letters, numbers, hyphens only (max 50)."
-    result = await scraper.get_group_deals(slug, limit=1)
+    result = await scraper.get_group_deals(slug, limit=1, for_digest=True)
     if result["success"] and result["deals"]:
         return True, None
     return False, f"Category '{slug}' not found on Pepper.pl"

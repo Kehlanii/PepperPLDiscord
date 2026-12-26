@@ -33,8 +33,6 @@ BOT_CHECK_HTML = (
 NEW_LAYOUT_HTML = group_page().replace("ThreadMainListItemNormalizer", "ThreadCardNext")
 BROKEN_COMPONENT = json.dumps({"name": "ThreadMainListItemNormalizer", "props": None})
 
-X3 = "X3: a changed field type is swallowed without a record"
-X4 = "X4: one broken component hides the rest of the page"
 X5 = "X5: one deal without a title stops the whole message"
 X6 = "X6: an edited title makes a deal new again"
 
@@ -176,8 +174,8 @@ def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, case: str | Non
     [
         pytest.param("category", False, id="category-control"),
         pytest.param("flight", False, id="flight-control"),
-        pytest.param("category", True, marks=failing(X3), id="category-temperature_object"),
-        pytest.param("flight", True, marks=failing(X3), id="flight-temperature_object"),
+        pytest.param("category", True, id="category-temperature_object"),
+        pytest.param("flight", True, id="flight-temperature_object"),
     ],
 )
 def test_changed_temperature_type_is_reported(sim: Sim, path: str, broken: bool) -> None:
@@ -215,8 +213,8 @@ def test_changed_temperature_type_is_reported(sim: Sim, path: str, broken: bool)
     [
         pytest.param("category", False, id="category-control"),
         pytest.param("flight", False, id="flight-control"),
-        pytest.param("category", True, marks=failing(X4), id="category-null_props"),
-        pytest.param("flight", True, marks=failing(X4), id="flight-null_props"),
+        pytest.param("category", True, id="category-null_props"),
+        pytest.param("flight", True, id="flight-null_props"),
     ],
 )
 def test_broken_component_does_not_hide_the_deal(sim: Sim, path: str, broken: bool) -> None:
@@ -238,8 +236,8 @@ def test_broken_component_does_not_hide_the_deal(sim: Sim, path: str, broken: bo
         pytest.param("category", {}, id="category-control"),
         pytest.param("flight", {}, id="flight-control"),
         pytest.param("alert", {"title": None}, marks=failing(X5), id="alert-no_title"),
-        pytest.param("category", {"title": None}, marks=failing(X5), id="category-no_title"),
-        pytest.param("flight", {"title": None}, marks=failing(X5), id="flight-no_title"),
+        pytest.param("category", {"title": None}, id="category-no_title"),
+        pytest.param("flight", {"title": None}, id="flight-no_title"),
     ],
 )
 def test_deal_without_title_does_not_stop_the_message(

@@ -105,7 +105,9 @@ class CategoriesCog(commands.Cog):
                 )
             return
 
-        result = await self.bot.scraper.get_group_deals(category["slug"], limit=20)
+        result = await self.bot.scraper.get_group_deals(
+            category["slug"], limit=20, for_digest=not manual,
+        )
         if not result["success"]:
             logger.error(
                 "Scrape failed for %s: %s",

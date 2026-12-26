@@ -20,7 +20,6 @@ class Config:
     )
     BASE_URL = "https://www.pepper.pl"
     FEED_URL = f"{BASE_URL}/rss/wszystkie"
-    FLIGHT_CATEGORY_URL = f"{BASE_URL}/grupa/bilety-lotnicze"
     GROUP_URL_TEMPLATE = f"{BASE_URL}/grupa/{{}}"
     TIMEZONE = ZoneInfo("Europe/Warsaw")
 

@@ -14,7 +14,7 @@ import aiohttp
 from .config import Config
 from .db import Database
 from .deal import Deal
-from .source_parsers import BotCheck, Parsed, Unreadable, parse_feed
+from .source_parsers import BotCheck, Parsed, Unreadable, parse_feed, parse_page
 
 logger = logging.getLogger("PepperBot.Source")
 
@@ -66,6 +66,10 @@ class SourceUnavailable(Exception):
         super().__init__(f"{source} {problem} since {_local(since)}")
 
 
+class UnknownGroup(LookupError):
+    """Pepper has no such group."""
+
+
 @dataclass(frozen=True)
 class SourceStatus:
     state: State
@@ -107,6 +111,9 @@ class _Source:
 
 
 _FEED = _Source(key="feed", name="feed", pacing=(3600.0, 6 * 3600.0))
+_PAGES = _Source(
+    key="pages", name="group pages", pacing=(3600.0, 6 * 3600.0, 24 * 3600.0)
+)
 
 
 @dataclass(frozen=True)
@@ -251,6 +258,20 @@ class PepperSource:
         await self._ask(_FEED, Config.FEED_URL, parse_feed, self._store_feed)
         return await self.kept_deals(max_age)
 
+    async def group(self, slug: str, *, for_digest: bool = False) -> list[Deal]:
+        parsed = await self._ask(
+            _PAGES,
+            Config.GROUP_URL_TEMPLATE.format(slug),
+            parse_page,
+            ask_blocked=for_digest,
+            group_page=True,
+        )
+        return parsed.deals
+
+    async def front_page(self) -> list[Deal]:
+        parsed = await self._ask(_PAGES, Config.BASE_URL, parse_page, ask_blocked=False)
+        return parsed.deals
+
     async def kept_deals(
         self, max_age: datetime.timedelta = datetime.timedelta(days=1)
     ) -> list[Deal]:
@@ -288,12 +309,28 @@ class PepperSource:
         )
 
     async def _ask(
-        self, source: _Source, url: str, parse: _Parser, store: _Store | None = None
+        self,
+        source: _Source,
+        url: str,
+        parse: _Parser,
+        store: _Store | None = None,
+        *,
+        ask_blocked: bool = True,
+        group_page: bool = False,
     ) -> Parsed:
+        # before the lock too: a command must not queue behind a waiting digest
+        await self._wait_or_refuse(
+            source, await self._read_row(source.key), ask_blocked=ask_blocked
+        )
         async with self._locks[source.key]:
             old = await self._read_row(source.key)
-            await self._wait_or_refuse(source, old)
-            answer = await self._fetch(url, parse)
+            await self._wait_or_refuse(source, old, ask_blocked=ask_blocked)
+            answer = await self._fetch(url, parse, group_page=group_page)
+            if answer.state == "ok" and answer.parsed is not None and answer.parsed.skipped:
+                logger.warning(
+                    "%s skipped %d deals: %s",
+                    source.name, len(answer.parsed.skipped), "; ".join(answer.parsed.skipped),
+                )
             row = _next_row(source, old, answer)
             try:
                 if answer.state == "ok" and store is not None and answer.parsed is not None:
@@ -313,9 +350,13 @@ class PepperSource:
                 raise RuntimeError("readable answer without deals")
             return answer.parsed
 
-    async def _wait_or_refuse(self, source: _Source, row: _Row | None) -> None:
+    async def _wait_or_refuse(
+        self, source: _Source, row: _Row | None, *, ask_blocked: bool = True
+    ) -> None:
         if row is None or row.state != "blocked" or row.next_attempt is None:
             return
+        if not ask_blocked:
+            raise SourceUnavailable(source.name, "blocked", _from_stamp(row.since))
         wait = row.next_attempt - _now().timestamp()
         if wait <= 0:
             return
@@ -323,7 +364,9 @@ class PepperSource:
             raise SourceUnavailable(source.name, "blocked", _from_stamp(row.since))
         await asyncio.sleep(wait)
 
-    async def _fetch(self, url: str, parse: _Parser) -> _Answer:
+    async def _fetch(
+        self, url: str, parse: _Parser, *, group_page: bool = False
+    ) -> _Answer:
         base_host = urlsplit(Config.BASE_URL).hostname
         reply: _Reply | None = None
         at = _now().timestamp()
@@ -337,6 +380,8 @@ class PepperSource:
             retry_after = _retry_after(reply.headers.get("Retry-After"), at)
             answer = _judge(reply, at, retry_after)
             if answer is not None:
+                if group_page and answer.state == "down" and reply.status in (404, 410):
+                    raise UnknownGroup(url)
                 return answer
             if reply.status == 200:
                 return _parse_answer(parse, reply, at, retry_after)
@@ -347,6 +392,8 @@ class PepperSource:
                 return _Answer("blocked", reply.sent_at, at, "redirect elsewhere", retry_after)
             if host != base_host:
                 return _Answer("blocked", reply.sent_at, at, "redirect elsewhere", retry_after)
+            if group_page and not urlsplit(target).path.startswith("/grupa/"):
+                raise UnknownGroup(url)
             url = target
         assert reply is not None
         return _Answer("down", reply.sent_at, at, f"HTTP {reply.status} too many redirects")
@@ -394,10 +441,6 @@ class PepperSource:
         )
 
     async def _store_feed(self, parsed: Parsed, sent_stamp: float, old: _Row | None) -> None:
-        if parsed.skipped:
-            logger.warning(
-                "feed skipped %d deals: %s", len(parsed.skipped), "; ".join(parsed.skipped)
-            )
         if old is not None and old.last_read is not None:
             await self._warn_about_gap(old.last_read, sent_stamp, parsed.deals)
         await self.db.conn.execute(

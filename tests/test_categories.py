@@ -374,7 +374,6 @@ def test_restart_crossing_window_still_delivers(sim: Sim, boot_at: str) -> None:
         pytest.param(False, id="control"),
         pytest.param(
             True,
-            marks=failing("C6: slow groups push the loop past the next schedule's window"),
             id="slow_groups",
         ),
     ],

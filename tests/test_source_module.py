@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import email.utils
+import json
 import sys
 from typing import Any, cast
 
@@ -10,19 +11,68 @@ import aiohttp
 import pytest
 from aiohttp.helpers import sentinel
 from support.clock import local
-from support.pepper import Deal
+from support.pepper import Deal, group_page
 from support.sim import Sim
-from support.steps import newcomers
+from support.steps import add_schedule, newcomers
 
 DAY = "2027-01-12"
+SLUG = "podzespoly-komputerowe"
+CHANNEL = 1001
+FLIGHT_CHANNEL = 1002
+BOT_CHECK_HTML = (
+    "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
+    "<body><p>Checking your browser</p></body></html>"
+)
+NEW_LAYOUT_HTML = group_page().replace("ThreadMainListItemNormalizer", "ThreadCardNext")
 
 
 def feed_status(sim: Sim) -> Any:
     return sim.call(lambda bot: bot.source.status()).feed
 
 
+def pages_status(sim: Sim) -> Any:
+    return sim.call(lambda bot: bot.source.status()).pages
+
+
 def refused(sim: Sim, status: int) -> list[Any]:
     return [request for request in sim.site.requests if request.status == status]
+
+
+def unavailable(sim: Sim) -> Any:
+    return cast(Any, sys.modules["utils.source"]).SourceUnavailable
+
+
+def unknown_group(sim: Sim) -> Any:
+    return cast(Any, sys.modules["utils.source"]).UnknownGroup
+
+
+def page_requests(sim: Sim, mark: int) -> list[Any]:
+    return [
+        request
+        for request in sim.site.requests[mark:]
+        if request.path_qs.startswith("/grupa") or request.path_qs == "/"
+    ]
+
+
+def redirect_path(
+    sim: Sim, path: str, location: str
+) -> list[tuple[str, datetime.datetime]]:
+    original = sim.site.handle
+    seen: list[tuple[str, datetime.datetime]] = []
+
+    async def handle(
+        session: Any, method: str, url: Any, timeout: Any = sentinel
+    ) -> tuple[int, bytes, dict[str, str]]:
+        seen.append((url.path, sim.now))
+        if url.path == path:
+            return 301, b"", {"Location": location}
+        result: tuple[int, bytes, dict[str, str]] = await original(
+            session, method, url, timeout
+        )
+        return result
+
+    sim.monkeypatch.setattr(sim.site, "handle", handle)
+    return seen
 
 
 def test_new_deals_returns_a_deal_with_its_fields(sim: Sim) -> None:
@@ -642,4 +692,470 @@ def test_future_posted_date_is_stored_as_the_poll_time(sim: Sim) -> None:
     late = local(f"{DAY} 10:16").astimezone(datetime.timezone.utc)
     assert early <= stored <= late, (
         f"posted_at stored as {stored}, expected the poll time between {early} and {late}"
+    )
+
+
+def test_group_returns_deals_with_page_fields(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    normal = Deal(
+        1400001, "Procesor Ryzen 7", published=f"{DAY} 09:55", price=119,
+        temperature=120, groups=(SLUG,),
+    )
+    free = Deal(
+        1400002, "Kubek za darmo", published=f"{DAY} 09:56", price=0,
+        temperature=80, groups=(SLUG,),
+    )
+    unpriced = Deal(
+        1400003, "Kubek bez ceny", published=f"{DAY} 09:57", price=None,
+        temperature=70, groups=(SLUG,),
+    )
+    expired = Deal(
+        1400004, "Fotel biurowy", published=f"{DAY} 09:58", price=50,
+        temperature=60, groups=(SLUG,), expired=True,
+    )
+    sim.site.add(normal, free, unpriced, expired)
+    deals = sim.call(lambda bot: bot.source.group(SLUG))
+    by_id = {deal.thread_id: deal for deal in deals}
+    assert [deal.thread_id for deal in deals] == [
+        normal.id, free.id, unpriced.id, expired.id,
+    ], f"page order was {[deal.thread_id for deal in deals]}"
+    assert by_id[normal.id].title == normal.title, f"title {by_id[normal.id].title!r}"
+    assert by_id[normal.id].link == normal.url, f"link {by_id[normal.id].link!r}"
+    assert by_id[normal.id].price == 119.0, f"price {by_id[normal.id].price!r}"
+    assert by_id[normal.id].temperature == 120.0, (
+        f"temperature {by_id[normal.id].temperature!r}"
+    )
+    assert by_id[free.id].price == 0.0, f"free price {by_id[free.id].price!r}"
+    assert by_id[unpriced.id].price is None, f"unpriced price {by_id[unpriced.id].price!r}"
+    flags = {deal.thread_id: deal.expired for deal in deals}
+    expected = {normal.id: False, free.id: False, unpriced.id: False, expired.id: True}
+    assert flags == expected, f"expired flags were {flags}"
+
+
+def test_expired_deal_is_not_shown_by_group_command(sim: Sim) -> None:
+    sim.boot(f"{DAY} 08:00")
+    sim.run_until(f"{DAY} 08:01")
+    good = Deal(
+        1400001, "Procesor Ryzen 7", published=f"{DAY} 07:00", temperature=300,
+        price=99.99, groups=(SLUG,),
+    )
+    expired = Deal(
+        1400002, "Fotel biurowy", published=f"{DAY} 07:00", temperature=400,
+        price=99.99, groups=(SLUG,), expired=True,
+    )
+    sim.site.add(good, expired)
+    mark = len(sim.discord.messages)
+    sim.say(3, f"p group:{SLUG}")
+    replies = [message for message in sim.discord.messages[mark:] if message.kind == "reply"]
+    assert any(message.shows(good) for message in replies), (
+        f"good deal {good.id} missing from {len(replies)} replies"
+    )
+    assert not any(message.shows(expired) for message in replies), (
+        f"expired deal {expired.id} shown in {len(replies)} replies"
+    )
+
+
+def test_unknown_group_leaves_the_state_alone(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:55", groups=(SLUG,))
+    sim.site.add(deal)
+    sim.call(lambda bot: bot.source.group(SLUG))
+    before = pages_status(sim)
+    mark_requests = len(sim.site.requests)
+    mark_logs = len(sim.logs)
+    with pytest.raises(unknown_group(sim)):
+        sim.call(lambda bot: bot.source.group("nie-ma"))
+    after = pages_status(sim)
+    assert after == before, f"pages status changed: {before} -> {after}"
+    requests = page_requests(sim, mark_requests)
+    assert [request.status for request in requests] == [404], (
+        f"unknown group answers were {[request.status for request in requests]}"
+    )
+    warnings = sim.logged("WARNING", since=mark_logs)
+    assert not warnings, (
+        f"unknown group logged {len(warnings)} WARNING records: "
+        f"{[record.getMessage()[:80] for record in warnings]}"
+    )
+
+
+def test_unknown_group_while_down_leaves_the_state_alone(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(503, f"/grupa/{SLUG}")
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG))
+    before = pages_status(sim)
+    assert before.state == "down", f"pages state {before.state!r}"
+    mark_requests = len(sim.site.requests)
+    mark_logs = len(sim.logs)
+    with pytest.raises(unknown_group(sim)):
+        sim.call(lambda bot: bot.source.group("nie-ma"))
+    after = pages_status(sim)
+    assert after == before, f"pages status changed: {before} -> {after}"
+    requests = page_requests(sim, mark_requests)
+    assert [request.status for request in requests] == [404], (
+        f"unknown group answers were {[request.status for request in requests]}"
+    )
+    warnings = sim.logged("WARNING", since=mark_logs)
+    assert not warnings, (
+        f"unknown group while down logged {len(warnings)} WARNING records: "
+        f"{[record.getMessage()[:80] for record in warnings]}"
+    )
+
+
+def test_empty_group_returns_no_deals_and_no_warning(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    future = Deal(
+        1400001, "Przyszla okazja", published=f"{DAY} 23:00", groups=("pusta-grupa",)
+    )
+    sim.site.add(future)
+    mark_logs = len(sim.logs)
+    deals = sim.call(lambda bot: bot.source.group("pusta-grupa"))
+    assert deals == [], f"empty group returned {deals}"
+    warnings = sim.logged("WARNING", since=mark_logs)
+    assert not warnings, (
+        f"empty group logged {len(warnings)} WARNING records: "
+        f"{[record.getMessage()[:80] for record in warnings]}"
+    )
+
+
+def test_blocked_page_command_after_next_attempt_makes_no_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(403, "/grupa")
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG, for_digest=True))
+    target = pages_status(sim).next_attempt
+    assert target is not None, "blocked pages have no next_attempt"
+    sim.run_until(target + datetime.timedelta(seconds=5))
+    for command in (f"p group:{SLUG}", "p hot"):
+        mark = len(sim.site.requests)
+        sim.say(3, command)
+        requests = page_requests(sim, mark)
+        assert not requests, (
+            f"{command!r} asked after next_attempt: "
+            f"{[(request.path_qs, request.status) for request in requests]}"
+        )
+    mark = len(sim.site.requests)
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG, for_digest=True))
+    requests = page_requests(sim, mark)
+    assert len(requests) == 1, (
+        f"a digest call after next_attempt made {len(requests)} requests: "
+        f"{[request.path_qs for request in requests]}"
+    )
+
+
+def test_a_digest_can_be_added_once_a_refusal_is_over(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.add(Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:50", groups=(SLUG,)))
+    sim.site.fail(403, "/grupa")
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG))
+    sim.site.heal()
+    sim.run_until(f"{DAY} 11:05")
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    assert pages_status(sim).state == "ok", f"pages status {pages_status(sim)}"
+
+
+def test_two_digest_calls_at_once_make_one_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(403, "/grupa")
+    mark = len(sim.site.requests)
+
+    async def two_digest_calls(bot: Any) -> list[Any]:
+        results: list[Any] = list(
+            await asyncio.gather(
+                bot.source.group(SLUG, for_digest=True),
+                bot.source.group(SLUG, for_digest=True),
+                return_exceptions=True,
+            )
+        )
+        return results
+
+    results = sim.call(two_digest_calls)
+    requests = page_requests(sim, mark)
+    assert len(requests) == 1, (
+        f"two digest calls made {len(requests)} requests: "
+        f"{[(request.path_qs, request.status) for request in requests]}"
+    )
+    problems = [getattr(result, "problem", None) for result in results]
+    assert problems == ["blocked", "blocked"], f"results were {results}"
+    since = [getattr(result, "since", None) for result in results]
+    assert since[0] is not None, f"the first refusal has no since: {results[0]}"
+    assert since[0] == since[1], f"the two refusals began at {since[0]} and {since[1]}"
+
+
+def test_blocked_pages_are_asked_with_one_six_and_day_pacing(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(403, "/grupa")
+    stamps: list[datetime.datetime] = []
+    nexts: list[datetime.datetime] = []
+    target: datetime.datetime | None = None
+    for _ in range(4):
+        if target is not None:
+            sim.run_until(target + datetime.timedelta(seconds=5))
+        mark = len(sim.site.requests)
+        with pytest.raises(unavailable(sim)):
+            sim.call(lambda bot: bot.source.group(SLUG, for_digest=True))
+        requests = page_requests(sim, mark)
+        assert len(requests) == 1, (
+            f"a digest call made {len(requests)} requests: "
+            f"{[(request.path_qs, request.status) for request in requests]}"
+        )
+        stamps.append(requests[0].at)
+        next_attempt = pages_status(sim).next_attempt
+        assert next_attempt is not None, "blocked pages have no next_attempt"
+        nexts.append(next_attempt)
+        target = next_attempt
+    gaps = [nexts[index] - stamps[index] for index in range(4)]
+    expected = [datetime.timedelta(hours=hours) for hours in (1, 6, 24, 24)]
+    tolerance = datetime.timedelta(minutes=1)
+    wrong = [
+        (expected[index], gaps[index])
+        for index in range(4)
+        if abs(gaps[index] - expected[index]) > tolerance
+    ]
+    assert not wrong, f"pacing gaps were {gaps}, expected {expected}"
+
+
+def test_digest_call_thirty_seconds_early_waits_and_asks(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(403, "/grupa")
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG, for_digest=True))
+    target = pages_status(sim).next_attempt
+    assert target is not None, "blocked pages have no next_attempt"
+    sim.run_until(target - datetime.timedelta(seconds=30))
+    started = sim.now
+    mark = len(sim.site.requests)
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG, for_digest=True))
+    requests = page_requests(sim, mark)
+    assert len(requests) == 1, (
+        f"an early digest call made {len(requests)} requests: "
+        f"{[(request.path_qs, request.status) for request in requests]}"
+    )
+    assert requests[0].at >= target, (
+        f"the early digest asked at {requests[0].at}, before next_attempt {target}"
+    )
+    delay = requests[0].at - started
+    assert delay >= datetime.timedelta(seconds=29), (
+        f"the early digest waited {delay.total_seconds():.2f} s, expected about 30 s"
+    )
+
+
+def test_server_error_on_page_is_down_and_next_call_asks_again(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:50", groups=(SLUG,))
+    sim.site.add(deal)
+    sim.site.fail(503, "/grupa")
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG))
+    down = pages_status(sim)
+    fields = (down.state, down.failures, down.next_attempt)
+    assert fields == ("down", 1, None), f"pages status after 503 was {down}"
+    sim.site.heal()
+    mark = len(sim.site.requests)
+    deals = sim.call(lambda bot: bot.source.group(SLUG))
+    assert [item.thread_id for item in deals] == [deal.id], (
+        f"next call returned {[item.thread_id for item in deals]}"
+    )
+    requests = page_requests(sim, mark)
+    assert [(request.path_qs, request.status) for request in requests] == [
+        (f"/grupa/{SLUG}", 200)
+    ], f"next call requests were {[(r.path_qs, r.status) for r in requests]}"
+    assert pages_status(sim).state == "ok", "pages did not recover on the next call"
+
+
+def test_pages_status_survives_a_restart(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(403, "/grupa")
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG, for_digest=True))
+    before = pages_status(sim)
+    sim.kill()
+    sim.boot(f"{DAY} 10:20")
+    sim.run_until(f"{DAY} 10:40")
+    after = pages_status(sim)
+    fields = (after.state, after.since, after.failures, after.last_read, after.next_attempt)
+    expected = (
+        before.state, before.since, before.failures, before.last_read, before.next_attempt
+    )
+    assert fields == expected, f"pages status changed across a restart: {before} -> {after}"
+
+
+def test_blocked_feed_leaves_pages_working(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:50", groups=(SLUG,))
+    sim.site.add(deal)
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 10:16")
+    assert feed_status(sim).state == "blocked", "feed was not blocked by 10:16"
+    deals = sim.call(lambda bot: bot.source.group(SLUG))
+    assert [item.thread_id for item in deals] == [deal.id], (
+        f"pages returned {[item.thread_id for item in deals]} with the feed blocked"
+    )
+    assert pages_status(sim).state == "ok", "pages were marked blocked by the feed outage"
+
+
+def test_blocked_pages_leave_feed_working(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:50", groups=())
+    sim.boot(f"{DAY} 10:00")
+    sim.site.add(deal)
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/grupa")
+    with pytest.raises(unavailable(sim)):
+        sim.call(lambda bot: bot.source.group(SLUG, for_digest=True))
+    assert pages_status(sim).state == "blocked", "pages were not blocked"
+    mark = len(sim.site.requests)
+    kept = sim.call(lambda bot: bot.source.new_deals())
+    assert any(item.thread_id == deal.id for item in kept), (
+        f"feed lost deal {deal.id} while pages were blocked"
+    )
+    rss = [
+        request for request in sim.site.requests[mark:] if request.path_qs.startswith("/rss")
+    ]
+    assert [(request.path_qs, request.status) for request in rss] == [
+        ("/rss/wszystkie", 200)
+    ], f"feed requests were {[(r.path_qs, r.status) for r in rss]}"
+    assert feed_status(sim).state == "ok", "feed was marked blocked by the pages outage"
+
+
+def test_broken_component_beside_good_deals_logs_one_warning(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    good = Deal(
+        1400001, "Procesor Ryzen 7", published=f"{DAY} 09:50", temperature=120,
+        groups=(SLUG,),
+    )
+    sim.site.add(good)
+    sim.site.extra_components.append(
+        json.dumps({"name": "ThreadMainListItemNormalizer", "props": None})
+    )
+    mark_logs = len(sim.logs)
+    deals = sim.call(lambda bot: bot.source.group(SLUG))
+    assert [item.thread_id for item in deals] == [good.id], (
+        f"page returned {[item.thread_id for item in deals]} beside a broken component"
+    )
+    warnings = sim.logged("WARNING", since=mark_logs)
+    assert len(warnings) == 1, (
+        f"broken component logged {len(warnings)} WARNING records: "
+        f"{[record.getMessage()[:80] for record in warnings]}"
+    )
+    message = warnings[0].getMessage()
+    assert "skipped 1 deals" in message, f"WARNING lacked the skipped count: {message!r}"
+    assert "no thread data" in message, f"WARNING lacked the skip reason: {message!r}"
+
+
+def test_group_redirect_to_another_group_follows_it_after_three_seconds(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:50", groups=("new",))
+    sim.site.add(deal)
+    seen = redirect_path(sim, "/grupa/old", "https://www.pepper.pl/grupa/new")
+    deals = sim.call(lambda bot: bot.source.group("old"))
+    assert [item.thread_id for item in deals] == [deal.id], (
+        f"redirected group returned {[item.thread_id for item in deals]}"
+    )
+    hits = [
+        (path, at) for path, at in seen if path in ("/grupa/old", "/grupa/new")
+    ]
+    assert [path for path, _ in hits] == ["/grupa/old", "/grupa/new"], (
+        f"redirected request paths were {[path for path, _ in hits]}"
+    )
+    gap = hits[1][1] - hits[0][1]
+    assert gap >= datetime.timedelta(seconds=2.99), (
+        f"gap between the redirect and the target was {gap.total_seconds():.2f} s"
+    )
+
+
+def test_group_redirect_outside_groups_is_unknown(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    seen = redirect_path(sim, "/grupa/old", "https://www.pepper.pl/")
+    with pytest.raises(unknown_group(sim)):
+        sim.call(lambda bot: bot.source.group("old"))
+    hits = [path for path, _ in seen if path in ("/grupa/old", "/")]
+    assert hits == ["/grupa/old"], f"requests around the redirect were {hits}"
+
+
+def test_feed_redirect_to_another_host_is_blocked(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:05")
+    seen = redirect_path(sim, "/rss/wszystkie", "https://example.com/rss")
+    with pytest.raises(unavailable(sim)) as caught:
+        sim.call(lambda bot: bot.source.new_deals())
+    assert getattr(caught.value, "problem", None) == "blocked", (
+        f"redirect elsewhere refused with problem {getattr(caught.value, 'problem', None)!r}"
+    )
+    assert feed_status(sim).state == "blocked", "feed was not marked blocked"
+    asked = [path for path, _ in seen if path == "/rss/wszystkie"]
+    assert asked, "the feed redirect path was never requested"
+
+
+@pytest.mark.parametrize(
+    ("path", "case", "word"),
+    [
+        pytest.param("category", "403", "blocked", id="category-403"),
+        pytest.param("category", "bot_check", "blocked", id="category-bot_check"),
+        pytest.param("category", "new_layout", "unreadable", id="category-new_layout"),
+        pytest.param("flight", "403", "blocked", id="flight-403"),
+        pytest.param("flight", "bot_check", "blocked", id="flight-bot_check"),
+        pytest.param("flight", "new_layout", "unreadable", id="flight-new_layout"),
+    ],
+)
+def test_broken_group_page_logs_a_source_error(sim: Sim, path: str, case: str, word: str) -> None:
+    if path == "category":
+        sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+        sim.boot(f"{DAY} 08:30")
+        sim.site.add(
+            Deal(
+                1400001, "Procesor Ryzen 7", published=f"{DAY} 08:00",
+                temperature=300, groups=(SLUG,),
+            )
+        )
+        add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    else:
+        sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
+        sim.boot(f"{DAY} 07:30")
+    fault_at = sim.now
+    if case == "403":
+        sim.site.fail(403, "/grupa")
+    elif case == "bot_check":
+        sim.site.replace(BOT_CHECK_HTML, "/grupa")
+    else:
+        sim.site.replace(NEW_LAYOUT_HTML, "/grupa")
+    sim.run_until(f"{DAY} 10:30")
+    errors = sim.logged("ERROR", since=fault_at)
+    matching = [
+        record for record in errors
+        if record.name == "PepperBot.Source"
+        and "group pages" in record.getMessage().lower()
+        and word in record.getMessage().lower()
+    ]
+    assert matching, (
+        f"{path} digest with {case} left {len(errors)} ERROR records since {fault_at}, "
+        f"none from PepperBot.Source names group pages and {word!r}: "
+        f"{[(record.name, record.getMessage()[:100]) for record in errors]}"
     )

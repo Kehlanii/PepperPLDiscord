@@ -53,7 +53,7 @@ class PepperBot(commands.Bot):
 
         await self.db.init()
         self.source = PepperSource(self.session, self.db)
-        self.scraper = PepperScraper(self.session, self.source.gate)
+        self.scraper = PepperScraper(self.session, self.source)
 
         for cog in COGS:
             try:

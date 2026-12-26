@@ -96,7 +96,6 @@ def drop_temperature(thread: dict[str, Any]) -> dict[str, Any]:
     return thread
 
 
-@failing("X3: a changed field is not counted as a scrape error")
 def test_unreadable_page_counts_as_a_scrape_error(sim: Sim) -> None:
     boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")

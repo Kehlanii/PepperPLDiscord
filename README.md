@@ -125,7 +125,11 @@ Any valid Pepper.pl group slug works — these are just the ones with built-in e
 ├── utils/
 │   ├── config.py           # Constants and env vars
 │   ├── db.py               # SQLite (aiosqlite, WAL mode)
-│   ├── scraper.py          # Pepper.pl scraper (selectolax)
+│   ├── migrations.py       # Runs migrations/, version in PRAGMA user_version
+│   ├── source.py           # RSS feed and group pages: polite requests, blocked state
+│   ├── source_parsers.py   # Feed and page parsers (selectolax)
+│   ├── deal.py             # Deal
+│   ├── scraper.py          # Search page, old dict results for the cogs
 │   ├── alerts.py           # AlertsManager (check/add/remove)
 │   ├── category_manager.py # Schedule validation, should_run_now
 │   ├── deal_filter.py      # Temperature/freshness/price filters

@@ -22,10 +22,7 @@ BOT_CHECK_HTML = (
     "<body><p>Checking your browser</p></body></html>"
 )
 FEED_REASON = "design: the bot does not read the feed yet"
-PAGE_REASON = "design: a refused group page is asked again for every digest"
-X2_REASON = "X2: a page that lost a field is treated as a quiet day"
 MISSING_FIELD_REASON = "design: a deal with a missing field is still shown"
-COMMAND_REASON = "design: commands still ask a source that refused"
 
 
 def boot(sim: Sim, when: str) -> None:
@@ -372,7 +369,6 @@ def test_restart_does_not_ask_a_blocked_feed_again(sim: Sim) -> None:
     )
 
 
-@failing(PAGE_REASON)
 def test_blocked_group_pages_are_asked_ever_more_rarely(sim: Sim) -> None:
     group_setup(sim, list(range(9, 24)) + list(range(0, 5)))
     sim.run_until(f"{DAY} 09:10")
@@ -398,7 +394,6 @@ def test_blocked_group_pages_are_asked_ever_more_rarely(sim: Sim) -> None:
         )
 
 
-@failing(PAGE_REASON)
 def test_longer_retry_after_wins_for_group_pages(sim: Sim) -> None:
     group_setup(sim, list(range(9, 15)))
     sim.run_until(f"{DAY} 09:10")
@@ -434,7 +429,6 @@ def test_server_error_on_group_pages_is_not_a_block(sim: Sim) -> None:
     )
 
 
-@failing(PAGE_REASON)
 def test_blocked_group_page_is_asked_only_for_a_digest(sim: Sim) -> None:
     boot(sim, f"{DAY} 08:30")
     sim.site.add(Deal(1400001, "Procesor Ryzen 7", published="2027-01-11 10:00", groups=(SLUG,)))
@@ -517,10 +511,10 @@ def test_one_bad_feed_item_is_skipped_and_logged(sim: Sim, field: str) -> None:
 @pytest.mark.parametrize(
     "field",
     [
-        pytest.param("temperature", marks=failing(X2_REASON), id="temperature"),
-        pytest.param("publishedAt", marks=failing(X2_REASON), id="publishedAt"),
-        pytest.param("title", marks=failing(X2_REASON), id="title"),
-        pytest.param("threadId", marks=failing(X2_REASON), id="threadId"),
+        pytest.param("temperature", id="temperature"),
+        pytest.param("publishedAt", id="publishedAt"),
+        pytest.param("title", id="title"),
+        pytest.param("threadId", id="threadId"),
     ],
 )
 def test_page_without_a_required_field_is_an_error(sim: Sim, field: str) -> None:
@@ -540,10 +534,10 @@ def test_page_without_a_required_field_is_an_error(sim: Sim, field: str) -> None
 @pytest.mark.parametrize(
     "field",
     [
-        pytest.param("temperature", marks=failing(MISSING_FIELD_REASON), id="temperature"),
-        pytest.param("publishedAt", marks=failing(MISSING_FIELD_REASON), id="publishedAt"),
-        pytest.param("title", marks=failing(MISSING_FIELD_REASON), id="title"),
-        pytest.param("threadId", marks=failing(MISSING_FIELD_REASON), id="threadId"),
+        pytest.param("temperature", id="temperature"),
+        pytest.param("publishedAt", id="publishedAt"),
+        pytest.param("title", id="title"),
+        pytest.param("threadId", id="threadId"),
     ],
 )
 def test_one_bad_thread_is_skipped_and_logged(sim: Sim, field: str) -> None:
@@ -576,8 +570,8 @@ def test_one_bad_thread_is_skipped_and_logged(sim: Sim, field: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("p hot", marks=failing(COMMAND_REASON), id="hot"),
-        pytest.param("p group:podzespoly-komputerowe", marks=failing(COMMAND_REASON), id="group"),
+        pytest.param("p hot", id="hot"),
+        pytest.param("p group:podzespoly-komputerowe", id="group"),
     ],
 )
 def test_blocked_page_commands_do_not_ask_again(sim: Sim, command: str) -> None:
