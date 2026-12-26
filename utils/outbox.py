@@ -24,6 +24,7 @@ Render = Callable[[list[Deal]], discord.Embed]
 
 MAX_EMBED_LENGTH = 6000
 BATCH_SIZE = 10
+PERSON_MAX_AGE = datetime.timedelta(days=1)
 _REQUIRED_FIELDS = frozenset({"thread_id", "title", "link", "posted_at", "description"})
 _OPTIONAL_FIELDS = tuple(f.name for f in fields(Deal) if f.name not in _REQUIRED_FIELDS)
 
@@ -56,6 +57,15 @@ class _Row:
     thread_id: int
     deal: Deal
     nonce: str | None
+    state: str = "waiting"
+    attempt_at: float | None = None
+
+
+@dataclass(frozen=True)
+class _Lookup:
+    sent: int = 0
+    stop: str | None = None
+    unknown_channel: bool = False
 
 
 def embed_text(embed: discord.Embed) -> str:
@@ -80,6 +90,32 @@ def shows(text: str, deal: Deal) -> bool:
     if deal.link and deal.link in text:
         return True
     return re.search(rf"(?<!\d){deal.thread_id}(?!\d)", text) is not None
+
+
+def _message_text(message: discord.Message) -> str:
+    parts = [message.content] if message.content else []
+    parts.extend(embed_text(embed) for embed in message.embeds)
+    return "\n".join(parts)
+
+
+def _matching(candidates: Sequence[tuple[int, str]], deals: Sequence[Deal]) -> int | None:
+    for message_id, text in candidates:
+        if all(shows(text, deal) for deal in deals):
+            return message_id
+    return None
+
+
+def _history_hidden(channel: discord.abc.Messageable) -> bool:
+    if not isinstance(channel, (discord.abc.GuildChannel, discord.Thread)):
+        return False
+    me = channel.guild.me
+    if me is None:
+        return False
+    return not channel.permissions_for(me).read_message_history
+
+
+def _ids(thread_ids: Iterable[int]) -> str:
+    return ", ".join(str(thread_id) for thread_id in thread_ids)
 
 
 def _encode(deal: Deal) -> str:
@@ -184,9 +220,23 @@ class Outbox:
                 records,
             )
 
-    async def flush(self, recipient: Recipient, render: Render) -> Flushed:
+    async def flush(
+        self,
+        recipient: Recipient,
+        render: Render,
+        wanted: Callable[[Deal], bool] | None = None,
+    ) -> Flushed:
         async with self._locks[recipient.key]:
-            return await self._flush(recipient, render)
+            return await self._flush(recipient, render, wanted)
+
+    async def waiting_people(self) -> list[int]:
+        async with self.db.conn.execute(
+            "SELECT DISTINCT CAST(substr(recipient, 6) AS INTEGER) FROM deliveries "
+            "WHERE recipient LIKE 'user:%' AND state IN ('waiting', 'sending') "
+            "ORDER BY 1"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [int(row[0]) for row in rows]
 
     async def delivered(self, recipient: Recipient, thread_ids: Iterable[int]) -> set[int]:
         found: set[int] = set()
@@ -200,24 +250,61 @@ class Outbox:
                     found.add(int(thread_id))
         return found
 
-    async def _flush(self, recipient: Recipient, render: Render) -> Flushed:
+    async def _flush(
+        self,
+        recipient: Recipient,
+        render: Render,
+        wanted: Callable[[Deal], bool] | None,
+    ) -> Flushed:
+        await self._expire(recipient, "waiting")
         rows = await self._open_rows(recipient.key)
         if not rows:
             return Flushed()
-        try:
-            channel = await self._open_channel(recipient)
-        except (
-            discord.DiscordException,
-            aiohttp.ClientError,
-            OSError,
-            asyncio.TimeoutError,
-        ) as exc:
-            return await self._stop(recipient, _reason(exc), _unknown_channel(exc), sent=0)
-        if channel is None:
-            return await self._stop(recipient, "not a text channel", False, sent=0)
-        await self._reclaim_unknown(recipient)
-        queue = _batches(rows)
         sent = 0
+        channel: discord.abc.Messageable | None = None
+        sending = [row for row in rows if row.state == "sending"]
+        if sending:
+            try:
+                channel = await self._open_channel(recipient)
+            except (
+                discord.DiscordException,
+                aiohttp.ClientError,
+                OSError,
+                asyncio.TimeoutError,
+            ) as exc:
+                await self._expire(recipient, "sending", unknown=True)
+                return await self._stop(recipient, _reason(exc), _unknown_channel(exc), sent=0)
+            if channel is None:
+                await self._expire(recipient, "sending", unknown=True)
+                return await self._stop(recipient, "not a text channel", False, sent=0)
+            lookup = await self._look_up(recipient, channel, sending)
+            if lookup.stop is not None:
+                await self._expire(recipient, "sending", unknown=True)
+                return await self._stop(
+                    recipient, lookup.stop, lookup.unknown_channel, sent=0
+                )
+            sent += lookup.sent
+        await self._expire(recipient, "waiting")
+        if wanted is not None:
+            await self._drop(recipient, wanted)
+        rows = [row for row in await self._open_rows(recipient.key) if row.state == "waiting"]
+        if not rows:
+            return await self._result(recipient, sent, None, False)
+        if channel is None:
+            try:
+                channel = await self._open_channel(recipient)
+            except (
+                discord.DiscordException,
+                aiohttp.ClientError,
+                OSError,
+                asyncio.TimeoutError,
+            ) as exc:
+                return await self._stop(
+                    recipient, _reason(exc), _unknown_channel(exc), sent=sent
+                )
+            if channel is None:
+                return await self._stop(recipient, "not a text channel", False, sent=sent)
+        queue = _batches(rows)
         last_reason: str | None = None
         while queue:
             batch = queue.popleft()
@@ -228,10 +315,10 @@ class Outbox:
                     queue.extendleft(reversed(_halves(batch)))
                     continue
                 row = batch[0]
-                await self._write_reason(recipient, row.thread_id, problem)
-                logger.warning(
-                    "%s: deal %d not sent: %s", recipient.key, row.thread_id, problem
-                )
+                if await self._write_reason(recipient, row.thread_id, problem):
+                    logger.warning(
+                        "%s: deal %d not sent: %s", recipient.key, row.thread_id, problem
+                    )
                 last_reason = problem
                 continue
             assert embed is not None
@@ -243,18 +330,19 @@ class Outbox:
             except discord.HTTPException as exc:
                 reason = _reason(exc)
                 if exc.status >= 500:
-                    self._warn_unknown(recipient, ids, reason)
+                    await self._note_unknown(recipient, ids, reason)
                     return await self._result(
                         recipient, sent, reason, _unknown_channel(exc)
                     )
                 if exc.code == 50035:
-                    await self._release(recipient, ids, reason)
                     if len(ids) > 1:
+                        await self._release(recipient, ids, None)
                         queue.extendleft(reversed(_halves(batch)))
                         continue
-                    logger.warning(
-                        "%s: deal %d refused: %s", recipient.key, ids[0], reason
-                    )
+                    if await self._release(recipient, ids, reason):
+                        logger.warning(
+                            "%s: deal %d refused: %s", recipient.key, ids[0], reason
+                        )
                     last_reason = reason
                     continue
                 await self._release(recipient, ids, None)
@@ -263,7 +351,7 @@ class Outbox:
                 )
             except Exception as exc:
                 reason = _reason(exc)
-                self._warn_unknown(recipient, ids, reason)
+                await self._note_unknown(recipient, ids, reason)
                 return await self._result(recipient, sent, reason, False)
             await self._mark_sent(recipient, ids, message.id)
             sent += len(ids)
@@ -276,15 +364,167 @@ class Outbox:
             )
         return await self._result(recipient, sent, last_reason, False)
 
+    async def _look_up(
+        self, recipient: Recipient, channel: discord.abc.Messageable, rows: list[_Row]
+    ) -> _Lookup:
+        groups: dict[str, list[_Row]] = {}
+        for row in rows:
+            groups.setdefault(row.nonce or "", []).append(row)
+        if _history_hidden(channel):
+            await self._unreadable(recipient, groups, "the bot may not read message history")
+            return _Lookup()
+        earliest = min(row.attempt_at or 0.0 for row in rows)
+        after = datetime.datetime.fromtimestamp(
+            earliest - 60.0, tz=datetime.timezone.utc
+        )
+        try:
+            messages = [
+                message
+                async for message in channel.history(
+                    limit=500, after=after, oldest_first=True
+                )
+            ]
+        except discord.HTTPException as exc:
+            reason = _reason(exc)
+            if exc.status in (403, 404):
+                await self._unreadable(recipient, groups, reason)
+                return _Lookup()
+            return _Lookup(stop=reason, unknown_channel=_unknown_channel(exc))
+        except Exception as exc:
+            return _Lookup(stop=_reason(exc))
+        candidates = self._candidates(messages)
+        sent = 0
+        for group in groups.values():
+            ids = [row.thread_id for row in group]
+            found = _matching(candidates, [row.deal for row in group])
+            if found is None:
+                await self._unclaim(recipient, ids)
+                logger.info(
+                    "%s: deal(s) %s not found in the history, sending again",
+                    recipient.key,
+                    _ids(ids),
+                )
+                continue
+            await self._mark_sent(recipient, ids, found)
+            sent += len(ids)
+            logger.info(
+                "Deal(s) %s of %s arrived in message %d",
+                _ids(ids),
+                recipient.key,
+                found,
+            )
+        return _Lookup(sent=sent)
+
+    def _candidates(self, messages: Sequence[discord.Message]) -> list[tuple[int, str]]:
+        me = self.client.user
+        if me is None:
+            return []
+        found: list[tuple[int, str]] = []
+        for message in messages:
+            if message.author.id != me.id:
+                continue
+            if message.type is not discord.MessageType.default:
+                continue
+            if message.reference is not None or message.webhook_id is not None:
+                continue
+            found.append((message.id, _message_text(message)))
+        return found
+
+    async def _unreadable(
+        self, recipient: Recipient, groups: dict[str, list[_Row]], why: str
+    ) -> None:
+        ids = [row.thread_id for group in groups.values() for row in group]
+        await self._unclaim(recipient, ids)
+        logger.warning(
+            "History of %s cannot be read: %s; deal(s) %s are sent again and may be shown twice",
+            recipient.key,
+            why,
+            _ids(ids),
+        )
+
+    async def _unclaim(self, recipient: Recipient, ids: list[int]) -> None:
+        async with self.db.transaction() as conn:
+            for thread_id in ids:
+                await conn.execute(
+                    "UPDATE deliveries SET state = 'waiting' "
+                    "WHERE recipient = ? AND thread_id = ? AND state = 'sending'",
+                    (recipient.key, thread_id),
+                )
+
+    async def _expire(
+        self, recipient: Recipient, state: str, *, unknown: bool = False
+    ) -> None:
+        if recipient.user_id is None:
+            return
+        now = time.time()
+        oldest = now - PERSON_MAX_AGE.total_seconds()
+        async with self.db.conn.execute(
+            "SELECT thread_id, deal, reason, attempt_at FROM deliveries "
+            "WHERE recipient = ? AND state = ? ORDER BY rowid",
+            (recipient.key, state),
+        ) as cur:
+            rows = await cur.fetchall()
+        expired = [
+            (int(row["thread_id"]), row["reason"] or ("interrupted" if row["attempt_at"] else "never tried"))
+            for row in rows
+            if _decode(str(row["deal"])).posted_at.timestamp() <= oldest
+        ]
+        if not expired:
+            return
+        async with self.db.transaction() as conn:
+            for thread_id, _why in expired:
+                await conn.execute(
+                    "UPDATE deliveries SET state = 'expired', finished_at = ? "
+                    "WHERE recipient = ? AND thread_id = ? AND state = ?",
+                    (now, recipient.key, thread_id, state),
+                )
+        for thread_id, why in expired:
+            logger.info(
+                "deal %d expired for %s: not delivered within 24 hours of posting, %s%s",
+                thread_id,
+                recipient.key,
+                why,
+                ", it is unknown whether the message arrived" if unknown else "",
+            )
+
+    async def _drop(self, recipient: Recipient, wanted: Callable[[Deal], bool]) -> None:
+        rows = await self._open_rows(recipient.key)
+        dropped = [
+            row.thread_id
+            for row in rows
+            if row.state == "waiting" and not wanted(row.deal)
+        ]
+        if not dropped:
+            return
+        async with self.db.transaction() as conn:
+            for thread_id in dropped:
+                await conn.execute(
+                    "DELETE FROM deliveries WHERE recipient = ? AND thread_id = ? "
+                    "AND state = 'waiting'",
+                    (recipient.key, thread_id),
+                )
+        for thread_id in dropped:
+            logger.info(
+                "deal %d dropped for %s: nobody asks for it any more",
+                thread_id,
+                recipient.key,
+            )
+
     async def _open_rows(self, key: str) -> list[_Row]:
         async with self.db.conn.execute(
-            "SELECT thread_id, deal, nonce FROM deliveries "
+            "SELECT thread_id, deal, nonce, state, attempt_at FROM deliveries "
             "WHERE recipient = ? AND state IN ('waiting', 'sending') ORDER BY rowid",
             (key,),
         ) as cur:
             rows = await cur.fetchall()
         return [
-            _Row(int(row["thread_id"]), _decode(str(row["deal"])), row["nonce"])
+            _Row(
+                int(row["thread_id"]),
+                _decode(str(row["deal"])),
+                row["nonce"],
+                str(row["state"]),
+                row["attempt_at"],
+            )
             for row in rows
         ]
 
@@ -301,14 +541,6 @@ class Outbox:
         if isinstance(channel, discord.abc.Messageable):
             return channel
         return None
-
-    async def _reclaim_unknown(self, recipient: Recipient) -> None:
-        async with self.db.transaction() as conn:
-            await conn.execute(
-                "UPDATE deliveries SET state = 'waiting' "
-                "WHERE recipient = ? AND state = 'sending'",
-                (recipient.key,),
-            )
 
     async def _claim(self, recipient: Recipient, ids: list[int], nonce: str) -> None:
         now = time.time()
@@ -341,29 +573,48 @@ class Outbox:
 
     async def _release(
         self, recipient: Recipient, ids: list[int], reason: str | None
-    ) -> None:
+    ) -> bool:
+        changed = False
         async with self.db.transaction() as conn:
             for thread_id in ids:
+                async with conn.execute(
+                    "SELECT reason FROM deliveries WHERE recipient = ? AND thread_id = ?",
+                    (recipient.key, thread_id),
+                ) as cur:
+                    row = await cur.fetchone()
+                previous = row["reason"] if row is not None else None
                 await conn.execute(
                     "UPDATE deliveries SET state = 'waiting', nonce = NULL, "
                     "attempt_at = NULL, reason = COALESCE(?, reason) "
                     "WHERE recipient = ? AND thread_id = ?",
                     (reason, recipient.key, thread_id),
                 )
+                if reason is not None and previous != reason:
+                    changed = True
+        return changed
 
-    async def _write_reason(self, recipient: Recipient, thread_id: int, reason: str) -> None:
+    async def _write_reason(self, recipient: Recipient, thread_id: int, reason: str) -> bool:
         async with self.db.transaction() as conn:
-            await conn.execute(
+            cur = await conn.execute(
                 "UPDATE deliveries SET reason = ? "
-                "WHERE recipient = ? AND thread_id = ? AND state = 'waiting'",
-                (reason, recipient.key, thread_id),
+                "WHERE recipient = ? AND thread_id = ? AND state = 'waiting' "
+                "AND reason IS NOT ?",
+                (reason, recipient.key, thread_id, reason),
             )
+            return cur.rowcount > 0
 
-    def _warn_unknown(self, recipient: Recipient, ids: list[int], reason: str) -> None:
-        listed = ", ".join(str(thread_id) for thread_id in ids)
+    async def _note_unknown(self, recipient: Recipient, ids: list[int], reason: str) -> None:
         logger.warning(
-            "%s: outcome is unknown for deal(s) %s: %s", recipient.key, listed, reason
+            "%s: outcome is unknown for deal(s) %s: %s",
+            recipient.key,
+            _ids(ids),
+            reason,
         )
+        async with self.db.transaction() as conn:
+            await conn.executemany(
+                "UPDATE deliveries SET reason = ? WHERE recipient = ? AND thread_id = ?",
+                [(reason, recipient.key, thread_id) for thread_id in ids],
+            )
 
     async def _stop(
         self,
