@@ -236,7 +236,6 @@ def test_feed_is_polled_every_fifteen_minutes(sim: Sim) -> None:
     ), f"feed gaps ranged from {minutes(shortest)} to {minutes(longest)} min, expected 14 to 16 min"
 
 
-@failing("design: a digest asks for its page again on every minute of its window")
 def test_each_digest_asks_its_page_once_a_day(sim: Sim) -> None:
     requests = run_a_day(sim)
     pages = [request for request in requests if request.path_qs.startswith("/grupa")]

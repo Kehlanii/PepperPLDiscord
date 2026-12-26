@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from utils.db import Database
+from utils.timetable import Entry, Run, Schedule, Timetable, next_run
+
+WARSAW = ZoneInfo("Europe/Warsaw")
+NAME = "category:1"
+
+
+def at(text: str, fold: int = 0) -> datetime.datetime:
+    parsed = datetime.datetime.fromisoformat(text)
+    return parsed.replace(tzinfo=WARSAW, fold=fold).astimezone(datetime.timezone.utc)
+
+
+def schedule(text: str, anchor: str | None = None) -> Schedule:
+    kind, time, *rest = text.split()
+    weekday = rest[0] if rest and kind != "monthly" else None
+    day = int(rest[0]) if rest and kind == "monthly" else None
+    parsed = Schedule.parse(kind, time, weekday, day)
+    if anchor is None:
+        return parsed
+    return Schedule(
+        parsed.kind,
+        parsed.hour,
+        parsed.minute,
+        parsed.weekday,
+        anchor=datetime.date.fromisoformat(anchor),
+    )
+
+
+def chain(planned: Schedule, after: str, count: int) -> list[str]:
+    moment = at(after)
+    found: list[str] = []
+    for _ in range(count):
+        moment = next_run(planned, moment)
+        found.append(moment.astimezone(WARSAW).strftime("%Y-%m-%d %H:%M"))
+    return found
+
+
+@pytest.mark.parametrize(
+    ("text", "anchor", "after", "expected"),
+    [
+        pytest.param(
+            "daily 09:00",
+            None,
+            "2027-01-12 08:00",
+            ["2027-01-12 09:00", "2027-01-13 09:00"],
+            id="daily",
+        ),
+        pytest.param(
+            "weekly 09:00 monday",
+            None,
+            "2027-01-12 08:00",
+            ["2027-01-18 09:00", "2027-01-25 09:00"],
+            id="weekly",
+        ),
+        pytest.param(
+            "biweekly 09:00 monday",
+            None,
+            "2027-01-12 08:00",
+            ["2027-01-18 09:00", "2027-01-25 09:00"],
+            id="biweekly_without_anchor",
+        ),
+        pytest.param(
+            "biweekly 09:00 monday",
+            "2027-01-11",
+            "2027-01-12 08:00",
+            ["2027-01-25 09:00", "2027-02-08 09:00"],
+            id="biweekly",
+        ),
+        pytest.param(
+            "biweekly 09:00 monday",
+            "2027-03-01",
+            "2027-01-12 08:00",
+            ["2027-01-18 09:00", "2027-02-01 09:00"],
+            id="biweekly_later_anchor",
+        ),
+        pytest.param(
+            "monthly 09:00 28",
+            None,
+            "2027-01-28 09:00",
+            ["2027-02-28 09:00", "2027-03-28 09:00"],
+            id="day_28",
+        ),
+        pytest.param(
+            "monthly 09:00 29",
+            None,
+            "2027-01-29 09:00",
+            ["2027-02-28 09:00", "2027-03-29 09:00"],
+            id="day_29",
+        ),
+        pytest.param(
+            "monthly 09:00 30",
+            None,
+            "2027-01-30 09:00",
+            ["2027-02-28 09:00", "2027-03-30 09:00"],
+            id="day_30",
+        ),
+        pytest.param(
+            "monthly 09:00 31",
+            None,
+            "2027-01-31 09:00",
+            ["2027-02-28 09:00", "2027-03-31 09:00", "2027-04-30 09:00"],
+            id="day_31",
+        ),
+        pytest.param(
+            "monthly 09:00 30",
+            None,
+            "2028-02-01 00:00",
+            ["2028-02-29 09:00"],
+            id="leap_year",
+        ),
+        pytest.param(
+            "daily 02:30",
+            None,
+            "2027-03-27 01:00",
+            ["2027-03-27 02:30", "2027-03-29 02:30"],
+            id="no_0230",
+        ),
+        pytest.param(
+            "daily 09:00",
+            None,
+            "2027-03-27 09:00",
+            ["2027-03-28 09:00", "2027-03-29 09:00"],
+            id="spring_0900",
+        ),
+        pytest.param(
+            "daily 02:30",
+            None,
+            "2027-10-30 03:00",
+            ["2027-10-31 02:30", "2027-11-01 02:30"],
+            id="two_0230",
+        ),
+        pytest.param(
+            "daily 09:00",
+            None,
+            "2027-10-30 09:00",
+            ["2027-10-31 09:00", "2027-11-01 09:00"],
+            id="autumn_0900",
+        ),
+    ],
+)
+def test_next_runs(text: str, anchor: str | None, after: str, expected: list[str]) -> None:
+    assert chain(schedule(text, anchor), after, len(expected)) == expected
+
+
+def test_next_run_is_utc_and_strictly_later() -> None:
+    daily = schedule("daily 09:00")
+    run = next_run(daily, at("2027-01-12 09:00"))
+    assert run == at("2027-01-13 09:00")
+    assert run.tzinfo == datetime.timezone.utc
+
+
+def test_first_0230_is_the_run() -> None:
+    run = next_run(schedule("daily 02:30"), at("2027-10-31 00:00"))
+    assert run == at("2027-10-31 02:30", fold=0)
+
+
+def test_after_in_the_second_0230() -> None:
+    second = datetime.datetime(2027, 10, 31, 2, 30, tzinfo=WARSAW, fold=1)
+    assert next_run(schedule("daily 02:30"), second) == at("2027-11-01 02:30")
+    assert next_run(schedule("daily 02:45"), second) == at("2027-11-01 02:45")
+
+
+def test_after_in_any_zone() -> None:
+    daily = schedule("daily 09:00")
+    utc = datetime.datetime(2027, 1, 12, 7, 59, tzinfo=datetime.timezone.utc)
+    warsaw = datetime.datetime(2027, 1, 12, 8, 59, tzinfo=WARSAW)
+    assert next_run(daily, utc) == next_run(daily, warsaw) == at("2027-01-12 09:00")
+
+
+@pytest.mark.parametrize(
+    ("kind", "time", "weekday", "day", "text"),
+    [
+        ("daily", "9:00", None, None, "daily 09:00"),
+        ("daily", "09:00", "monday", 3, "daily 09:00"),
+        ("weekly", "23:59", "Monday", None, "weekly 23:59 monday"),
+        ("biweekly", "0:05", "SUNDAY", None, "biweekly 00:05 sunday"),
+        ("monthly", "09:00", None, 31, "monthly 09:00 31"),
+    ],
+)
+def test_parse(kind: str, time: str, weekday: str | None, day: int | None, text: str) -> None:
+    assert Schedule.parse(kind, time, weekday, day).text == text
+
+
+@pytest.mark.parametrize(
+    ("kind", "time", "weekday", "day"),
+    [
+        ("hourly", "09:00", None, None),
+        ("daily", "25:00", None, None),
+        ("daily", "09:60", None, None),
+        ("daily", "09:00\n", None, None),
+        ("daily", "nine", None, None),
+        ("weekly", "09:00", None, None),
+        ("biweekly", "09:00", "poniedzialek", None),
+        ("monthly", "09:00", None, None),
+        ("monthly", "09:00", None, 0),
+        ("monthly", "09:00", None, 32),
+    ],
+)
+def test_parse_refuses(kind: str, time: str, weekday: str | None, day: int | None) -> None:
+    with pytest.raises(ValueError, match=r"\w"):
+        Schedule.parse(kind, time, weekday, day)
+
+
+Scenario = Callable[[Timetable], Awaitable[None]]
+
+
+def with_timetable(tmp_path: Path, scenario: Scenario) -> None:
+    async def run() -> None:
+        database = Database(str(tmp_path / "pepperbot.db"))
+        await database.init()
+        try:
+            await scenario(Timetable(database))
+        finally:
+            await database.close()
+
+    asyncio.run(run())
+
+
+async def stored(timetable: Timetable) -> str | None:
+    async with timetable.db.conn.execute(
+        "SELECT next_run FROM digest_runs WHERE digest = ?", (NAME,)
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        return None
+    moment = datetime.datetime.fromtimestamp(row[0], tz=WARSAW)
+    return moment.strftime("%Y-%m-%d %H:%M")
+
+
+async def one_due(timetable: Timetable, entry: Entry, now: str) -> Run:
+    runs = await timetable.due([entry], at(now))
+    assert len(runs) == 1, f"due runs at {now} were {runs}"
+    return runs[0]
+
+
+def test_a_new_entry_is_planned_and_not_due(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        assert await timetable.due([entry], at("2027-01-12 08:00")) == []
+        assert await stored(timetable) == "2027-01-12 09:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_missed_runs_collapse_into_one(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        run = await one_due(timetable, entry, "2027-01-15 12:00")
+        assert run.planned == at("2027-01-15 09:00")
+        assert await stored(timetable) == "2027-01-12 09:00"
+        await timetable.done(run)
+        assert await stored(timetable) == "2027-01-16 09:00"
+        assert await timetable.due([entry], at("2027-01-15 12:00")) == []
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_late_biweekly_run_keeps_the_rhythm(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("biweekly 09:00 monday"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        run = await one_due(timetable, entry, "2027-01-28 12:00")
+        assert run.planned == at("2027-01-18 09:00")
+        assert run.schedule.anchor == datetime.date(2027, 1, 18)
+        await timetable.done(run)
+        assert await stored(timetable) == "2027-02-01 09:00"
+        run = await one_due(timetable, entry, "2027-03-03 12:00")
+        assert run.planned == at("2027-03-01 09:00")
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_a_run_that_came_during_the_work_is_due_at_once(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        run = await one_due(timetable, entry, "2027-01-13 08:59")
+        assert run.planned == at("2027-01-12 09:00")
+        await timetable.done(run)
+        run = await one_due(timetable, entry, "2027-01-13 09:01")
+        assert run.planned == at("2027-01-13 09:00")
+
+    with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize(
+    ("text", "last_run", "now", "expected"),
+    [
+        pytest.param(
+            "daily 09:00",
+            "2027-01-12 08:58",
+            "2027-01-12 08:59",
+            "2027-01-13 09:00",
+            id="just_sent_early",
+        ),
+        pytest.param(
+            "daily 09:00",
+            "2027-01-11 09:00",
+            "2027-01-12 08:30",
+            "2027-01-12 09:00",
+            id="sent_yesterday",
+        ),
+        pytest.param(
+            "daily 09:00",
+            None,
+            "2027-01-12 08:30",
+            "2027-01-12 09:00",
+            id="never_sent",
+        ),
+        pytest.param(
+            "daily 00:00",
+            "2027-01-11 23:58",
+            "2027-01-11 23:59",
+            "2027-01-13 00:00",
+            id="midnight",
+        ),
+        pytest.param(
+            "biweekly 09:00 monday",
+            "2027-01-11 08:58",
+            "2027-01-12 10:00",
+            "2027-01-25 09:00",
+            id="biweekly_anchor",
+        ),
+        pytest.param(
+            "biweekly 09:00 monday",
+            "2027-01-10 23:58",
+            "2027-01-12 10:00",
+            "2027-01-25 09:00",
+            id="biweekly_anchor_early",
+        ),
+        pytest.param(
+            "biweekly 09:00 monday",
+            "2027-01-13 12:00",
+            "2027-01-14 10:00",
+            "2027-01-18 09:00",
+            id="manual_run_is_no_anchor",
+        ),
+    ],
+)
+def test_plan_after_the_upgrade(
+    tmp_path: Path, text: str, last_run: str | None, now: str, expected: str
+) -> None:
+    entry = Entry(NAME, schedule(text), None if last_run is None else at(last_run))
+
+    async def scenario(timetable: Timetable) -> None:
+        assert await timetable.due([entry], at(now)) == []
+        assert await stored(timetable) == expected
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_changed_schedule_is_planned_again(tmp_path: Path) -> None:
+    old = Entry(NAME, schedule("daily 09:00"))
+    new = Entry(NAME, schedule("daily 10:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(old, at("2027-01-12 08:00"))
+        run = await one_due(timetable, old, "2027-01-13 09:30")
+        assert await timetable.due([new], at("2027-01-13 09:30")) == []
+        assert await stored(timetable) == "2027-01-13 10:00"
+        await timetable.done(run)
+        assert await stored(timetable) == "2027-01-13 10:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_resume_does_not_make_up_and_keeps_the_rhythm(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("biweekly 09:00 monday"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        await timetable.resume(entry, at("2027-01-13 08:00"))
+        assert await stored(timetable) == "2027-01-18 09:00"
+        await timetable.resume(entry, at("2027-01-20 08:00"))
+        assert await stored(timetable) == "2027-02-01 09:00"
+        assert await timetable.due([entry], at("2027-01-20 08:00")) == []
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_forget_and_resume_without_a_row(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        await timetable.forget(NAME)
+        assert await stored(timetable) is None
+        await timetable.resume(entry, at("2027-01-12 10:00"))
+        assert await stored(timetable) == "2027-01-13 09:00"
+
+    with_timetable(tmp_path, scenario)

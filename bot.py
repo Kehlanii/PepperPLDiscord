@@ -7,6 +7,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from utils.db import Database
+from utils.digests import Digests
 from utils.outbox import Outbox
 from utils.scraper import PepperScraper
 from utils.source import PepperSource
@@ -23,6 +24,7 @@ COGS = [
     "cogs.search",
     "cogs.alerts",
     "cogs.categories",
+    "cogs.digests",
     "cogs.flights",
     "cogs.text_commands",
 ]
@@ -38,6 +40,7 @@ class PepperBot(commands.Bot):
         self.source: PepperSource | None = None
         self.scraper: PepperScraper | None = None
         self.outbox: Outbox | None = None
+        self.digests: Digests | None = None
 
     async def setup_hook(self) -> None:
         connector = aiohttp.TCPConnector(
@@ -57,6 +60,7 @@ class PepperBot(commands.Bot):
         self.outbox = Outbox(self, self.db)
         self.source = PepperSource(self.session, self.db)
         self.scraper = PepperScraper(self.session, self.source)
+        self.digests = Digests(self.db, self.source, self.outbox)
 
         for cog in COGS:
             try:

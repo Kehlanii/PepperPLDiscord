@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import sys
 from datetime import date, timedelta
 from typing import Any
 
@@ -260,7 +262,6 @@ def test_overflowing_digest_shows_every_deal_the_same_morning(sim: Sim, extra: i
         pytest.param("08:40", id="control"),
         pytest.param(
             "09:00:30",
-            marks=failing("C2: a deal appearing inside the window triggers a second digest"),
             id="late_deal",
         ),
     ],
@@ -277,7 +278,6 @@ def test_single_schedule_time_sends_one_digest(sim: Sim, second_time: str) -> No
     assert len(messages) == 1, f"{len(messages)} digests were sent for one 09:00 schedule"
 
 
-@failing("C3: the digest leaves before its scheduled time")
 def test_digest_waits_for_scheduled_time(sim: Sim) -> None:
     """C3: a 09:00 digest is not sent before 09:00."""
     boot_sim(sim)
@@ -301,7 +301,6 @@ def test_digest_waits_for_scheduled_time(sim: Sim) -> None:
         ),
         pytest.param(
             "send_500",
-            marks=failing("C4: a failure during the window loses the whole period"),
             id="send_500",
         ),
     ],
@@ -340,7 +339,6 @@ def test_failure_inside_window_is_retried_same_day(sim: Sim, fault: str | None) 
         pytest.param("2027-01-13 08:56", id="control"),
         pytest.param(
             "2027-01-13 09:10",
-            marks=failing("C5: a restart longer than the window skips the day's digest"),
             id="after_window",
         ),
     ],
@@ -405,6 +403,120 @@ def test_slow_groups_do_not_miss_later_schedule(sim: Sim, slow: bool) -> None:
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
 
 
+def test_many_slow_groups_do_not_delay_a_later_digest(sim: Sim) -> None:
+    boot_sim(sim, "2027-01-12 07:00")
+    sim.monkeypatch.setattr(sys.modules["utils.config"].Config, "MAX_CATEGORIES_PER_GUILD", 60)
+    for index in range(1, 46):
+        slug = f"wolna-{index}"
+        sim.site.add(
+            Deal(
+                id=1400100 + index,
+                title=f"Okazja {slug}",
+                published="2027-01-02 08:00",
+                temperature=800,
+                groups=(slug,),
+            )
+        )
+        # `p cat list`, which add_schedule checks with, cannot show this many
+        sim.say(2, f"p cat add:{slug} daily 09:00 <#{CHANNEL}>", admin=True)
+    sim.say(2, f"p cat add:{SLUG} daily 09:05 <#{CHANNEL}>", admin=True)
+    added = sim.sql("SELECT COUNT(*) FROM category_configs")
+    require(added == [(46,)], f"{added} schedules were added, expected 46")
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 08:50")
+    sim.site.timeout("/grupa/wolna-")
+    sim.run_until("2027-01-12 09:12")
+    require(
+        any(request.status == 0 for request in sim.site.requests),
+        "no slow group request timed out",
+    )
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    at = got[0].at.astimezone(WARSAW)
+    assert local("2027-01-12 09:05") <= at <= local("2027-01-12 09:06:30"), f"digest left at {at}"
+
+
+def test_page_down_at_nine_is_asked_again_now_and_then(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 08:55")
+    sim.site.fail(503, "/grupa")
+    sim.run_until("2027-01-12 09:40")
+    require(not digests(sim), "a digest was sent while the page was down")
+    sim.site.heal()
+    sim.run_until("2027-01-12 12:00")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    assert got[0].at.astimezone(WARSAW) <= local("2027-01-12 10:00"), f"left at {got[0].at}"
+    tries = [
+        request.at
+        for request in sim.site.requests
+        if request.path_qs == f"/grupa/{SLUG}"
+        and local("2027-01-12 09:00") <= request.at <= local("2027-01-12 09:46")
+    ]
+    assert 2 <= len(tries) <= 4, f"the page was asked {len(tries)} times: {tries}"
+    gaps = [later - earlier for earlier, later in zip(tries, tries[1:], strict=False)]
+    assert min(gaps) >= timedelta(minutes=14), f"gaps between the tries were {gaps}"
+
+
+def test_paused_digest_waits_for_the_next_planned_time(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    target = make_deal()
+    sim.site.add(target)
+    sim.say(2, f"p cat pause:{SLUG}", admin=True)
+    sim.run_until("2027-01-12 09:30")
+    sim.say(2, f"p cat resume:{SLUG}", admin=True)
+    sim.run_until("2027-01-12 12:00")
+    require(not digests(sim), "a run missed while paused was made up")
+    visit(sim, "2027-01-13")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_resuming_an_active_digest_keeps_the_due_run(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    target = make_deal()
+    sim.site.add(target)
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+    sim.run_until("2027-01-12 09:05")
+    require("send" in sim.discord.fault_hits, "the planned send fault was never hit")
+    sim.discord.heal()
+    sim.say(2, f"p cat resume:{SLUG}", admin=True)
+    sim.run_until("2027-01-12 09:25")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_broken_schedule_row_does_not_stop_the_others(sim: Sim) -> None:
+    boot_sim(sim)
+    other = Deal(1400500, "Lampa", published="2027-01-02 08:00", groups=("lampy",))
+    sim.site.add(other)
+    add_schedule(sim, f"lampy daily 09:00 <#{CHANNEL}>")
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    target = make_deal()
+    sim.site.add(target)
+
+    async def break_row(bot: Any) -> None:
+        async with bot.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE category_configs SET schedule_time = '25:00' WHERE slug = 'lampy'"
+            )
+
+    sim.call(break_row)
+    sim.run_until("2027-01-12 09:10")
+    got = sim.discord.delivered(target, channel=CHANNEL)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    require(not sim.discord.delivered(other, channel=CHANNEL), "the broken digest was sent")
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR)]
+    assert len(errors) == 1, f"errors were {errors}"
+    assert "lampy" in errors[0], f"the error does not name the digest: {errors[0]}"
+
+
 @pytest.mark.parametrize(
     "outage",
     [
@@ -438,8 +550,6 @@ def test_discord_outage_does_not_disable_schedule(sim: Sim, outage: bool) -> Non
     assert len(got) == 1, f"deal {second.id} delivered {len(got)} times, expected 1"
 
 
-C8_REASON = "C8: a monthly schedule after day 28 skips shorter months"
-
 MONTHLY_DAYS = {
     28: [date(2027, month, 28) for month in range(1, 5)],
     29: [date(2027, 1, 29), date(2027, 2, 28), date(2027, 3, 29), date(2027, 4, 29)],
@@ -452,9 +562,9 @@ MONTHLY_DAYS = {
     "day_of_month",
     [
         pytest.param(28, id="control"),
-        pytest.param(29, marks=failing(C8_REASON), id="day_29"),
-        pytest.param(30, marks=failing(C8_REASON), id="day_30"),
-        pytest.param(31, marks=failing(C8_REASON), id="day_31"),
+        pytest.param(29, id="day_29"),
+        pytest.param(30, id="day_30"),
+        pytest.param(31, id="day_31"),
     ],
 )
 def test_monthly_schedule_runs_every_month_on_the_right_day(sim: Sim, day_of_month: int) -> None:
@@ -493,7 +603,6 @@ def test_monthly_schedule_runs_every_month_on_the_right_day(sim: Sim, day_of_mon
         pytest.param(True, id="control"),
         pytest.param(
             False,
-            marks=failing("C9: a biweekly schedule loses its rhythm when a run has nothing new"),
             id="empty_run",
         ),
     ],
@@ -557,7 +666,6 @@ def test_manual_run_does_not_postpone_schedule(sim: Sim, manual: bool) -> None:
         pytest.param("2027-10-30", id="control"),
         pytest.param(
             "2027-10-31",
-            marks=failing("C12: a daily 02:30 digest runs twice when 02:30 repeats"),
             id="fall_back",
         ),
     ],
@@ -580,7 +688,6 @@ def test_repeated_hour_sends_one_digest(sim: Sim, day: str) -> None:
         pytest.param(19, id="control"),
         pytest.param(
             20,
-            marks=failing("C13: only the first twenty deals of the group page are read"),
             id="twenty_hot",
         ),
     ],

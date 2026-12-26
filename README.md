@@ -119,7 +119,8 @@ Any valid Pepper.pl group slug works — these are just the ones with built-in e
 ├── cogs/
 │   ├── search.py           # /pepper, /pepperhot, /pepper_group
 │   ├── alerts.py           # /pepperwatch, alert check task loop
-│   ├── categories.py       # /category, scheduled notifications
+│   ├── categories.py       # /category commands
+│   ├── digests.py          # Loop that sends scheduled digests
 │   ├── flights.py          # /flynow, daily flight digest
 │   └── text_commands.py    # 'p ' prefix router
 ├── utils/
@@ -133,7 +134,9 @@ Any valid Pepper.pl group slug works — these are just the ones with built-in e
 │   ├── alerts.py           # Alert commands, which phrases a deal fits
 │   ├── phrases.py          # Phrase and price cap rules
 │   ├── outbox.py           # Deliveries: what was sent, waits or expired
-│   ├── category_manager.py # Schedule validation, should_run_now
+│   ├── category_manager.py # Checks for the /category commands
+│   ├── timetable.py        # When a digest runs next, which run is due
+│   ├── digests.py          # Scheduled digests
 │   ├── deal_filter.py      # Temperature/freshness/price filters
 │   ├── pricing.py          # Polish price string parser
 │   ├── embeds.py           # Shared embed helpers

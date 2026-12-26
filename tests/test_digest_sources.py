@@ -20,7 +20,6 @@ DAY_TWO = "2027-01-13"
 OLD_ID = 1400000
 WORDS_REASON = "design: a digest has no words yet"
 CAP_REASON = "design: a price cap lets unpriced deals through"
-C5_REASON = "C5: a missed run is not made up"
 
 
 def boot(
@@ -374,28 +373,24 @@ def test_saved_group_page_is_read(sim: Sim) -> None:
             "daily 09:00",
             f"{DAY_ONE} 20:00",
             DAY_TWO,
-            marks=failing(C5_REASON),
             id="daily",
         ),
         pytest.param(
             "weekly 09:00 tuesday",
             "2027-01-14 15:00",
             "2027-01-19",
-            marks=failing(C5_REASON),
             id="weekly",
         ),
         pytest.param(
             "monthly 09:00 12",
             "2027-01-22 15:00",
             "2027-02-12",
-            marks=failing(C5_REASON),
             id="monthly",
         ),
         pytest.param(
             "daily 09:00",
             "2027-01-15 20:00",
             "2027-01-16",
-            marks=failing(C5_REASON),
             id="daily_three_days",
         ),
     ],

@@ -1,17 +1,15 @@
-import asyncio
 import logging
 from typing import Any
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 from utils import category_manager as catmgr
 from utils.config import Config
-from utils.deal import Deal
+from utils.digests import digest_deals, digest_embed
 from utils.embeds import safe_delete, temperature_icon
-from utils.outbox import Recipient, digest
-from utils.pricing import price_text
+from utils.timetable import WEEKDAYS
 
 logger = logging.getLogger("PepperBot.Categories")
 
@@ -24,109 +22,6 @@ class CategoriesCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.category_task.start()
-
-    async def cog_unload(self) -> None:
-        self.category_task.cancel()
-
-    # Task loops
-
-    @tasks.loop(minutes=1)
-    async def category_task(self) -> None:
-        try:
-            categories = await self.bot.db.get_active_categories()
-            if not categories:
-                return
-
-            to_run = [c for c in categories if catmgr.should_run_now(c)]
-            if not to_run:
-                return
-
-            logger.info("Processing %d scheduled categories", len(to_run))
-            for i, cat in enumerate(to_run):
-                try:
-                    if i > 0:
-                        await asyncio.sleep(Config.CATEGORY_STAGGER_DELAY)
-                    await self._run_digest(cat)
-                except Exception as e:
-                    logger.error(
-                        "Category %s error: %s", cat["slug"], e, exc_info=True,
-                    )
-                    await self.bot.db.update_category_stats(
-                        cat["id"], 0, 0, errors=1,
-                    )
-
-        except Exception as e:
-            logger.error("Category task error: %s", e, exc_info=True)
-
-    @category_task.before_loop
-    async def before_category(self) -> None:
-        await self.bot.wait_until_ready()
-        # finish what the last run could not send
-        try:
-            categories = await self.bot.db.get_active_categories()
-        except Exception as e:
-            logger.error("Category startup error: %s", e, exc_info=True)
-            return
-        for category in categories:
-            try:
-                recipient = digest(
-                    f"category:{category['id']}", category["channel_id"],
-                )
-                await self._deliver(category, recipient, None)
-            except Exception as e:
-                logger.error(
-                    "Category %s error: %s", category["slug"], e, exc_info=True,
-                )
-
-    async def _run_digest(self, category: dict[str, Any]) -> None:
-        recipient = digest(f"category:{category['id']}", category["channel_id"])
-        result = await self.bot.scraper.get_group_deals(
-            category["slug"], limit=20, for_digest=True,
-        )
-        fetched: int | None = None
-        if result["success"]:
-            fetched = len(result["deals"])
-            deals = self._digest_deals(category, result["source_deals"])
-            await self.bot.outbox.offer(recipient, deals)
-        else:
-            logger.error(
-                "Scrape failed for %s: %s",
-                category["slug"], result.get("error"),
-            )
-            await self.bot.db.update_category_stats(
-                category["id"], 0, 0, errors=1,
-            )
-        if await self._deliver(category, recipient, fetched) > 0:
-            # only a scheduled run sets the rhythm, the startup flush must not
-            await self.bot.db.update_category_last_run(category["id"])
-
-    async def _deliver(
-        self,
-        category: dict[str, Any],
-        recipient: Recipient,
-        fetched: int | None,
-    ) -> int:
-        outcome = await self.bot.outbox.flush(
-            recipient, lambda deals: self._digest_embed(category, deals),
-        )
-        if outcome.unknown_channel:
-            logger.warning(
-                "Channel %d missing for %s",
-                category["channel_id"], category["slug"],
-            )
-            await self.bot.db.update_category_status(
-                category["guild_id"], category["slug"], "disabled",
-            )
-        if outcome.sent > 0:
-            logger.info(
-                "Sent %d deals for category %s", outcome.sent, category["slug"],
-            )
-        if fetched is not None or outcome.sent > 0:
-            await self.bot.db.update_category_stats(
-                category["id"], fetched or 0, outcome.sent,
-            )
-        return outcome.sent
 
     async def _preview_digest(
         self,
@@ -164,7 +59,7 @@ class CategoriesCog(commands.Cog):
                 )
             return
 
-        deals = self._digest_deals(category, result["source_deals"])
+        deals = digest_deals(category, result["source_deals"])
         if not deals:
             if interaction:
                 await interaction.followup.send(
@@ -173,52 +68,11 @@ class CategoriesCog(commands.Cog):
             return
 
         top = deals[: Config.MAX_DEALS_PER_NOTIFICATION]
-        await channel.send(embed=self._digest_embed(category, top))
+        await channel.send(embed=digest_embed(category, top))
         if interaction:
             await interaction.followup.send(
                 f"✅ Sent {len(top)} deals to {channel.mention}", ephemeral=True,
             )
-
-    @staticmethod
-    def _digest_deals(category: dict[str, Any], deals: list[Deal]) -> list[Deal]:
-        min_temperature = category.get("min_temperature") or 0
-        max_price = category.get("max_price")
-        kept: list[Deal] = []
-        for deal in deals:
-            if min_temperature > 0 and (
-                deal.temperature is None or deal.temperature < min_temperature
-            ):
-                continue
-            if max_price and deal.price and deal.price > max_price:
-                continue
-            kept.append(deal)
-        kept.sort(key=lambda deal: (deal.temperature is None, -(deal.temperature or 0.0)))
-        return kept
-
-    def _digest_embed(self, category: dict[str, Any], deals: list[Deal]) -> discord.Embed:
-        emoji = catmgr.get_category_emoji(category["slug"])
-        embed = discord.Embed(
-            title=f"{emoji} {category.get('name') or category['slug']}",
-            description=f"Found **{len(deals)}** new deals. Hottest:",
-            color=Config.COLOR_PRIMARY,
-        )
-        for i, deal in enumerate(deals, 1):
-            price = price_text(deal.price) or "???"
-            merchant = deal.merchant or "Nieznany"
-            head = f"💰 **{price}**"
-            if deal.temperature is not None:
-                temp = int(deal.temperature)
-                head += f" | {temperature_icon(temp)} {temp}°"
-            embed.add_field(
-                name=f"{i}. {deal.title[:80]}...",
-                value=f"{head} | 🪐 {merchant}\n[🔗 View deal]({deal.link})",
-                inline=False,
-            )
-        embed.set_footer(text=f"Pepper.pl • {catmgr.format_schedule(category)}")
-        picture = next((deal.picture for deal in deals if deal.picture), None)
-        if picture:
-            embed.set_thumbnail(url=picture)
-        return embed
 
     async def _validate_and_create(
         self,
@@ -271,8 +125,22 @@ class CategoriesCog(commands.Cog):
         if not cat_id:
             return False, "❌ Database error.", None
 
+        await self.bot.digests.added(cat_id)
         return True, None, cat_id
 
+    async def _set_status(self, guild_id: int, slug: str, status: str) -> bool:
+        category = await self.bot.db.get_category_by_slug(guild_id, slug)
+        if category and status == "active" and category["status"] != "active":
+            # before the status changes, or the run loop could make up a missed run
+            await self.bot.digests.resumed(category["id"])
+        return await self.bot.db.update_category_status(guild_id, slug, status)
+
+    async def _remove(self, guild_id: int, slug: str) -> bool:
+        category = await self.bot.db.get_category_by_slug(guild_id, slug)
+        removed = await self.bot.db.remove_category_config(guild_id, slug)
+        if removed and category:
+            await self.bot.digests.removed(category["id"])
+        return removed
 
     def _category_list_embed(self, categories: list[dict]) -> discord.Embed:
         embed = discord.Embed(
@@ -380,10 +248,7 @@ class CategoriesCog(commands.Cog):
                     max_price = float(part[4:])
                 except ValueError:
                     pass
-            elif part.lower() in (
-                "monday", "tuesday", "wednesday", "thursday",
-                "friday", "saturday", "sunday",
-            ):
+            elif part.lower() in WEEKDAYS:
                 day = part.lower()
             elif (
                 part.isdigit()
@@ -416,9 +281,7 @@ class CategoriesCog(commands.Cog):
                 "🔒 Cannot remove protected category.", delete_after=10,
             )
             return
-        removed = await self.bot.db.remove_category_config(
-            message.guild.id, slug,
-        )
+        removed = await self._remove(message.guild.id, slug)
         msg = (
             f"🗑️ Removed: **{slug}**" if removed
             else f"⚠️ **{slug}** not found."
@@ -430,9 +293,7 @@ class CategoriesCog(commands.Cog):
         self, message: discord.Message, slug: str, new_status: str,
     ) -> None:
         slug = slug.strip().lower()
-        updated = await self.bot.db.update_category_status(
-            message.guild.id, slug, new_status,
-        )
+        updated = await self._set_status(message.guild.id, slug, new_status)
         if updated:
             icon = "⏸️" if new_status == "paused" else "▶️"
             label = "Paused" if new_status == "paused" else "Resumed"
@@ -564,9 +425,7 @@ class CategoriesCog(commands.Cog):
                 "🔒 Cannot remove protected category.", ephemeral=True,
             )
             return
-        removed = await self.bot.db.remove_category_config(
-            interaction.guild_id, slug,
-        )
+        removed = await self._remove(interaction.guild_id, slug)
         if removed:
             await interaction.followup.send(
                 f"🗑️ Removed: **{slug}**", ephemeral=True,
@@ -629,9 +488,7 @@ class CategoriesCog(commands.Cog):
                 "🔒 Cannot pause protected category.", ephemeral=True,
             )
             return
-        updated = await self.bot.db.update_category_status(
-            interaction.guild_id, slug, "paused",
-        )
+        updated = await self._set_status(interaction.guild_id, slug, "paused")
         if updated:
             await interaction.response.send_message(
                 f"⏸️ Paused: **{slug}**", ephemeral=True,
@@ -650,9 +507,7 @@ class CategoriesCog(commands.Cog):
         self, interaction: discord.Interaction, slug: str,
     ) -> None:
         slug = slug.lower().strip()
-        updated = await self.bot.db.update_category_status(
-            interaction.guild_id, slug, "active",
-        )
+        updated = await self._set_status(interaction.guild_id, slug, "active")
         if updated:
             cat = await self.bot.db.get_category_by_slug(
                 interaction.guild_id, slug,

@@ -88,6 +88,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "001_baseline.sql"),
     Migration(2, "002_source.sql"),
     Migration(3, "003_outbox.sql", rewrites_data=True, report=OUTBOX_REPORT),
+    Migration(4, "004_timetable.sql"),
 )
 
 

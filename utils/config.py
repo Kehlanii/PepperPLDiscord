@@ -30,5 +30,4 @@ class Config:
 
     # Category scheduling
     MAX_CATEGORIES_PER_GUILD = 20
-    CATEGORY_STAGGER_DELAY = 2
     MAX_DEALS_PER_NOTIFICATION = 10

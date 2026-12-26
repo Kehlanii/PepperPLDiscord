@@ -1,4 +1,3 @@
-import datetime
 import logging
 import re
 from typing import Any
@@ -6,6 +5,7 @@ from typing import Any
 import discord
 
 from .scraper import PepperScraper
+from .timetable import WEEKDAYS
 
 logger = logging.getLogger("PepperBot.CategoryManager")
 
@@ -31,11 +31,6 @@ _EMOJI_MAP = {
     "auto-moto": "🚗",
 }
 
-_VALID_DAYS = (
-    "monday", "tuesday", "wednesday", "thursday",
-    "friday", "saturday", "sunday",
-)
-_DAY_TO_WEEKDAY = {d: i for i, d in enumerate(_VALID_DAYS)}
 _VALID_FREQUENCIES = ("daily", "weekly", "biweekly", "monthly")
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 _SLUG_RE = re.compile(r"^[a-z0-9-]+$")
@@ -104,8 +99,8 @@ def parse_schedule(
         if not 1 <= date <= 31:
             return False, None, "Date must be 1-31"
 
-    if day and day.lower() not in _VALID_DAYS:
-        return False, None, f"Day must be one of: {', '.join(_VALID_DAYS)}"
+    if day and day.lower() not in WEEKDAYS:
+        return False, None, f"Day must be one of: {', '.join(WEEKDAYS)}"
 
     schedule = {
         "type": freq,
@@ -114,43 +109,3 @@ def parse_schedule(
         "date": date,
     }
     return True, schedule, None
-
-
-def should_run_now(category: dict[str, Any]) -> bool:
-    """2-minute window match + 30-minute cooldown to prevent duplicate runs."""
-    now = datetime.datetime.now()
-
-    h, m = map(int, category["schedule_time"].split(":"))
-    scheduled = now.replace(hour=h, minute=m, second=0, microsecond=0)
-
-    if abs((now - scheduled).total_seconds()) >= 120:
-        return False
-
-    # Cooldown: skip if ran within last 30 min
-    if last := category.get("last_run"):
-        try:
-            if (now - datetime.datetime.fromisoformat(last)).total_seconds() < 1800:
-                return False
-        except (ValueError, TypeError):
-            pass
-
-    stype = category["schedule_type"]
-    if stype == "daily":
-        return True
-
-    if stype in ("weekly", "biweekly"):
-        target = _DAY_TO_WEEKDAY.get(category.get("schedule_day"))
-        if target is None or now.weekday() != target:
-            return False
-        if stype == "biweekly" and (last_run := category.get("last_run")):
-            try:
-                if (now - datetime.datetime.fromisoformat(last_run)).days < 13:
-                    return False
-            except (ValueError, TypeError):
-                pass
-        return True
-
-    if stype == "monthly":
-        return now.day == category.get("schedule_date")
-
-    return False
