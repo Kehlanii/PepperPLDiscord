@@ -78,7 +78,7 @@ class AlertsManager:
             return False, "⚠️ Error adding alert."
 
         msg = f"✅ Watching: **{query}**"
-        if max_price:
+        if max_price is not None:
             msg += f" (< {max_price} zł)"
         msg += "\n🔔 Checking every 15 minutes"
         return True, msg

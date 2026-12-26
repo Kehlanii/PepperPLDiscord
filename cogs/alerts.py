@@ -1,6 +1,8 @@
 import asyncio
 import datetime
 import logging
+import math
+import re
 from typing import Any
 
 import discord
@@ -18,6 +20,11 @@ from utils.source import SourceUnavailable
 logger = logging.getLogger("PepperBot.AlertsCog")
 
 REPORT_AGE = datetime.timedelta(days=7)
+# how long a check waits for its deliveries; they go on afterwards
+DELIVERY_WAIT = datetime.timedelta(minutes=2)
+_CURRENCY = re.compile(r"(?:zł|zl|pln)\s*$", re.IGNORECASE)
+_AMOUNT = re.compile(r"[0-9]+(?:[.,][0-9]+)?")
+_BAD_PRICE = "❌ Cannot read the price. Example: `p watch:ryzen < 100`"
 _TITLE_CUT = 70
 _DESCRIPTION_CUT = 2000
 _PHRASES_CUT = 300
@@ -78,10 +85,13 @@ class AlertsCog(commands.Cog):
         self.alerts_manager = AlertsManager(self.bot.db)
         # (user, deal, phrase, kind) of every reason already logged
         self._reported: set[tuple[int, int, str, str]] = set()
+        self._deliveries: dict[int, asyncio.Task[None]] = {}
         self.alerts_task.start()
 
     async def cog_unload(self) -> None:
         self.alerts_task.cancel()
+        for task in self._deliveries.values():
+            task.cancel()
 
     # Task loop
 
@@ -117,9 +127,33 @@ class AlertsCog(commands.Cog):
         for alert in await self.bot.db.get_all_alerts():
             alerts.setdefault(int(alert["user_id"]), []).append(alert)
         users = dict.fromkeys([*alerts, *await self.bot.outbox.waiting_people()])
-        await asyncio.gather(
-            *(self._deliver_safely(user, alerts.get(user, []), deals, now) for user in users)
-        )
+        started: list[asyncio.Task[None]] = []
+        for user in users:
+            running = self._deliveries.get(user)
+            if running is not None and not running.done():
+                logger.warning("Delivery to user:%d still runs, skipped in this check", user)
+                continue
+            started.append(self._start_delivery(user, alerts.get(user, []), deals, now))
+        if started:
+            # never cancel on timeout: that breaks discord.py's global rate limit lock
+            await asyncio.wait(started, timeout=DELIVERY_WAIT.total_seconds())
+
+    def _start_delivery(
+        self,
+        user_id: int,
+        alerts: list[dict[str, Any]],
+        deals: list[Deal],
+        now: datetime.datetime,
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._deliver_safely(user_id, alerts, deals, now))
+        self._deliveries[user_id] = task
+
+        def forget(done: asyncio.Task[None]) -> None:
+            if self._deliveries.get(user_id) is done:
+                del self._deliveries[user_id]
+
+        task.add_done_callback(forget)
+        return task
 
     async def _deliver_safely(
         self,
@@ -144,6 +178,13 @@ class AlertsCog(commands.Cog):
             await self._offer_new(user_id, alerts, deals, now)
         except Exception as e:
             logger.error("Choosing deals for user:%d failed: %s", user_id, e, exc_info=True)
+        try:
+            alerts = await self.bot.db.get_user_alerts(user_id)
+        except Exception as e:
+            # flushing with no alerts would drop the waiting deals
+            logger.error("Alerts of user:%d cannot be read: %s", user_id, e, exc_info=True)
+            return
+        alerts.sort(key=lambda alert: int(alert["id"]))
         await self.bot.outbox.flush(
             person(user_id),
             lambda batch: _render(alerts, batch),
@@ -203,7 +244,8 @@ class AlertsCog(commands.Cog):
             color=Config.COLOR_PRIMARY,
         )
         for i, a in enumerate(alerts, 1):
-            price = f"**< {a['max_price']} zł**" if a["max_price"] else "Any price"
+            cap = a["max_price"]
+            price = f"**< {cap} zł**" if cap is not None else "Any price"
             embed.add_field(
                 name=f"{i}. {a['query'][:_FIELD_PHRASE_CUT]}", value=f"💰 {price}", inline=False,
             )
@@ -216,7 +258,11 @@ class AlertsCog(commands.Cog):
         self, message: discord.Message, content: str,
     ) -> None:
         args = content[6:].strip()
-        query, max_price = self._parse_watch_args(args)
+        try:
+            query, max_price = self._parse_watch_args(args)
+        except ValueError:
+            await message.reply(_BAD_PRICE, delete_after=15)
+            return
         if not query:
             await message.reply(
                 "❌ Usage: `p watch:query` or `p watch:query < price`",
@@ -251,15 +297,17 @@ class AlertsCog(commands.Cog):
 
     @staticmethod
     def _parse_watch_args(text: str) -> tuple[str, float | None]:
-        """Parse 'query < price' syntax."""
-        if "<" in text:
-            parts = text.split("<", 1)
-            query = parts[0].strip()
-            try:
-                return query, float(parts[1].strip())
-            except (ValueError, IndexError):
-                return query, None
-        return text.strip(), None
+        """Parse 'query < price'; ValueError when the price cannot be read."""
+        query, separator, raw = text.partition("<")
+        if not separator:
+            return query.strip(), None
+        amount = "".join(_CURRENCY.sub("", raw.strip()).split())
+        if _AMOUNT.fullmatch(amount) is None:
+            raise ValueError(f"unreadable price: {raw!r}")
+        price = float(amount.replace(",", "."))
+        if not math.isfinite(price):
+            raise ValueError(f"unreadable price: {raw!r}")
+        return query.strip(), price
 
     # Slash commands
 

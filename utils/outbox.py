@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -28,6 +28,8 @@ PERSON_MAX_AGE = datetime.timedelta(days=1)
 # our clock and Discord's can differ
 LOOKUP_MARGIN = datetime.timedelta(minutes=5)
 _CONTENT_CODES = frozenset({200000, 200001, 240000})
+# 400s about the channel or the person, not the message
+_RECIPIENT_CODES = frozenset({50008, 50024, 50033})
 _HISTORY_DENIED = "the bot may not read message history"
 _UNREADABLE_DEAL = "unreadable stored deal"
 _QUERY_CHUNK = 500
@@ -166,6 +168,8 @@ def _unknown_channel(exc: BaseException) -> bool:
 
 
 def _content_refused(exc: discord.HTTPException) -> bool:
+    if exc.status == 400 and exc.code in _RECIPIENT_CODES:
+        return False
     return exc.status in (400, 413) or exc.code in _CONTENT_CODES
 
 
@@ -179,7 +183,19 @@ def _halves(batch: list[_Row]) -> list[list[_Row]]:
     return [batch[:middle], batch[middle:]]
 
 
-def _batches(rows: list[_Row], failures: Mapping[str, int]) -> deque[list[_Row]]:
+def _split(
+    key: str, batch: list[_Row], count: int, failures: dict[str, int]
+) -> list[list[_Row]]:
+    """Halve a batch; the halves inherit its failure count."""
+    parts = [part for part in _halves(batch) if part]
+    if count:
+        for part in parts:
+            nonce = _nonce(key, [row.thread_id for row in part])
+            failures[nonce] = max(count, failures.get(nonce, 0))
+    return parts
+
+
+def _batches(key: str, rows: list[_Row], failures: dict[str, int]) -> deque[list[_Row]]:
     groups: dict[str, list[_Row]] = {}
     for row in rows:
         if row.nonce:
@@ -191,7 +207,7 @@ def _batches(rows: list[_Row], failures: Mapping[str, int]) -> deque[list[_Row]]
         if count < 2:
             ranked.append((0, group))
         else:
-            ranked.extend((count, part) for part in _halves(group) if part)
+            ranked.extend((count, part) for part in _split(key, group, count, failures))
     rest = [row for row in rows if not row.nonce]
     for start in range(0, len(rest), BATCH_SIZE):
         ranked.append((0, rest[start : start + BATCH_SIZE]))
@@ -329,7 +345,7 @@ class Outbox:
                 )
             if channel is None:
                 return await self._stop(recipient, "not a text channel", False, sent=sent)
-        queue = _batches(rows, self._failures)
+        queue = _batches(recipient.key, rows, self._failures)
         last_reason: str | None = None
         while queue:
             batch = queue.popleft()
@@ -337,7 +353,7 @@ class Outbox:
             embed, problem = _render_batch(render, deals)
             if problem is not None:
                 if len(batch) > 1:
-                    queue.extendleft(reversed(_halves(batch)))
+                    queue.extendleft(reversed(self._halve(recipient, batch)))
                     continue
                 row = batch[0]
                 if await self._write_reason(recipient, row.thread_id, problem):
@@ -362,7 +378,7 @@ class Outbox:
                 if _content_refused(exc):
                     if len(ids) > 1:
                         await self._release(recipient, ids, None)
-                        queue.extendleft(reversed(_halves(batch)))
+                        queue.extendleft(reversed(self._halve(recipient, batch)))
                         continue
                     if await self._release(recipient, ids, reason):
                         logger.warning(
@@ -388,6 +404,10 @@ class Outbox:
                 ids,
             )
         return await self._result(recipient, sent, last_reason, False)
+
+    def _halve(self, recipient: Recipient, batch: list[_Row]) -> list[list[_Row]]:
+        nonce = _nonce(recipient.key, [row.thread_id for row in batch])
+        return _split(recipient.key, batch, self._failures.get(nonce, 0), self._failures)
 
     async def _look_up(
         self, recipient: Recipient, channel: discord.abc.Messageable, rows: list[_Row]

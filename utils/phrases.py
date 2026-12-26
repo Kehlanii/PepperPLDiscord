@@ -8,17 +8,22 @@ from .pricing import price_text
 MAX_PHRASE = 100
 PhraseProblem = Literal["too_long", "no_words"]
 
-_EDGE_PUNCTUATION = ".,;:!?\"'()[]"
 _LETTERS = re.compile(r"[^\W_]+")
 _WORD_START = r"(?<![^\W_])"
 _INNER_PUNCTUATION = r"(?:[^\w\s]|_)*"
+_SUFFIX = re.compile(r"[+#%]*")
 _FREE_STEMS = ("darm", "bezplatn", "gratis")
 
 
 def fold(text: str) -> str:
     lowered = unicodedata.normalize("NFKD", text).casefold()
     decomposed = unicodedata.normalize("NFKD", lowered)
-    return "".join(c for c in decomposed if not unicodedata.combining(c)).replace("ł", "l")
+    kept = (
+        c
+        for c in decomposed
+        if not unicodedata.combining(c) and unicodedata.category(c) != "Cf"
+    )
+    return "".join(kept).replace("ł", "l")
 
 
 _fold_title = lru_cache(maxsize=16384)(fold)
@@ -35,15 +40,15 @@ def phrase_problem(phrase: str) -> PhraseProblem | None:
 
 def _word_pattern(word: str) -> str:
     runs = list(_LETTERS.finditer(word))
-    head = word[: runs[0].start()]
-    tail = word[runs[-1].end() :]
+    suffix = _SUFFIX.match(word, runs[-1].end())
+    tail = suffix.group() if suffix else ""
     core = _INNER_PUNCTUATION.join(re.escape(run.group()) for run in runs)
-    return _WORD_START + re.escape(head) + core + re.escape(tail)
+    return _WORD_START + core + re.escape(tail)
 
 
 @lru_cache(maxsize=1024)
 def _patterns(phrase: str) -> tuple[re.Pattern[str], ...]:
-    words = (word.strip(_EDGE_PUNCTUATION) for word in fold(phrase).split())
+    words = fold(phrase).split()
     return tuple(re.compile(_word_pattern(word)) for word in words if _LETTERS.search(word))
 
 

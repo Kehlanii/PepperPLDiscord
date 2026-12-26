@@ -113,3 +113,39 @@ def test_rejection(
     assert got == expected, (
         f"rejection({max_price}, {price}, {title!r}) gave {got!r}, expected {expected!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        pytest.param("„ryzen”", id="polish_quotes"),
+        pytest.param("“ryzen”", id="curly_quotes"),
+        pytest.param("#ryzen", id="hash"),
+        pytest.param("*ryzen*", id="stars"),
+        pytest.param("-ryzen", id="dash"),
+        pytest.param("ryzen/", id="slash"),
+        pytest.param("ryzen\u200b", id="zero_width_space"),
+    ],
+)
+def test_quotes_and_symbols_around_a_word_do_not_matter(phrase: str) -> None:
+    assert matches(phrase, "AMD Ryzen 7"), f"{phrase!r} did not match 'AMD Ryzen 7'"
+
+
+@pytest.mark.parametrize(
+    ("phrase", "title", "expected"),
+    [
+        (".net", "Kurs .NET", True),
+        ("c++", "Kurs C++", True),
+        ("c++,", "Kurs C++", True),
+        ("c++,", "Kurs C od zera", False),
+        ("c#", "Kurs C#", True),
+        ("c#", "Kurs C", False),
+        ("50%", "Rabat 50%", True),
+        ("50%!", "Rabat 50 zł", False),
+        ("ryzen*", "AMD Ryzen 7", True),
+        ("ryzen", "AMD Ry\u200bzen 7", True),
+    ],
+)
+def test_only_a_suffix_of_the_word_is_kept(phrase: str, title: str, expected: bool) -> None:
+    got = matches(phrase, title)
+    assert got is expected, f"matches({phrase!r}, {title!r}) gave {got}, expected {expected}"

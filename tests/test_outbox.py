@@ -1226,3 +1226,35 @@ def test_an_unreadable_stored_deal_does_not_block_the_others(sim: Sim, kind: str
     assert len(errors) == 1, f"logged {errors}, expected one ERROR"
     assert str(BAD_DEAL) in errors[0], f"ERROR {errors[0]!r} does not name the deal"
     assert recipient.key in errors[0], f"ERROR {errors[0]!r} does not name the recipient"
+
+
+def test_a_failing_deal_is_split_off_and_fresh_deals_go_first(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "category:1", CHANNEL)
+    fail_posts_showing(sim, BAD_DEAL, 503, 0)
+    offer(sim, recipient, [make_deal(sim, BAD_DEAL)])
+    offered: list[int] = []
+    for number in range(1, 13):
+        new = [1410000 + number * 100 + index for index in range(10)]
+        offered.extend(new)
+        offer(sim, recipient, [make_deal(sim, thread_id) for thread_id in new])
+        flush(sim, recipient)
+        if number >= 3:
+            check_once(sim, new, channel=CHANNEL)
+    check_once(sim, offered, channel=CHANNEL)
+    assert not delivered_messages(sim, BAD_DEAL, channel=CHANNEL), "the bad deal arrived"
+
+
+@pytest.mark.parametrize("code", [50008, 50024, 50033])
+def test_a_refused_recipient_stops_after_one_post(sim: Sim, code: int) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001 + index) for index in range(12)])
+    sim.discord.fail("send", 400, code, "Cannot send here", channel=CHANNEL)
+    bodies = record_bodies(sim)
+    for number in (1, 2):
+        result = flush(sim, recipient)
+        assert len(bodies) == number, f"{len(bodies)} POSTs after {number} flushes, expected {number}"
+        assert (result.sent, result.waiting) == (0, 12), (
+            f"Flushed was {result}, expected nothing sent and 12 waiting"
+        )

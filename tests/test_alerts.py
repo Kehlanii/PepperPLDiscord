@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime
 import re
 from typing import Any
@@ -807,3 +808,177 @@ def test_judge_of_an_unmatched_deal_is_empty() -> None:
 def test_title_uses_the_polish_plural(count: int, expected: str) -> None:
     got = deals_title(count)
     assert got == expected, f"deals_title({count}) gave {got!r}, expected {expected!r}"
+
+
+def test_a_hanging_recipient_does_not_hold_up_the_others(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, user=3)
+    first = make_deal(1400001, published="2027-01-12 08:05")
+    sim.site.add(first)
+    # user 3's DM must be open already: discord.py queues all DM openings in one bucket
+    sim.run_until("2027-01-12 08:20")
+    require(len(sim.discord.delivered(first, user=3)) == 1, "user 3 did not get the first deal")
+    watch(sim, user=2)
+    original = sim.discord.dispatch
+    hung: list[datetime.datetime] = []
+
+    async def dispatch(method: str, url: Any, body: Any) -> tuple[int, Any]:
+        if url.path.endswith("/users/@me/channels") and str(body["recipient_id"]) == "2":
+            if not hung:
+                hung.append(sim.now)
+                await asyncio.sleep(3600)
+        return await original(method, url, body)
+
+    sim.monkeypatch.setattr(sim.discord, "dispatch", dispatch)
+    sim.run_until("2027-01-12 08:31")
+    require(hung, "user 2's DM was never opened")
+    second = make_deal(1400002, published="2027-01-12 08:35")
+    sim.site.add(second)
+    sim.run_until("2027-01-12 08:48")
+    got = sim.discord.delivered(second, user=3)
+    assert len(got) == 1, f"user 3 got deal {second.id} {len(got)} times by 08:48, expected 1"
+    sim.run_until("2027-01-12 09:50")
+    polls = [r.at for r in sim.site.requests if r.path_qs.startswith("/rss") and r.at >= hung[0]]
+    gaps = [elapsed(late, early) for early, late in zip(polls, polls[1:], strict=False)]
+    assert len(gaps) >= 4, f"feed polls during the hang were {polls}, expected at least 5"
+    assert max(gaps) <= datetime.timedelta(minutes=16), (
+        f"feed polls were {polls}, expected one every 15 minutes"
+    )
+    skipped = [
+        record.getMessage()
+        for record in sim.logged("WARNING")
+        if "still runs" in record.getMessage()
+    ]
+    assert len(skipped) >= 3, f"skip warnings were {skipped}, expected one per skipped check"
+    assert all("user:2" in line for line in skipped), f"{skipped} should name only user:2"
+    counts = [len(sim.discord.delivered(deal, user=2)) for deal in (first, second)]
+    assert counts == [1, 1], f"user 2 got the deals {counts} times, expected once each"
+
+
+def waiting_deal(sim: Sim) -> Deal:
+    sim.discord.fail("send", 403, 50007, "Cannot send messages to this user")
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 08:40")
+    require("send" in sim.discord.fault_hits, "the closed DM fault was never hit")
+    sim.discord.heal()
+    return target
+
+
+def test_alerts_changed_during_a_check_keep_the_waiting_deal(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim)
+    target = waiting_deal(sim)
+    bot = sim.bot
+    original = bot.outbox.offer
+    changed: list[bool] = []
+
+    async def offer(recipient: Any, deals: Any) -> None:
+        await original(recipient, deals)
+        if not changed:
+            changed.append(True)
+            await bot.db.remove_alert(2, "ryzen")
+            await bot.db.add_alert(2, "procesor")
+
+    sim.monkeypatch.setattr(bot.outbox, "offer", offer)
+    sim.run_until("2027-01-12 09:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    text = got[0].text
+    assert "**procesor**" in text, f"message was {text!r}, expected the new alert"
+    assert "**ryzen**" not in text, f"message was {text!r}, expected no removed alert"
+
+
+def test_unreadable_alerts_leave_the_waiting_deal(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim)
+    target = waiting_deal(sim)
+    original: Any = sim.bot.db.get_user_alerts
+    broken = [True]
+
+    async def get_user_alerts(user_id: int) -> list[dict[str, Any]]:
+        if broken:
+            raise RuntimeError("database is locked")
+        found: list[dict[str, Any]] = await original(user_id)
+        return found
+
+    sim.monkeypatch.setattr(sim.bot.db, "get_user_alerts", get_user_alerts)
+    sim.run_until("2027-01-12 09:00")
+    rows = sim.sql("SELECT state FROM deliveries")
+    assert rows == [("waiting",)], f"delivery rows were {rows}, expected one waiting"
+    errors = [record.getMessage() for record in sim.logged("ERROR")]
+    assert any("user:2" in line for line in errors), f"ERROR lines {errors} do not name user:2"
+    broken.clear()
+    sim.run_until("2027-01-12 09:20")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+
+
+def test_phrases_in_the_message_keep_the_order_they_were_added(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, "ryzen")
+    watch(sim, "procesor")
+    original: Any = sim.bot.db.get_user_alerts
+
+    async def get_user_alerts(user_id: int) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = await original(user_id)
+        return found[::-1]
+
+    sim.monkeypatch.setattr(sim.bot.db, "get_user_alerts", get_user_alerts)
+    target = make_deal()
+    sim.site.add(target)
+    sim.run_until("2027-01-12 09:00")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
+    assert "Dla: **ryzen**, **procesor**" in got[0].text, (
+        f"message was {got[0].text!r}, expected ryzen before procesor"
+    )
+
+
+def replies_to(sim: Sim, text: str) -> list[str]:
+    mark = len(sim.discord.messages)
+    sim.say(2, text)
+    return [message.text for message in sim.discord.messages[mark:]]
+
+
+@pytest.mark.parametrize(
+    ("written", "cap"),
+    [
+        ("100", 100.0),
+        ("100,50", 100.5),
+        ("99.99 zł", 99.99),
+        ("99.99zl", 99.99),
+        ("100 ZŁ", 100.0),
+        ("1 299 PLN", 1299.0),
+        ("0", 0.0),
+    ],
+)
+def test_price_cap_forms_are_read(sim: Sim, written: str, cap: float) -> None:
+    sim.boot("2027-01-12 08:00")
+    replies = replies_to(sim, f"p watch:ryzen < {written}")
+    stored = sim.sql("SELECT query, max_price FROM alerts")
+    assert stored == [("ryzen", cap)], f"stored {stored}, expected ryzen with cap {cap}"
+    assert any(f"(< {cap} zł)" in reply for reply in replies), (
+        f"replies were {replies}, expected one with the cap {cap}"
+    )
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["abc", "nan", "inf", "-5", "", "100 eur", "1e3", "1_000", "100 zł zł", "< 100", "1,299.50"],
+)
+def test_unreadable_price_cap_is_refused(sim: Sim, written: str) -> None:
+    sim.boot("2027-01-12 08:00")
+    replies = replies_to(sim, f"p watch:ryzen < {written}")
+    expected = "❌ Cannot read the price. Example: `p watch:ryzen < 100`"
+    assert replies == [expected], f"replies were {replies}, expected {expected!r}"
+    stored = sim.sql("SELECT query FROM alerts")
+    assert not stored, f"stored {stored}, expected nothing"
+
+
+def test_alert_list_shows_a_cap_of_zero(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, "ryzen < 0")
+    text = "\n".join(replies_to(sim, "p alerts"))
+    assert "< 0.0 zł" in text, f"alert list was {text!r}, expected the cap of 0"
+    assert "Any price" not in text, f"alert list was {text!r}, expected no 'Any price'"
