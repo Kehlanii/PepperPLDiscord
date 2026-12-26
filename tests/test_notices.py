@@ -8,7 +8,7 @@ from support.discord_api import OWNER_USER_ID
 from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim
-from support.steps import add_schedule
+from support.steps import add_schedule, words_option
 
 SLUG = "podzespoly-komputerowe"
 CHANNEL = 1001
@@ -47,6 +47,32 @@ def drop_title(item: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def drop_temperature(thread: dict[str, Any]) -> dict[str, Any]:
+    thread.pop("temperature", None)
+    return thread
+
+
+def check_notice_texts(sim: Sim, source: str, state: str) -> None:
+    texts = [message.text for message in notices(sim)]
+    assert len(texts) >= 2, (
+        f"{len(texts)} owner notices {texts}, expected a start and an end notice"
+    )
+    first = texts[0].lower()
+    last = texts[-1].lower()
+    assert source.lower() in first, (
+        f"first owner notice {texts[0]!r} does not name source {source!r}; notice texts: {texts}"
+    )
+    assert state.lower() in first, (
+        f"first owner notice {texts[0]!r} does not name state {state!r}; notice texts: {texts}"
+    )
+    assert source.lower() in last, (
+        f"last owner notice {texts[-1]!r} does not name source {source!r}; notice texts: {texts}"
+    )
+    assert last != first, (
+        f"last owner notice {texts[-1]!r} equals the first {texts[0]!r}; notice texts: {texts}"
+    )
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -81,6 +107,7 @@ def test_owner_is_told_once_about_a_blocked_feed(sim: Sim, case: str) -> None:
         f"owner notices at {moments} during the {case} feed outage were {counts}, expected "
         f"{expected}; notices arrived at {notice_times(sim)}"
     )
+    check_notice_texts(sim, "feed", "blocked")
 
 
 def test_short_refusal_is_not_worth_a_message(sim: Sim) -> None:
@@ -113,6 +140,7 @@ def test_owner_is_told_about_an_unreadable_feed(sim: Sim) -> None:
         f"after the feed healed, were {counts}, expected {expected}; notices arrived at "
         f"{notice_times(sim)}"
     )
+    check_notice_texts(sim, "feed", "unreadable")
 
 
 @pytest.mark.parametrize(
@@ -130,7 +158,7 @@ def test_owner_is_told_after_three_hours_of_errors(sim: Sim, case: str) -> None:
     else:
         sim.site.fail(int(case), "/rss")
     counts: list[int] = []
-    sim.run_until(f"{DAY_ONE} 13:05")
+    sim.run_until(f"{DAY_ONE} 12:50")
     counts.append(len(notices(sim)))
     sim.run_until(f"{DAY_ONE} 13:50")
     counts.append(len(notices(sim)))
@@ -139,9 +167,10 @@ def test_owner_is_told_after_three_hours_of_errors(sim: Sim, case: str) -> None:
     counts.append(len(notices(sim)))
     expected = [0, 1, 2]
     assert counts == expected, (
-        f"owner notices at {DAY_ONE} 13:05, 13:50 and 14:10 during the {case} feed errors were "
+        f"owner notices at {DAY_ONE} 12:50, 13:50 and 14:10 during the {case} feed errors were "
         f"{counts}, expected {expected}; notices arrived at {notice_times(sim)}"
     )
+    check_notice_texts(sim, "feed", "down")
 
 
 @failing(NOTICE_REASON)
@@ -158,7 +187,7 @@ def test_owner_is_told_about_blocked_group_pages(sim: Sim) -> None:
         ),
     )
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    add_schedule(sim, f"monitory daily 10:30 <#{CHANNEL}>")
+    add_schedule(sim, f"monitory daily 10:30 <#{CHANNEL}> {words_option('monitor')}")
     sim.run_until(f"{DAY_ONE} 08:50")
     sim.site.fail(403, "/grupa")
     counts: list[int] = []
@@ -176,6 +205,41 @@ def test_owner_is_told_about_blocked_group_pages(sim: Sim) -> None:
         f"owner notices at {DAY_ONE} 10:20 and 10:40, at {DAY_TWO} 07:50 and at 09:10 after the "
         f"pages healed were {counts}, expected {expected}; notices arrived at {notice_times(sim)}"
     )
+    check_notice_texts(sim, "group pages", "blocked")
+
+
+@failing(NOTICE_REASON)
+def test_owner_is_told_about_unreadable_group_pages(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 08:30")
+    sim.site.add(
+        Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 07:00", groups=(SLUG,)),
+        Deal(1400002, "Monitor Dell", published=f"{DAY_ONE} 07:00", groups=("monitory",)),
+        Deal(
+            1400003,
+            "Lot do Rzymu",
+            published=f"{DAY_ONE} 07:00",
+            groups=("bilety-lotnicze",),
+        ),
+    )
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    add_schedule(sim, f"monitory daily 10:30 <#{CHANNEL}> {words_option('monitor')}")
+    sim.run_until(f"{DAY_ONE} 08:50")
+    sim.site.thread_filters.append(drop_temperature)
+    counts: list[int] = []
+    sim.run_until(f"{DAY_ONE} 10:40")
+    counts.append(len(notices(sim)))
+    sim.run_until(f"{DAY_TWO} 07:50")
+    counts.append(len(notices(sim)))
+    sim.site.thread_filters.clear()
+    sim.run_until(f"{DAY_TWO} 09:10")
+    counts.append(len(notices(sim)))
+    expected = [1, 1, 2]
+    assert counts == expected, (
+        f"owner notices at {DAY_ONE} 10:40, at {DAY_TWO} 07:50 and at 09:10 after the pages "
+        f"were readable again were {counts}, expected {expected}; notices arrived at "
+        f"{notice_times(sim)}"
+    )
+    check_notice_texts(sim, "group pages", "unreadable")
 
 
 @failing(NOTICE_REASON)

@@ -377,6 +377,12 @@ def test_deal_without_price_is_delivered(
     assert len(got) == expected, (
         f"deal {target.id} with price {price} delivered {len(got)} times, expected {expected}"
     )
+    if price is None:
+        text = "\n".join(message.text for message in got)
+        assert "price not given" in text.lower(), (
+            f"delivered text for deal {target.id} without a price lacks 'price not given': {text!r}"
+        )
+        assert "None" not in text, f"delivered text shows None: {text!r}"
 
 
 @pytest.mark.parametrize(
@@ -474,13 +480,14 @@ def test_unknown_temperature_is_not_shown_as_zero(sim: Sim) -> None:
 
 
 @pytest.mark.parametrize(
-    ("case", "phrase", "price", "published"),
+    ("case", "phrase", "price", "published", "pattern"),
     [
         pytest.param(
             "over_cap",
             "ryzen < 100",
             150,
             "2027-01-12 08:20",
+            r"\b(price|cap)\b",
             marks=failing(REJECTED_REASON),
             id="over_cap",
         ),
@@ -489,6 +496,7 @@ def test_unknown_temperature_is_not_shown_as_zero(sim: Sim) -> None:
             "ryzen < 100",
             None,
             "2027-01-12 08:20",
+            r"\b(price|cap)\b",
             marks=failing(REJECTED_REASON),
             id="unpriced",
         ),
@@ -497,6 +505,7 @@ def test_unknown_temperature_is_not_shown_as_zero(sim: Sim) -> None:
             "ryzen",
             99.99,
             "2027-01-10 02:00",
+            r"\b(age|old|older|hours?)\b",
             marks=failing("A4: a deal older than a day is delivered"),
             id="too_old",
         ),
@@ -508,6 +517,7 @@ def test_rejected_match_leaves_a_reason(
     phrase: str,
     price: float | int | None,
     published: str,
+    pattern: str,
 ) -> None:
     sim.boot("2027-01-12 08:00")
     watch(sim, phrase)
@@ -522,6 +532,11 @@ def test_rejected_match_leaves_a_reason(
     messages = [record.getMessage() for record in sim.logged("INFO")]
     matched = [message for message in messages if str(target.id) in message]
     assert matched, f"{len(messages)} INFO records since boot, none contains deal id {target.id}"
+    named = [message for message in matched if re.search(pattern, message, re.I)]
+    assert named, (
+        f"{len(matched)} INFO records name deal {target.id}, none names the cause "
+        f"{pattern!r}: {[message[:120] for message in matched[:3]]}"
+    )
 
 
 def test_deal_turned_into_a_voucher_is_not_sent_again(sim: Sim) -> None:

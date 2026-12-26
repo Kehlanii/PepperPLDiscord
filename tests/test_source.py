@@ -6,11 +6,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from support.clock import WARSAW, as_local, local
+from support.clock import WARSAW, as_local
 from support.marks import failing
 from support.pepper import Deal, Request
-from support.sim import Sim
-from support.steps import add_schedule, watch
+from support.sim import Sim, require
+from support.steps import add_schedule, newcomers, says_blocked_since, watch
 
 DAY = "2027-01-12"
 NEXT_DAY = "2027-01-13"
@@ -24,8 +24,7 @@ BOT_CHECK_HTML = (
 FEED_REASON = "design: the bot does not read the feed yet"
 PAGE_REASON = "design: a refused group page is asked again for every digest"
 X2_REASON = "X2: a page that lost a field is treated as a quiet day"
-BAD_ITEM_REASON = "design: a bad feed item is not reported"
-BAD_THREAD_REASON = "design: a bad thread is not reported"
+MISSING_FIELD_REASON = "design: a deal with a missing field is still shown"
 COMMAND_REASON = "design: commands still ask a source that refused"
 
 
@@ -54,22 +53,6 @@ def page_requests(sim: Sim, since: str | datetime.datetime | None = None) -> lis
 
 def gaps(requests: list[Request]) -> list[datetime.timedelta]:
     return [requests[index + 1].at - requests[index].at for index in range(len(requests) - 1)]
-
-
-def newcomers(count: int, start: str, *, spacing: float = 1.0) -> list[Deal]:
-    base = local(start)
-    return [
-        Deal(
-            1500001 + index,
-            f"Talerz numer {index + 1}",
-            published=(base + datetime.timedelta(minutes=index * spacing)).strftime(
-                "%Y-%m-%d %H:%M"
-            ),
-            category="Dom i mieszkanie",
-            groups=(),
-        )
-        for index in range(count)
-    ]
 
 
 def stamps(requests: list[Request]) -> list[str]:
@@ -113,6 +96,22 @@ def group_deals(count: int = 5) -> list[Deal]:
         )
         for index in range(count)
     ]
+
+
+def group_setup(sim: Sim, hours: list[int]) -> None:
+    boot(sim, f"{DAY} 08:30")
+    for index, hour in enumerate(hours):
+        slug = f"grupa-{hour:02d}"
+        sim.site.add(
+            Deal(
+                1400001 + index,
+                f"Kubek {hour:02d}",
+                published="2027-01-11 10:00",
+                temperature=120,
+                groups=(slug,),
+            )
+        )
+        add_schedule(sim, f"{slug} daily {hour:02d}:30 <#{CHANNEL}>")
 
 
 def run_a_day(sim: Sim) -> list[Request]:
@@ -378,20 +377,7 @@ def test_restart_does_not_ask_a_blocked_feed_again(sim: Sim) -> None:
 
 @failing(PAGE_REASON)
 def test_blocked_group_pages_are_asked_ever_more_rarely(sim: Sim) -> None:
-    boot(sim, f"{DAY} 08:30")
-    hours = list(range(9, 24)) + list(range(0, 5))
-    for index, hour in enumerate(hours):
-        slug = f"grupa-{hour:02d}"
-        sim.site.add(
-            Deal(
-                1400001 + index,
-                f"Kubek {hour:02d}",
-                published="2027-01-11 10:00",
-                temperature=120,
-                groups=(slug,),
-            )
-        )
-        add_schedule(sim, f"{slug} daily {hour:02d}:30 <#{CHANNEL}>")
+    group_setup(sim, list(range(9, 24)) + list(range(0, 5)))
     sim.run_until(f"{DAY} 09:10")
     outage = sim.now
     sim.site.fail(403, "/grupa")
@@ -413,6 +399,42 @@ def test_blocked_group_pages_are_asked_ever_more_rarely(sim: Sim) -> None:
             f"gap {index + 1} between blocked page requests was "
             f"{minutes(deltas[index])} min: {stamps(pages)}"
         )
+
+
+@failing(PAGE_REASON)
+def test_longer_retry_after_wins_for_group_pages(sim: Sim) -> None:
+    group_setup(sim, list(range(9, 15)))
+    sim.run_until(f"{DAY} 09:10")
+    outage = sim.now
+    sim.site.fail(429, "/grupa", retry_after=9000)
+    sim.run_until(f"{DAY} 14:50")
+    pages = page_requests(sim, since=outage)
+    assert len(pages) >= 2, (
+        f"{len(pages)} page requests since 09:10 after a 429 with retry_after 9000: {stamps(pages)}"
+    )
+    first = gaps(pages)[0]
+    low = datetime.timedelta(hours=2, minutes=29)
+    high = datetime.timedelta(hours=3, minutes=10)
+    assert low <= first <= high, (
+        f"first gap after a 429 with retry_after 9000 was {minutes(first)} min, "
+        f"expected 149 to 190 min: {stamps(pages)}"
+    )
+
+
+def test_server_error_on_group_pages_is_not_a_block(sim: Sim) -> None:
+    group_setup(sim, list(range(9, 15)))
+    sim.run_until(f"{DAY} 09:10")
+    outage = sim.now
+    sim.site.fail(503, "/grupa")
+    sim.run_until(f"{DAY} 14:50")
+    pages = page_requests(sim, since=outage)
+    requested = {request.path_qs.split("?", 1)[0] for request in pages}
+    expected = {f"/grupa/grupa-{hour:02d}" for hour in range(9, 15)}
+    missing = sorted(expected - requested)
+    assert not missing, (
+        f"group pages never requested since 09:10 after 503 errors: {missing}; "
+        f"requested {sorted(requested)}"
+    )
 
 
 @failing(PAGE_REASON)
@@ -458,9 +480,9 @@ def test_feed_without_a_required_field_is_an_error(sim: Sim, field: str) -> None
 @pytest.mark.parametrize(
     "field",
     [
-        pytest.param("title", marks=failing(BAD_ITEM_REASON), id="title"),
-        pytest.param("link", marks=failing(BAD_ITEM_REASON), id="link"),
-        pytest.param("pubDate", marks=failing(BAD_ITEM_REASON), id="pubDate"),
+        pytest.param("title", marks=failing(MISSING_FIELD_REASON), id="title"),
+        pytest.param("link", marks=failing(MISSING_FIELD_REASON), id="link"),
+        pytest.param("pubDate", marks=failing(MISSING_FIELD_REASON), id="pubDate"),
     ],
 )
 def test_one_bad_feed_item_is_skipped_and_logged(sim: Sim, field: str) -> None:
@@ -485,6 +507,10 @@ def test_one_bad_feed_item_is_skipped_and_logged(sim: Sim, field: str) -> None:
     sim.run_until(f"{DAY} 10:20")
     got = sim.discord.delivered(good, user=2)
     assert len(got) == 1, f"good deal {good.id} delivered {len(got)} times, expected 1"
+    bad_got = sim.discord.delivered(bad, user=2)
+    assert not bad_got, (
+        f"bad deal {bad.id} missing {field!r} delivered {len(bad_got)} times, expected 0"
+    )
     warnings = sim.logged("WARNING", since=f"{DAY} 10:05")
     errors = sim.logged("ERROR", since=f"{DAY} 10:05")
     assert warnings, f"no WARNING record since 10:05 after a bad {field}"
@@ -517,10 +543,10 @@ def test_page_without_a_required_field_is_an_error(sim: Sim, field: str) -> None
 @pytest.mark.parametrize(
     "field",
     [
-        pytest.param("temperature", marks=failing(BAD_THREAD_REASON), id="temperature"),
-        pytest.param("publishedAt", marks=failing(BAD_THREAD_REASON), id="publishedAt"),
-        pytest.param("title", marks=failing(BAD_THREAD_REASON), id="title"),
-        pytest.param("threadId", marks=failing(BAD_THREAD_REASON), id="threadId"),
+        pytest.param("temperature", marks=failing(MISSING_FIELD_REASON), id="temperature"),
+        pytest.param("publishedAt", marks=failing(MISSING_FIELD_REASON), id="publishedAt"),
+        pytest.param("title", marks=failing(MISSING_FIELD_REASON), id="title"),
+        pytest.param("threadId", marks=failing(MISSING_FIELD_REASON), id="threadId"),
     ],
 )
 def test_one_bad_thread_is_skipped_and_logged(sim: Sim, field: str) -> None:
@@ -537,6 +563,11 @@ def test_one_bad_thread_is_skipped_and_logged(sim: Sim, field: str) -> None:
     counts = {deal.id: len(sim.discord.delivered(deal, channel=CHANNEL)) for deal in good}
     expected = {deal.id: 1 for deal in good}
     assert counts == expected, f"deliveries for the four good threads {counts}, expected {expected}"
+    bad_got = sim.discord.delivered(deals[0], channel=CHANNEL)
+    assert not bad_got, (
+        f"bad thread {deals[0].id} missing {field!r} delivered {len(bad_got)} times to channel "
+        f"{CHANNEL}, expected 0"
+    )
     warnings = sim.logged("WARNING", since=f"{DAY} 09:00")
     errors = sim.logged("ERROR", since=f"{DAY} 09:00")
     assert warnings, f"no WARNING record after one bad thread missing {field!r}"
@@ -575,9 +606,12 @@ def test_blocked_page_commands_do_not_ask_again(sim: Sim, command: str) -> None:
     replies = [
         message for message in sim.discord.messages[mark_messages:] if message.kind == "reply"
     ]
-    assert any("blocked since" in message.text for message in replies), (
-        f"{len(replies)} replies after {command!r}, none contains 'blocked since': "
-        f"{[message.text[:100] for message in replies]}"
+    refused = [request for request in sim.site.requests if request.status == 403]
+    require(refused, "no Pepper request was refused with 403 before the command")
+    moment = refused[0].at
+    assert any(says_blocked_since(message.text, moment) for message in replies), (
+        f"{len(replies)} replies after {command!r}, none says blocked since "
+        f"{moment.astimezone(WARSAW):%H:%M}: {[message.text[:100] for message in replies]}"
     )
 
 
@@ -593,6 +627,8 @@ def test_search_command_uses_the_kept_feed_deals(sim: Sim) -> None:
     )
     sim.site.add(deal)
     sim.run_until(f"{DAY} 10:16")
+    sim.site.add(*newcomers(30, f"{DAY} 10:20"))
+    sim.run_until(f"{DAY} 11:20")
     mark_requests = len(sim.site.requests)
     mark_messages = len(sim.discord.messages)
     sim.say(3, "p ryzen")

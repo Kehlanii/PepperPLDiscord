@@ -1,9 +1,35 @@
 from __future__ import annotations
 
+import datetime
+import re
+
+from .clock import WARSAW, local
 from .discord_api import DEALS_CHANNEL_ID
+from .pepper import Deal
 from .sim import Sim, require
 
 DEFAULT_USER = 2
+
+
+def says_blocked_since(text: str, moment: datetime.datetime) -> bool:
+    hhmm = moment.astimezone(WARSAW).strftime("%H:%M")
+    return re.search(rf"blocked since[^\n]*\b{hhmm}\b", text, re.I) is not None
+
+
+def newcomers(count: int, start: str, *, spacing: float = 1.0) -> list[Deal]:
+    base = local(start)
+    return [
+        Deal(
+            1500001 + index,
+            f"Talerz numer {index + 1}",
+            published=(base + datetime.timedelta(minutes=index * spacing)).strftime(
+                "%Y-%m-%d %H:%M"
+            ),
+            category="Dom i mieszkanie",
+            groups=(),
+        )
+        for index in range(count)
+    ]
 
 
 def _phrase_prefix(query: str) -> str:

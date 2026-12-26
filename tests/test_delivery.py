@@ -63,13 +63,23 @@ def delivered(sim: Sim, path: str, deal: Deal) -> list[Any]:
     return sim.discord.delivered(deal, channel=FLIGHT_CHANNEL)
 
 
+def block_history(sim: Sim, refusal: str = "forbidden") -> Callable[[], None]:
+    def block() -> None:
+        if refusal == "forbidden":
+            sim.discord.fail("history", 403, 50001, "Missing Access")
+        else:
+            sim.discord.fail("history", 200)
+
+    return block
+
+
 def crash_during_first_send(
     sim: Sim,
     path: str,
     accepted: bool,
     downtime: int,
     before_boot: Callable[[], None] | None = None,
-) -> int:
+) -> tuple[int, int]:
     when = f"{DAY_ONE} 07:30" if path == "flight" else f"{DAY_ONE} 08:00"
     deal = setup(sim, path, when)
     sim.discord.crash_on_send(accepted=accepted)
@@ -86,7 +96,10 @@ def crash_during_first_send(
         sim.run_until(f"{DAY_ONE} 23:00")
     else:
         sim.run_for(hours=2)
-    return len(delivered(sim, path, deal))
+    first = len(delivered(sim, path, deal))
+    sim.skip_to(f"{DAY_TWO} 07:30")
+    sim.run_until(f"{DAY_TWO} 10:30")
+    return first, len(delivered(sim, path, deal))
 
 
 @pytest.mark.parametrize(
@@ -97,7 +110,7 @@ def crash_during_first_send(
         pytest.param("alert", False, 1, marks=failing(A2_F3), id="alert-refused-1"),
         pytest.param("alert", False, 60, marks=failing(A2_F3), id="alert-refused-60"),
         pytest.param("category", True, 1, marks=failing(REPEAT_REASON), id="category-accepted-1"),
-        pytest.param("category", True, 60, id="category-accepted-60"),
+        pytest.param("category", True, 60, marks=failing(REPEAT_REASON), id="category-accepted-60"),
         pytest.param("category", False, 1, id="category-refused-1"),
         pytest.param("category", False, 60, marks=failing(C5_REASON), id="category-refused-60"),
         pytest.param("flight", True, 1, id="flight-accepted-1"),
@@ -109,11 +122,11 @@ def crash_during_first_send(
 def test_crash_while_sending_delivers_exactly_once(
     sim: Sim, path: str, accepted: bool, downtime: int
 ) -> None:
-    got = crash_during_first_send(sim, path, accepted, downtime)
-    assert got == 1, (
-        f"deal {DEAL_ID} shown {got} times on the {path} path after a "
+    first, second = crash_during_first_send(sim, path, accepted, downtime)
+    assert (first, second) == (1, 1), (
+        f"deal {DEAL_ID} shown {first} times on the {path} path after a "
         f"{'accepted' if accepted else 'refused'} crash and {downtime} minutes down, "
-        "expected 1"
+        f"then {second} times the next morning, expected 1 and 1"
     )
 
 
@@ -126,8 +139,20 @@ def test_crash_while_sending_delivers_exactly_once(
             "alert", False, "forbidden", marks=failing(A2_F3), id="alert-refused-forbidden"
         ),
         pytest.param("alert", False, "empty", marks=failing(A2_F3), id="alert-refused-empty"),
-        pytest.param("category", True, "forbidden", id="category-accepted-forbidden"),
-        pytest.param("category", True, "empty", id="category-accepted-empty"),
+        pytest.param(
+            "category",
+            True,
+            "forbidden",
+            marks=failing(REPEAT_REASON),
+            id="category-accepted-forbidden",
+        ),
+        pytest.param(
+            "category",
+            True,
+            "empty",
+            marks=failing(REPEAT_REASON),
+            id="category-accepted-empty",
+        ),
         pytest.param(
             "category",
             False,
@@ -149,16 +174,30 @@ def test_crash_while_sending_delivers_exactly_once(
 def test_crash_with_unreadable_history_never_loses_the_deal(
     sim: Sim, path: str, accepted: bool, refusal: str
 ) -> None:
-    def block_history() -> None:
-        if refusal == "forbidden":
-            sim.discord.fail("history", 403, 50001, "Missing Access")
-        else:
-            sim.discord.fail("history", 200)
+    first, second = crash_during_first_send(
+        sim, path, accepted, 60, before_boot=block_history(sim, refusal)
+    )
+    assert all((first in (1, 2), second == first)), (
+        f"deal {DEAL_ID} shown {first} times on the {path} path with {refusal} history, "
+        f"then {second} times the next morning, expected 1 or 2 and unchanged"
+    )
 
-    got = crash_during_first_send(sim, path, accepted, 60, before_boot=block_history)
-    assert got in (1, 2), (
-        f"deal {DEAL_ID} shown {got} times on the {path} path with {refusal} history, "
-        "expected 1 or 2"
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("alert", id="alert"),
+        pytest.param("category", marks=failing(REPEAT_REASON), id="category"),
+        pytest.param("flight", id="flight"),
+    ],
+)
+def test_quick_restart_with_unreadable_history_does_not_repeat(sim: Sim, path: str) -> None:
+    first, second = crash_during_first_send(
+        sim, path, True, 1, before_boot=block_history(sim, "forbidden")
+    )
+    assert first == 1, (
+        f"deal {DEAL_ID} shown {first} times on the {path} path after a quick restart with "
+        f"forbidden history, expected 1 (then {second} times the next morning)"
     )
 
 
