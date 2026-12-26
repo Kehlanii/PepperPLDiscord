@@ -23,7 +23,9 @@ REPORT_AGE = datetime.timedelta(days=7)
 # how long a check waits for its deliveries; they go on afterwards
 DELIVERY_WAIT = datetime.timedelta(minutes=2)
 _CURRENCY = re.compile(r"(?:zł|zl|pln)\s*$", re.IGNORECASE)
-_AMOUNT = re.compile(r"[0-9]+(?:[.,][0-9]+)?")
+# three digits after a separator are thousands: "1.299" is not 1 zł
+_THOUSANDS = re.compile(r"[1-9][0-9]{0,2}(?:[.,][0-9]{3})+")
+_AMOUNT = re.compile(r"(?:[0-9]+|[1-9][0-9]{0,2}(?:\s[0-9]{3})+)(?:[.,][0-9]{1,2})?")
 _BAD_PRICE = "❌ Cannot read the price. Example: `p watch:ryzen < 100`"
 _TITLE_CUT = 70
 _DESCRIPTION_CUT = 2000
@@ -301,10 +303,12 @@ class AlertsCog(commands.Cog):
         query, separator, raw = text.partition("<")
         if not separator:
             return query.strip(), None
-        amount = "".join(_CURRENCY.sub("", raw.strip()).split())
-        if _AMOUNT.fullmatch(amount) is None:
+        amount = _CURRENCY.sub("", raw).strip()
+        if _THOUSANDS.fullmatch(amount):
+            amount = re.sub("[.,]", "", amount)
+        elif _AMOUNT.fullmatch(amount) is None:
             raise ValueError(f"unreadable price: {raw!r}")
-        price = float(amount.replace(",", "."))
+        price = float("".join(amount.split()).replace(",", "."))
         if not math.isfinite(price):
             raise ValueError(f"unreadable price: {raw!r}")
         return query.strip(), price

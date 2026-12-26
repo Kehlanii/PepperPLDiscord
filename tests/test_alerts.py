@@ -950,6 +950,11 @@ def replies_to(sim: Sim, text: str) -> list[str]:
         ("99.99zl", 99.99),
         ("100 ZŁ", 100.0),
         ("1 299 PLN", 1299.0),
+        ("1 299,50", 1299.5),
+        ("1.000", 1000.0),
+        ("1.299 zł", 1299.0),
+        ("1,299", 1299.0),
+        ("12.345.678", 12345678.0),
         ("0", 0.0),
     ],
 )
@@ -965,7 +970,8 @@ def test_price_cap_forms_are_read(sim: Sim, written: str, cap: float) -> None:
 
 @pytest.mark.parametrize(
     "written",
-    ["abc", "nan", "inf", "-5", "", "100 eur", "1e3", "1_000", "100 zł zł", "< 100", "1,299.50"],
+    ["abc", "nan", "inf", "-5", "", "100 eur", "1e3", "1_000", "100 zł zł", "< 100", "1,299.50"]
+    + ["1 2", "1.2345", "0.500", "."],
 )
 def test_unreadable_price_cap_is_refused(sim: Sim, written: str) -> None:
     sim.boot("2027-01-12 08:00")
