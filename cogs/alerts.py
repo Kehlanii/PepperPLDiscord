@@ -14,7 +14,7 @@ from utils.config import Config
 from utils.deal import Deal
 from utils.embeds import safe_delete, temperature_icon
 from utils.outbox import PERSON_MAX_AGE, person
-from utils.pricing import price_text
+from utils.pricing import price_label
 from utils.source import SourceUnavailable
 
 logger = logging.getLogger("PepperBot.AlertsCog")
@@ -33,14 +33,6 @@ _PHRASES_CUT = 300
 _FIELD_PHRASE_CUT = 200
 
 
-def _price_label(price: float | None) -> str:
-    if price is None:
-        return "price not given"
-    if price == 0:
-        return "za darmo"
-    return str(price_text(float(price)))
-
-
 def _render(alerts: list[dict[str, Any]], deals: list[Deal]) -> discord.Embed:
     accepted = [judge(alerts, deal).phrases for deal in deals]
     named = [
@@ -55,7 +47,7 @@ def _render(alerts: list[dict[str, Any]], deals: list[Deal]) -> discord.Embed:
         color=Config.COLOR_SUCCESS,
     )
     for i, (deal, phrases) in enumerate(zip(deals, accepted, strict=True), 1):
-        line = f"💰 **{_price_label(deal.price)}**"
+        line = f"💰 **{price_label(deal.price)}**"
         if deal.merchant:
             line += f" | 🏪 {deal.merchant}"
         if deal.temperature is not None:

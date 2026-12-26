@@ -141,3 +141,19 @@ def test_cancelled_transaction_rolls_back_and_releases_the_lock(tmp_path: Path) 
     asyncio.run(scenario())
     rows = alert_rows(path)
     assert rows == [(USER_B, QUERY)], f"committed alerts were {rows}"
+
+
+@pytest.mark.parametrize("words", [None, "ryzen, -laptop"])
+def test_category_config_stores_the_words(tmp_path: Path, words: str | None) -> None:
+    async def scenario() -> None:
+        database = Database(str(tmp_path / "pepperbot.db"))
+        await database.init()
+        try:
+            await database.add_category_config(7, "gry", 1001, "daily", "09:00", words=words)
+            row = await database.get_category_by_slug(7, "gry")
+        finally:
+            await database.close()
+        assert row is not None, "the category was not stored"
+        assert row["words"] == words, f"words were {row['words']!r}, expected {words!r}"
+
+    asyncio.run(scenario())

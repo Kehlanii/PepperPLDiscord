@@ -135,11 +135,12 @@ def test_first_digest_after_the_upgrade(
     offline_sql(
         sim,
         "DROP TABLE digest_runs",
+        "ALTER TABLE category_configs DROP COLUMN words",
         "PRAGMA user_version = 3",
         f"UPDATE category_configs SET last_run = '{last_run}'",  # noqa: S608
     )
     sim.boot(boot_at)
-    require(sim.sql("PRAGMA user_version") == [(4,)], "the database was not upgraded")
+    require(sim.sql("PRAGMA user_version") == [(5,)], "the database was not upgraded")
     sim.run_for(hours=3)
     due = local(expected)
     if due > sim.now:

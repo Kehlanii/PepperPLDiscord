@@ -149,3 +149,8 @@ def test_quotes_and_symbols_around_a_word_do_not_matter(phrase: str) -> None:
 def test_only_a_suffix_of_the_word_is_kept(phrase: str, title: str, expected: bool) -> None:
     got = matches(phrase, title)
     assert got is expected, f"matches({phrase!r}, {title!r}) gave {got}, expected {expected}"
+
+
+def test_rejection_names_the_owner_of_the_cap() -> None:
+    got = rejection(100, None, "Procesor", owner="the digest")
+    assert got == "no price given and the digest has a cap of 100 zł", f"got {got!r}"

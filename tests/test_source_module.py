@@ -1306,3 +1306,29 @@ def test_hot_slash_command_is_answered_when_the_page_crashes(sim: Sim) -> None:
         f"the crash logged {len(errors)} ERROR records, none with a traceback: "
         f"{[record.getMessage()[:100] for record in errors]}"
     )
+
+
+@pytest.mark.parametrize("problem", ["none", "blocked", "broken"])
+def test_first_poll_is_set_after_any_answer_of_the_feed(sim: Sim, problem: str) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    if problem == "blocked":
+        sim.site.fail(403, "/rss")
+
+    async def run(bot: Any) -> tuple[bool, bool, str]:
+        source = type(bot.source)(bot.source.session, bot.db)
+        if problem == "broken":
+            async def ask(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("broken")
+
+            source._ask = ask
+        before = source.first_poll.is_set()
+        error = ""
+        try:
+            await source.new_deals()
+        except Exception as exc:
+            error = type(exc).__name__
+        return before, source.first_poll.is_set(), error
+
+    expected = {"none": "", "blocked": "SourceUnavailable", "broken": "RuntimeError"}
+    assert sim.call(run) == (False, True, expected[problem])

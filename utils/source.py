@@ -252,13 +252,17 @@ class PepperSource:
         self.session = session
         self.db = db
         self.gate = RequestGate()
+        self.first_poll = asyncio.Event()
         self._locks = {key: asyncio.Lock() for key in ("feed", "pages")}
 
     async def new_deals(
         self, max_age: datetime.timedelta = datetime.timedelta(days=1)
     ) -> list[Deal]:
-        await self._ask(_FEED, Config.FEED_URL, parse_feed, self._store_feed)
-        return await self.kept_deals(max_age)
+        try:
+            await self._ask(_FEED, Config.FEED_URL, parse_feed, self._store_feed)
+            return await self.kept_deals(max_age)
+        finally:
+            self.first_poll.set()
 
     async def group(self, slug: str, *, for_digest: bool = False) -> list[Deal]:
         if _GROUP_SLUG.fullmatch(slug) is None:

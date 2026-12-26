@@ -100,16 +100,17 @@ class Database:
         schedule_day: str | None = None, schedule_date: int | None = None,
         name: str | None = None, min_temperature: int = 0,
         max_price: float | None = None,
+        words: str | None = None,
     ) -> int | None:
         try:
             async with self.transaction() as conn:
                 cur = await conn.execute(
                     """INSERT INTO category_configs
                        (guild_id, slug, name, channel_id, schedule_type, schedule_time,
-                        schedule_day, schedule_date, min_temperature, max_price)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        schedule_day, schedule_date, min_temperature, max_price, words)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (guild_id, slug, name, channel_id, schedule_type, schedule_time,
-                     schedule_day, schedule_date, min_temperature, max_price),
+                     schedule_day, schedule_date, min_temperature, max_price, words),
                 )
             return cur.lastrowid
         except aiosqlite.IntegrityError:
