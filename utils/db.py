@@ -1,4 +1,7 @@
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import aiosqlite
@@ -9,9 +12,10 @@ logger = logging.getLogger("PepperBot.Database")
 
 
 class Database:
-    def __init__(self, db_path: str = "pepperbot.db"):
+    def __init__(self, db_path: str = "pepperbot.db") -> None:
         self.db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self._lock = asyncio.Lock()
 
     async def init(self) -> None:
         self._conn = await aiosqlite.connect(self.db_path)
@@ -33,6 +37,25 @@ class Database:
             raise RuntimeError("Database not initialized — call init() first")
         return self._conn
 
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Not re-entrant: await nothing but database work inside."""
+        async with self._lock:
+            conn = self.conn
+            try:
+                yield conn
+            except BaseException:
+                await self._rollback(conn)
+                raise
+            try:
+                await conn.commit()
+            except BaseException:
+                await self._rollback(conn)
+                raise
+
+    async def _rollback(self, conn: aiosqlite.Connection) -> None:
+        with suppress(ValueError):
+            await conn.rollback()
 
     # Sent deals (flight dedup)
 
@@ -43,17 +66,17 @@ class Database:
             return await cur.fetchone() is not None
 
     async def add_sent_deal(self, deal_id: str) -> None:
-        await self.conn.execute(
-            "INSERT OR IGNORE INTO sent_deals (deal_id) VALUES (?)", (deal_id,)
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            await conn.execute(
+                "INSERT OR IGNORE INTO sent_deals (deal_id) VALUES (?)", (deal_id,)
+            )
 
     async def cleanup_old_deals(self, days: int = 30) -> int:
-        cur = await self.conn.execute(
-            "DELETE FROM sent_deals WHERE sent_at < datetime('now', ?)",
-            (f"-{days} days",),
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            cur = await conn.execute(
+                "DELETE FROM sent_deals WHERE sent_at < datetime('now', ?)",
+                (f"-{days} days",),
+            )
         return cur.rowcount
 
     # Alerts
@@ -62,23 +85,23 @@ class Database:
         self, user_id: int, query: str, max_price: float | None = None,
     ) -> bool:
         try:
-            await self.conn.execute(
-                """INSERT INTO alerts (user_id, query, max_price) VALUES (?, ?, ?)
-                   ON CONFLICT(user_id, query) DO UPDATE SET
-                       max_price = excluded.max_price""",
-                (user_id, query, max_price),
-            )
-            await self.conn.commit()
+            async with self.transaction() as conn:
+                await conn.execute(
+                    """INSERT INTO alerts (user_id, query, max_price) VALUES (?, ?, ?)
+                       ON CONFLICT(user_id, query) DO UPDATE SET
+                           max_price = excluded.max_price""",
+                    (user_id, query, max_price),
+                )
             return True
         except Exception as e:
             logger.error("Error adding alert: %s", e)
             return False
 
     async def remove_alert(self, user_id: int, query: str) -> bool:
-        cur = await self.conn.execute(
-            "DELETE FROM alerts WHERE user_id = ? AND query = ?", (user_id, query),
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            cur = await conn.execute(
+                "DELETE FROM alerts WHERE user_id = ? AND query = ?", (user_id, query),
+            )
         return cur.rowcount > 0
 
     async def get_user_alerts(self, user_id: int) -> list[dict[str, Any]]:
@@ -107,11 +130,11 @@ class Database:
     async def mark_deals_seen_batch(self, records: list[tuple]) -> None:
         if not records:
             return
-        await self.conn.executemany(
-            "INSERT OR IGNORE INTO alert_history (alert_id, deal_id) VALUES (?, ?)",
-            records,
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            await conn.executemany(
+                "INSERT OR IGNORE INTO alert_history (alert_id, deal_id) VALUES (?, ?)",
+                records,
+            )
 
     # Category configs
 
@@ -123,15 +146,15 @@ class Database:
         max_price: float | None = None,
     ) -> int | None:
         try:
-            cur = await self.conn.execute(
-                """INSERT INTO category_configs
-                   (guild_id, slug, name, channel_id, schedule_type, schedule_time,
-                    schedule_day, schedule_date, min_temperature, max_price)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (guild_id, slug, name, channel_id, schedule_type, schedule_time,
-                 schedule_day, schedule_date, min_temperature, max_price),
-            )
-            await self.conn.commit()
+            async with self.transaction() as conn:
+                cur = await conn.execute(
+                    """INSERT INTO category_configs
+                       (guild_id, slug, name, channel_id, schedule_type, schedule_time,
+                        schedule_day, schedule_date, min_temperature, max_price)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (guild_id, slug, name, channel_id, schedule_type, schedule_time,
+                     schedule_day, schedule_date, min_temperature, max_price),
+                )
             return cur.lastrowid
         except aiosqlite.IntegrityError:
             logger.warning("Category %s already exists for guild %d", slug, guild_id)
@@ -141,11 +164,11 @@ class Database:
             return None
 
     async def remove_category_config(self, guild_id: int, slug: str) -> bool:
-        cur = await self.conn.execute(
-            "DELETE FROM category_configs WHERE guild_id = ? AND slug = ?",
-            (guild_id, slug),
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            cur = await conn.execute(
+                "DELETE FROM category_configs WHERE guild_id = ? AND slug = ?",
+                (guild_id, slug),
+            )
         return cur.rowcount > 0
 
     async def get_guild_categories(
@@ -173,20 +196,20 @@ class Database:
     async def update_category_status(
         self, guild_id: int, slug: str, status: str,
     ) -> bool:
-        cur = await self.conn.execute(
-            """UPDATE category_configs SET status = ?, updated_at = CURRENT_TIMESTAMP
-               WHERE guild_id = ? AND slug = ?""",
-            (status, guild_id, slug),
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            cur = await conn.execute(
+                """UPDATE category_configs SET status = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE guild_id = ? AND slug = ?""",
+                (status, guild_id, slug),
+            )
         return cur.rowcount > 0
 
     async def update_category_last_run(self, category_id: int) -> None:
-        await self.conn.execute(
-            "UPDATE category_configs SET last_run = CURRENT_TIMESTAMP WHERE id = ?",
-            (category_id,),
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            await conn.execute(
+                "UPDATE category_configs SET last_run = CURRENT_TIMESTAMP WHERE id = ?",
+                (category_id,),
+            )
 
     async def get_active_categories(self) -> list[dict[str, Any]]:
         async with self.conn.execute(
@@ -204,31 +227,31 @@ class Database:
     async def mark_category_deals_sent_batch(self, records: list[tuple]) -> None:
         if not records:
             return
-        await self.conn.executemany(
-            "INSERT OR IGNORE INTO category_sent_deals (category_id, deal_id) VALUES (?, ?)",
-            records,
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            await conn.executemany(
+                "INSERT OR IGNORE INTO category_sent_deals (category_id, deal_id) VALUES (?, ?)",
+                records,
+            )
 
     async def cleanup_category_deals(self, days: int = 30) -> int:
-        cur = await self.conn.execute(
-            "DELETE FROM category_sent_deals WHERE sent_at < datetime('now', ?)",
-            (f"-{days} days",),
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            cur = await conn.execute(
+                "DELETE FROM category_sent_deals WHERE sent_at < datetime('now', ?)",
+                (f"-{days} days",),
+            )
         return cur.rowcount
 
     async def update_category_stats(
         self, category_id: int, deals_found: int, deals_sent: int, errors: int = 0,
     ) -> None:
-        await self.conn.execute(
-            """INSERT INTO category_stats
-                   (category_id, date, deals_found, deals_sent, scrape_errors)
-               VALUES (?, DATE('now'), ?, ?, ?)
-               ON CONFLICT(category_id, date) DO UPDATE SET
-                   deals_found = deals_found + excluded.deals_found,
-                   deals_sent = deals_sent + excluded.deals_sent,
-                   scrape_errors = scrape_errors + excluded.scrape_errors""",
-            (category_id, deals_found, deals_sent, errors),
-        )
-        await self.conn.commit()
+        async with self.transaction() as conn:
+            await conn.execute(
+                """INSERT INTO category_stats
+                       (category_id, date, deals_found, deals_sent, scrape_errors)
+                   VALUES (?, DATE('now'), ?, ?, ?)
+                   ON CONFLICT(category_id, date) DO UPDATE SET
+                       deals_found = deals_found + excluded.deals_found,
+                       deals_sent = deals_sent + excluded.deals_sent,
+                       scrape_errors = scrape_errors + excluded.scrape_errors""",
+                (category_id, deals_found, deals_sent, errors),
+            )

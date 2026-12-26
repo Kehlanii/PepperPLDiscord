@@ -336,15 +336,10 @@ class PepperSource:
                     source.name, len(answer.parsed.skipped), "; ".join(answer.parsed.skipped),
                 )
             row = _next_row(source, old, answer)
-            try:
+            async with self.db.transaction():
                 if answer.state == "ok" and store is not None and answer.parsed is not None:
                     await store(answer.parsed, answer.sent_at, old)
                 await self._write_row(source.key, row)
-                await self.db.conn.commit()
-            except BaseException:
-                if self.db.conn.in_transaction:
-                    await self.db.conn.rollback()
-                raise
             _report(source, old, row, answer)
             if answer.state != "ok":
                 raise SourceUnavailable(
