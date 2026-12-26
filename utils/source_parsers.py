@@ -46,7 +46,10 @@ _XML_STRIP = str.maketrans(
     ),
 )
 _SURROGATES = str.maketrans("", "", "".join(chr(code) for code in range(0xD800, 0xE000)))
-_BOT_CHECK_TAGS = ("html", "head", "body", "title", "meta", "script", "div")
+_BOT_CHECK_TAGS = (
+    "html", "head", "body", "title", "meta", "script", "div",
+    "noscript", "style", "h1", "center",
+)
 _BOT_CHECK_AFTER = (" ", "\t", "\r", "\n", "/", ">")
 
 
@@ -230,20 +233,23 @@ def _read_feed_item(item: ET.Element) -> Deal:
 
 
 def _skip_preamble(text: str) -> str:
-    body = text.lstrip(_XML_SPACE)
+    index = 0
+    length = len(text)
     while True:
-        if body.startswith("<!--"):
+        while index < length and text[index] in _XML_SPACE:
+            index += 1
+        if text.startswith("<!--", index):
             close, label, start = "-->", "comment", 4
-        elif body.startswith("<?xml"):
+        elif text.startswith("<?xml", index):
             close, label, start = "?>", "xml declaration", 5
-        elif body.startswith("<?"):
+        elif text.startswith("<?", index):
             close, label, start = "?>", "processing instruction", 2
         else:
-            return body
-        end = body.find(close, start)
+            return text[index:]
+        end = text.find(close, index + start)
         if end == -1:
             raise Unreadable(f"unfinished {label}")
-        body = body[end + len(close) :].lstrip(_XML_SPACE)
+        index = end + len(close)
 
 
 def _bot_check_tag(head: str) -> bool:

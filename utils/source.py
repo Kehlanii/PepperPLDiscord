@@ -3,6 +3,7 @@ import datetime
 import email.utils
 import logging
 import math
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -29,6 +30,7 @@ _FEED_KEEP = 60.0 * 24 * 3600
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BLOCKED_STATUSES = frozenset({401, 403, 429, 451})
 _DOWN_ESCALATE = 3.0 * 3600
+_GROUP_SLUG = re.compile(r"[a-z0-9-]+")
 
 HEADERS = {
     "User-Agent": Config.USER_AGENT,
@@ -259,6 +261,8 @@ class PepperSource:
         return await self.kept_deals(max_age)
 
     async def group(self, slug: str, *, for_digest: bool = False) -> list[Deal]:
+        if _GROUP_SLUG.fullmatch(slug) is None:
+            raise UnknownGroup(slug)
         parsed = await self._ask(
             _PAGES,
             Config.GROUP_URL_TEMPLATE.format(slug),

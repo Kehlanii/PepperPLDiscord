@@ -1159,3 +1159,150 @@ def test_broken_group_page_logs_a_source_error(sim: Sim, path: str, case: str, w
         f"none from PepperBot.Source names group pages and {word!r}: "
         f"{[(record.name, record.getMessage()[:100]) for record in errors]}"
     )
+
+
+FLIGHT_SLUG = "bilety-lotnicze"
+
+
+def flight_requests(sim: Sim, mark: int) -> list[Any]:
+    return [
+        request
+        for request in sim.site.requests[mark:]
+        if request.path_qs.startswith(f"/grupa/{FLIGHT_SLUG}")
+    ]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("p group:../robots.txt", id="robots"),
+        pytest.param("p group:../search?q=rtx", id="search"),
+        pytest.param("p group:../rss/wszystkie", id="rss"),
+    ],
+)
+def test_bad_group_slug_command_leaves_the_pages_alone(sim: Sim, command: str) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.add(Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:55", groups=(SLUG,)))
+    sim.call(lambda bot: bot.source.group(SLUG))
+    before = pages_status(sim)
+    mark = len(sim.site.requests)
+    sim.say(3, command)
+    asked = sim.site.requests[mark:]
+    assert not asked, (
+        f"{command!r} asked the site: {[(request.path_qs, request.status) for request in asked]}"
+    )
+    after = pages_status(sim)
+    assert after == before, f"{command!r} changed the pages status: {before} -> {after}"
+
+
+def test_flight_digest_retries_after_a_server_error(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
+    sim.boot(f"{DAY} 07:30")
+    deal = Deal(1400001, "Lot do Rzymu", published=f"{DAY} 06:00", groups=(FLIGHT_SLUG,))
+    sim.site.add(deal)
+    sim.site.fail(503, f"/grupa/{FLIGHT_SLUG}")
+    sim.run_until(f"{DAY} 09:02")
+    sim.site.heal()
+    sim.run_until(f"{DAY} 09:20")
+    messages = sim.discord.sent(channel=FLIGHT_CHANNEL)
+    got = sim.discord.delivered(deal, channel=FLIGHT_CHANNEL)
+    assert (len(messages), len(got)) == (1, 1), (
+        f"by 09:20 the flight digest sent {len(messages)} messages and showed deal {deal.id} "
+        f"{len(got)} times, expected 1 and 1"
+    )
+
+
+def test_flight_digest_gives_up_after_three_tries(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
+    sim.boot(f"{DAY} 07:30")
+    sim.site.add(Deal(1400001, "Lot do Rzymu", published=f"{DAY} 06:00", groups=(FLIGHT_SLUG,)))
+    sim.site.fail(503, f"/grupa/{FLIGHT_SLUG}")
+    mark = len(sim.site.requests)
+    sim.run_until(f"{DAY} 10:30")
+    asked = flight_requests(sim, mark)
+    assert len(asked) == 3, (
+        f"the flight digest asked {len(asked)} times with 503 all morning: "
+        f"{[(request.at.strftime('%H:%M'), request.status) for request in asked]}"
+    )
+    waits = [asked[index + 1].at - asked[index].at for index in range(2)]
+    tolerance = datetime.timedelta(seconds=10)
+    five_minutes = datetime.timedelta(minutes=5)
+    wrong = [wait for wait in waits if abs(wait - five_minutes) > tolerance]
+    assert not wrong, f"the three tries were {waits} apart, expected about 5 minutes"
+
+
+def test_flight_digest_does_not_retry_a_refusal(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
+    sim.boot(f"{DAY} 07:30")
+    sim.site.add(Deal(1400001, "Lot do Rzymu", published=f"{DAY} 06:00", groups=(FLIGHT_SLUG,)))
+    sim.site.fail(403, f"/grupa/{FLIGHT_SLUG}")
+    mark = len(sim.site.requests)
+    sim.run_until(f"{DAY} 10:30")
+    asked = flight_requests(sim, mark)
+    assert len(asked) == 1, (
+        f"a refused flight page was asked {len(asked)} times: "
+        f"{[(request.at.strftime('%H:%M'), request.status) for request in asked]}"
+    )
+
+
+def test_manual_flight_call_does_not_retry_a_server_error(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
+    sim.boot(f"{DAY} 07:30")
+    sim.run_until(f"{DAY} 07:31")
+    sim.site.fail(503, f"/grupa/{FLIGHT_SLUG}")
+    mark = len(sim.site.requests)
+    result = sim.call(lambda bot: bot.scraper.get_flight_deals(for_digest=False))
+    asked = flight_requests(sim, mark)
+    assert (result["success"], len(asked)) == (False, 1), (
+        f"a manual flight call returned success {result['success']!r} after {len(asked)} requests"
+    )
+
+
+def test_group_digest_does_not_retry_a_server_error(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(503, "/grupa")
+    mark = len(sim.site.requests)
+    result = sim.call(lambda bot: bot.scraper.get_group_deals(SLUG, for_digest=True))
+    asked = page_requests(sim, mark)
+    assert (result["success"], len(asked)) == (False, 1), (
+        f"a category digest returned success {result['success']!r} after {len(asked)} requests"
+    )
+
+
+def test_flight_digest_warns_about_a_missing_group(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
+    sim.boot(f"{DAY} 07:30")
+    mark = len(sim.logs)
+    sim.run_until(f"{DAY} 10:30")
+    warnings = sim.logged("WARNING", since=mark)
+    naming = [record for record in warnings if FLIGHT_SLUG in record.getMessage()]
+    assert len(naming) == 1, (
+        f"{len(warnings)} WARNING records, {len(naming)} name {FLIGHT_SLUG}: "
+        f"{[record.getMessage()[:100] for record in warnings]}"
+    )
+
+
+def test_hot_slash_command_is_answered_when_the_page_crashes(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+
+    async def boom() -> list[Deal]:
+        raise RuntimeError("front page broke")
+
+    sim.monkeypatch.setattr(sim.bot.source, "front_page", boom)
+    mark = len(sim.discord.messages)
+    errors_before = len(sim.logged("ERROR"))
+    sim.slash(3, "pepperhot")
+    replies = sim.discord.messages[mark:]
+    assert any("front page broke" in message.text for message in replies), (
+        f"the slash command got {len(replies)} messages back and none names the error: "
+        f"{[message.text[:100] for message in replies]}"
+    )
+    errors = sim.logged("ERROR")[errors_before:]
+    traced = [record for record in errors if record.exc_info is not None]
+    assert traced, (
+        f"the crash logged {len(errors)} ERROR records, none with a traceback: "
+        f"{[record.getMessage()[:100] for record in errors]}"
+    )

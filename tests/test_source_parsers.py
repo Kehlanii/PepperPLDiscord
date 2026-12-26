@@ -531,3 +531,27 @@ def test_page_unexpected_thread_error_keeps_the_thread_id(
     parsed = parse_page(deals_page(thread("1400001"), thread("1400002")))
     expected = (1, ["1400002: unreadable item"])
     assert (len(parsed.deals), parsed.skipped) == expected, f"parsed {parsed!r}"
+
+
+def test_feed_preamble_of_a_megabyte_of_comments_is_fast() -> None:
+    prefix = "<!---->" * 150000
+    started = time.monotonic()
+    parsed = parse_feed(prefix + rss(feed_item("1400001")))
+    elapsed = time.monotonic() - started
+    deal = only_deal(parsed)
+    assert deal.thread_id == 1400001, f"deal parsed as {deal!r}"
+    assert elapsed < 0.5, f"parsing a {len(prefix)} character preamble took {elapsed:.2f} s"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<noscript>checking your browser</noscript>",
+        "<style>.cf{}</style>",
+        "<h1>Just a moment...</h1>",
+        "<center>Checking your browser</center>",
+    ],
+)
+def test_feed_leading_bot_check_tag_is_a_bot_check(text: str) -> None:
+    with pytest.raises(BotCheck):
+        parse_feed(text)
