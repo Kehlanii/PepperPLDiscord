@@ -1,4 +1,30 @@
-BEGIN TRANSACTION;
+CREATE TABLE IF NOT EXISTS sent_deals (
+    deal_id TEXT PRIMARY KEY,
+    sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    query TEXT NOT NULL,
+    max_price REAL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, query)
+);
+
+CREATE TABLE IF NOT EXISTS alert_history (
+    alert_id INTEGER,
+    deal_id TEXT,
+    seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(alert_id) REFERENCES alerts(id) ON DELETE CASCADE,
+    PRIMARY KEY(alert_id, deal_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_user_id ON alerts(user_id);
+CREATE INDEX IF NOT EXISTS idx_alerts_query ON alerts(query);
+CREATE INDEX IF NOT EXISTS idx_alert_history_lookup
+    ON alert_history(alert_id, deal_id);
+CREATE INDEX IF NOT EXISTS idx_sent_deals_sent_at ON sent_deals(sent_at);
 
 CREATE TABLE IF NOT EXISTS category_configs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,18 +68,11 @@ CREATE INDEX IF NOT EXISTS idx_category_status ON category_configs(status) WHERE
 CREATE INDEX IF NOT EXISTS idx_category_guild_active ON category_configs(guild_id, status);
 CREATE INDEX IF NOT EXISTS idx_category_slug ON category_configs(guild_id, slug);
 
-CREATE INDEX IF NOT EXISTS idx_category_schedule 
-ON category_configs(status, schedule_type, schedule_time) 
+CREATE INDEX IF NOT EXISTS idx_category_schedule
+ON category_configs(status, schedule_type, schedule_time)
 WHERE status = 'active';
 
 CREATE INDEX IF NOT EXISTS idx_category_sent_lookup ON category_sent_deals(category_id, deal_id);
 CREATE INDEX IF NOT EXISTS idx_category_sent_time ON category_sent_deals(sent_at);
 
-
 CREATE INDEX IF NOT EXISTS idx_category_stats_date ON category_stats(category_id, date);
-
-SELECT COUNT(*) as sent_deals_intact FROM sent_deals;
-SELECT COUNT(*) as alerts_intact FROM alerts;
-SELECT COUNT(*) as alert_history_intact FROM alert_history;
-
-COMMIT;

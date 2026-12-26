@@ -17,7 +17,7 @@ ENV/
 .env
 
 # Runtime data — never track
-*.db
+*.db*
 sent_flights.json
 alerts.json
 

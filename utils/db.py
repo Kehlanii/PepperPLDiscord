@@ -1,8 +1,9 @@
 import logging
-import os
 from typing import Any
 
 import aiosqlite
+
+from .migrations import migrate
 
 logger = logging.getLogger("PepperBot.Database")
 
@@ -17,8 +18,7 @@ class Database:
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL")
         await self._conn.execute("PRAGMA foreign_keys=ON")
-        await self._create_tables()
-        await self._run_migrations()
+        await migrate(self.conn, self.db_path)
         logger.info("Database initialized (WAL mode, persistent connection)")
 
     async def close(self) -> None:
@@ -33,50 +33,6 @@ class Database:
             raise RuntimeError("Database not initialized — call init() first")
         return self._conn
 
-
-    async def _create_tables(self) -> None:
-        await self.conn.executescript("""
-            CREATE TABLE IF NOT EXISTS sent_deals (
-                deal_id TEXT PRIMARY KEY,
-                sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                query TEXT NOT NULL,
-                max_price REAL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(user_id, query)
-            );
-            CREATE TABLE IF NOT EXISTS alert_history (
-                alert_id INTEGER,
-                deal_id TEXT,
-                seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(alert_id) REFERENCES alerts(id) ON DELETE CASCADE,
-                PRIMARY KEY(alert_id, deal_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_alerts_user_id ON alerts(user_id);
-            CREATE INDEX IF NOT EXISTS idx_alerts_query ON alerts(query);
-            CREATE INDEX IF NOT EXISTS idx_alert_history_lookup
-                ON alert_history(alert_id, deal_id);
-            CREATE INDEX IF NOT EXISTS idx_sent_deals_sent_at ON sent_deals(sent_at);
-        """)
-
-    async def _run_migrations(self) -> None:
-        async with self.conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='category_configs'"
-        ) as cur:
-            if await cur.fetchone():
-                return
-
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        path = os.path.join(base_dir, "migrations", "migration_001_category_system.sql")
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"Migration not found: {path}")
-
-        with open(path, encoding="utf-8") as f:
-            await self.conn.executescript(f.read())
-        logger.info("Applied migration: category_system")
 
     # Sent deals (flight dedup)
 

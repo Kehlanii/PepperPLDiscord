@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+import stat
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+import pytest
+
+from utils.db import Database
+from utils.migrations import FOLDER, MIGRATIONS, Migration, migrate
+
+OLD_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sent_deals (
+    deal_id TEXT PRIMARY KEY,
+    sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    query TEXT NOT NULL,
+    max_price REAL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, query)
+);
+
+CREATE TABLE IF NOT EXISTS alert_history (
+    alert_id INTEGER,
+    deal_id TEXT,
+    seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(alert_id) REFERENCES alerts(id) ON DELETE CASCADE,
+    PRIMARY KEY(alert_id, deal_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_user_id ON alerts(user_id);
+CREATE INDEX IF NOT EXISTS idx_alerts_query ON alerts(query);
+CREATE INDEX IF NOT EXISTS idx_alert_history_lookup
+    ON alert_history(alert_id, deal_id);
+CREATE INDEX IF NOT EXISTS idx_sent_deals_sent_at ON sent_deals(sent_at);
+
+CREATE TABLE IF NOT EXISTS category_configs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    slug TEXT NOT NULL,
+    name TEXT,
+    channel_id INTEGER NOT NULL,
+    schedule_type TEXT NOT NULL CHECK(schedule_type IN ('daily', 'weekly', 'biweekly', 'monthly')),
+    schedule_time TEXT NOT NULL,
+    schedule_day TEXT,
+    schedule_date INTEGER,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'disabled')),
+    min_temperature INTEGER DEFAULT 0,
+    max_price REAL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    last_run TIMESTAMP,
+    UNIQUE(guild_id, slug)
+);
+
+CREATE TABLE IF NOT EXISTS category_sent_deals (
+    category_id INTEGER NOT NULL,
+    deal_id TEXT NOT NULL,
+    sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(category_id) REFERENCES category_configs(id) ON DELETE CASCADE,
+    PRIMARY KEY(category_id, deal_id)
+);
+
+CREATE TABLE IF NOT EXISTS category_stats (
+    category_id INTEGER NOT NULL,
+    date DATE NOT NULL,
+    deals_found INTEGER DEFAULT 0,
+    deals_sent INTEGER DEFAULT 0,
+    scrape_errors INTEGER DEFAULT 0,
+    FOREIGN KEY(category_id) REFERENCES category_configs(id) ON DELETE CASCADE,
+    PRIMARY KEY(category_id, date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_category_guild_id ON category_configs(guild_id);
+CREATE INDEX IF NOT EXISTS idx_category_status ON category_configs(status) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_category_guild_active ON category_configs(guild_id, status);
+CREATE INDEX IF NOT EXISTS idx_category_slug ON category_configs(guild_id, slug);
+CREATE INDEX IF NOT EXISTS idx_category_schedule
+ON category_configs(status, schedule_type, schedule_time)
+WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_category_sent_lookup ON category_sent_deals(category_id, deal_id);
+CREATE INDEX IF NOT EXISTS idx_category_sent_time ON category_sent_deals(sent_at);
+CREATE INDEX IF NOT EXISTS idx_category_stats_date ON category_stats(category_id, date);
+"""
+
+OLD_TABLES = (
+    "sent_deals",
+    "alerts",
+    "alert_history",
+    "category_configs",
+    "category_sent_deals",
+    "category_stats",
+)
+
+ALL_TABLES = {
+    *OLD_TABLES,
+    "feed_deals",
+    "source_state",
+}
+
+
+async def run_migrations(
+    path: Path,
+    migrations: Sequence[Migration] = MIGRATIONS,
+    folder: Path = FOLDER,
+) -> None:
+    conn = await aiosqlite.connect(str(path))
+    try:
+        await migrate(conn, str(path), migrations, folder)
+    finally:
+        await conn.close()
+
+
+def boot_database(path: Path) -> None:
+    async def run() -> None:
+        database = Database(str(path))
+        await database.init()
+        await database.close()
+
+    asyncio.run(run())
+
+
+def make_old_database(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(OLD_SCHEMA)
+        conn.execute("CREATE INDEX idx_extra_legacy ON alerts(max_price)")
+        conn.execute("INSERT INTO sent_deals (deal_id) VALUES ('deal-1')")
+        conn.execute(
+            "INSERT INTO alerts (id, user_id, query, max_price) VALUES (1, 42, 'laptop', 999.0)"
+        )
+        conn.execute("INSERT INTO alert_history (alert_id, deal_id) VALUES (1, 'deal-1')")
+        conn.execute(
+            "INSERT INTO category_configs"
+            " (id, guild_id, slug, channel_id, schedule_type, schedule_time)"
+            " VALUES (1, 7, 'gry', 1001, 'daily', '09:00')"
+        )
+        conn.execute("INSERT INTO category_sent_deals (category_id, deal_id) VALUES (1, 'deal-2')")
+        conn.execute(
+            "INSERT INTO category_stats (category_id, date, deals_found, deals_sent)"
+            " VALUES (1, '2027-01-01', 5, 2)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def user_version(path: Path) -> int:
+    conn = sqlite3.connect(path)
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def table_names(path: Path) -> set[str]:
+    conn = sqlite3.connect(path)
+    try:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        return {row[0] for row in rows}
+    finally:
+        conn.close()
+
+
+def rows_by_table(path: Path, tables: Sequence[str]) -> dict[str, list[tuple[Any, ...]]]:
+    conn = sqlite3.connect(path)
+    try:
+        return {
+            table: sorted(
+                conn.execute(f"SELECT * FROM {table}").fetchall(), key=repr  # noqa: S608
+            )
+            for table in tables
+        }
+    finally:
+        conn.close()
+
+
+def schema_rows(path: Path) -> list[tuple[Any, ...]]:
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def table_columns(path: Path) -> dict[str, list[tuple[Any, ...]]]:
+    conn = sqlite3.connect(path)
+    try:
+        rows = conn.execute(
+            'SELECT m.name, p.cid, p.name, p.type, p."notnull", p.dflt_value, p.pk'
+            " FROM sqlite_master AS m"
+            " JOIN pragma_table_info(m.name) AS p"
+            " WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'"
+            " ORDER BY m.name, p.cid"
+        ).fetchall()
+    finally:
+        conn.close()
+    grouped: dict[str, list[tuple[Any, ...]]] = {}
+    for row in rows:
+        grouped.setdefault(row[0], []).append(tuple(row[1:]))
+    return grouped
+
+
+def index_names(path: Path) -> set[str]:
+    conn = sqlite3.connect(path)
+    try:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        return {row[0] for row in rows}
+    finally:
+        conn.close()
+
+
+def backups(path: Path) -> list[Path]:
+    return sorted(path.parent.glob(f"{path.stem}.before-v*{path.suffix}"))
+
+
+def write_migration(folder: Path, name: str, sql: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(sql, "utf-8")
+
+
+def test_new_database_reaches_version_two_and_stays_put(tmp_path: Path) -> None:
+    path = tmp_path / "pepperbot.db"
+    boot_database(path)
+    tables = table_names(path)
+    assert tables == ALL_TABLES, f"tables were {sorted(tables)}"
+    assert user_version(path) == 2, f"user_version was {user_version(path)}"
+    before = schema_rows(path)
+    asyncio.run(run_migrations(path))
+    assert user_version(path) == 2, f"user_version was {user_version(path)} after a second run"
+    assert schema_rows(path) == before, "schema changed on the second run"
+
+
+def test_old_database_keeps_rows_and_unknown_index(tmp_path: Path) -> None:
+    path = tmp_path / "pepperbot.db"
+    make_old_database(path)
+    old_rows = rows_by_table(path, OLD_TABLES)
+    assert user_version(path) == 0, f"old database had version {user_version(path)}"
+    boot_database(path)
+    assert user_version(path) == 2, f"user_version was {user_version(path)}"
+    remaining = rows_by_table(path, OLD_TABLES)
+    assert remaining == old_rows, f"rows changed from {old_rows} to {remaining}"
+    assert "idx_extra_legacy" in index_names(path), "the extra index was dropped"
+
+
+def test_new_and_migrated_databases_have_the_same_columns(tmp_path: Path) -> None:
+    fresh = tmp_path / "fresh.db"
+    boot_database(fresh)
+    old = tmp_path / "old.db"
+    make_old_database(old)
+    boot_database(old)
+    fresh_columns = table_columns(fresh)
+    old_columns = table_columns(old)
+    assert fresh_columns == old_columns, (
+        f"fresh columns {fresh_columns} differ from migrated {old_columns}"
+    )
+
+
+def test_failing_migration_leaves_nothing_behind(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(folder, "001_first.sql", "CREATE TABLE first_step (id INTEGER PRIMARY KEY);\n")
+    write_migration(
+        folder,
+        "002_broken.sql",
+        "CREATE TABLE second_step (id INTEGER PRIMARY KEY);\nCREATE TABLE broken (;\n",
+    )
+    migrations = (Migration(1, "001_first.sql"), Migration(2, "002_broken.sql"))
+
+    async def scenario() -> None:
+        path = tmp_path / "pepperbot.db"
+        conn = await aiosqlite.connect(str(path))
+        try:
+            with pytest.raises(sqlite3.Error):
+                await migrate(conn, str(path), migrations, folder)
+            async with conn.execute("PRAGMA user_version") as cur:
+                row = await cur.fetchone()
+            version = int(row[0]) if row else -1
+            async with conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ) as cur:
+                tables = {r[0] for r in await cur.fetchall()}
+        finally:
+            await conn.close()
+        assert version == 1, f"user_version was {version}"
+        assert tables == {"first_step"}, f"tables were {sorted(tables)}"
+
+    asyncio.run(scenario())
+
+
+def test_rewrite_backs_up_the_database_first(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(
+        folder,
+        "001_notes.sql",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);\n",
+    )
+    write_migration(folder, "002_rewrite.sql", "DELETE FROM notes;\n")
+    migrations = (
+        Migration(1, "001_notes.sql"),
+        Migration(2, "002_rewrite.sql", rewrites_data=True),
+    )
+    path = tmp_path / "pepperbot.db"
+    asyncio.run(run_migrations(path, migrations[:1], folder))
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("INSERT INTO notes (id, body) VALUES (1, 'old')")
+        conn.commit()
+    finally:
+        conn.close()
+    assert user_version(path) == 1, f"setup version was {user_version(path)}"
+
+    asyncio.run(run_migrations(path, migrations, folder))
+
+    backup = tmp_path / "pepperbot.before-v2.db"
+    assert backup.exists(), f"backup missing, files are {list(tmp_path.iterdir())}"
+    assert user_version(backup) == 1, f"backup version was {user_version(backup)}"
+    backup_rows = rows_by_table(backup, ("notes",))["notes"]
+    assert backup_rows == [(1, "old")], f"backup rows were {backup_rows}"
+    mode = stat.S_IMODE(backup.stat().st_mode)
+    assert mode == 0o600, f"backup mode was {oct(mode)}"
+    assert user_version(path) == 2, f"migrated version was {user_version(path)}"
+    assert rows_by_table(path, ("notes",))["notes"] == [], "rewrite did not run"
+
+
+def test_new_database_gets_no_backup(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(folder, "001_notes.sql", "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n")
+    write_migration(folder, "002_rewrite.sql", "DELETE FROM notes;\n")
+    migrations = (
+        Migration(1, "001_notes.sql"),
+        Migration(2, "002_rewrite.sql", rewrites_data=True),
+    )
+    path = tmp_path / "pepperbot.db"
+    asyncio.run(run_migrations(path, migrations, folder))
+    found = backups(path)
+    assert found == [], f"unexpected backups {found}"
+    assert user_version(path) == 2, f"user_version was {user_version(path)}"
+
+
+def test_migration_without_rewrite_flag_gets_no_backup(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(folder, "001_notes.sql", "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n")
+    write_migration(folder, "002_more.sql", "CREATE TABLE more (id INTEGER PRIMARY KEY);\n")
+    migrations = (Migration(1, "001_notes.sql"), Migration(2, "002_more.sql"))
+    path = tmp_path / "pepperbot.db"
+    asyncio.run(run_migrations(path, migrations, folder))
+    found = backups(path)
+    assert found == [], f"unexpected backups {found}"
+    assert user_version(path) == 2, f"user_version was {user_version(path)}"
+
+
+def test_second_run_with_nothing_pending_writes_no_backup(tmp_path: Path) -> None:
+    folder = tmp_path / "migrations"
+    write_migration(folder, "001_notes.sql", "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n")
+    write_migration(folder, "002_rewrite.sql", "DELETE FROM notes;\n")
+    migrations = (
+        Migration(1, "001_notes.sql"),
+        Migration(2, "002_rewrite.sql", rewrites_data=True),
+    )
+    path = tmp_path / "pepperbot.db"
+    asyncio.run(run_migrations(path, migrations[:1], folder))
+    asyncio.run(run_migrations(path, migrations, folder))
+    found = backups(path)
+    assert len(found) == 1, f"expected one backup, found {found}"
+    before = found[0].read_bytes()
+    asyncio.run(run_migrations(path, migrations, folder))
+    after = backups(path)
+    assert after == found, f"backups changed from {found} to {after}"
+    assert after[0].read_bytes() == before, "backup contents changed on a second run"
+
+
+def test_newer_database_is_left_alone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "pepperbot.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA user_version = 99")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with caplog.at_level(logging.WARNING, logger="PepperBot.Migrations"):
+        asyncio.run(run_migrations(path))
+
+    assert user_version(path) == 99, f"user_version was {user_version(path)}"
+    tables = table_names(path)
+    assert tables == set(), f"tables were created: {sorted(tables)}"
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1, f"warnings were {[w.getMessage() for w in warnings]}"
+    assert "newer" in warnings[0].getMessage(), f"warning said {warnings[0].getMessage()}"
