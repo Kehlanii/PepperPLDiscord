@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import discord
 import pytest
 from support.clock import WARSAW, real_connect
 from support.pepper import Deal
@@ -469,6 +470,56 @@ def test_fly_command_asks_a_down_flight_page_once_and_answers(sim: Sim) -> None:
     assert len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}"
     assert "🤷 Brak okazji lotniczych." in answer, f"the bot answered {answer!r}"
     assert "❌ Błąd: Group pages down since" in answer, f"the bot answered {answer!r}"
+
+
+class _AdminAuthor(discord.Member):
+    def __init__(self) -> None:
+        pass
+
+    @property
+    def guild_permissions(self) -> discord.Permissions:
+        return discord.Permissions(administrator=True)
+
+
+class _ForeignGuild:
+    def __init__(self, guild_id: int) -> None:
+        self.id = guild_id
+
+
+class _ForeignMessage:
+    def __init__(self, guild_id: int) -> None:
+        self.guild = _ForeignGuild(guild_id)
+        self.author = _AdminAuthor()
+        self.replies: list[tuple[str, float | None]] = []
+        self.deleted = False
+
+    async def reply(self, content: str, *, delete_after: float | None = None) -> None:
+        self.replies.append((content, delete_after))
+
+    async def delete(self) -> None:
+        self.deleted = True
+
+
+def test_fly_from_another_guild_posts_nothing(sim: Sim) -> None:
+    boot(sim, f"{DAY} 10:00")
+    target = flight()
+    sim.site.add(target)
+    message = _ForeignMessage(guild_id=999)
+    requests_before = len(sim.site.requests)
+    sim.call(lambda bot: bot.get_cog("FlightsCog").handle_fly(message))
+    assert message.replies == [
+        ("⚡ Triggering flight deals...", 5),
+        ("⚠️ Nie znaleziono kanału lotniczego.", 15),
+    ], f"the person got {message.replies}"
+    assert len(sim.site.requests) == requests_before, (
+        "the site was asked: "
+        f"{[(r.path_qs, r.status) for r in sim.site.requests[requests_before:]]}"
+    )
+    assert not sim.discord.sent(channel=FLIGHT_CHANNEL), "a flight report was posted"
+    assert message.deleted, "the command message was not deleted"
+    answer = ask(sim, "text")
+    assert "Nie znaleziono kanału" not in answer, f"the admin got {answer!r}"
+    assert counts(sim, target) == [1], f"digests left at {times(sim)}"
 
 
 def test_config_import_reads_no_env_file(tmp_path: Path) -> None:

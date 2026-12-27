@@ -108,12 +108,12 @@ class DealPaginator(discord.ui.View):
         return True
 
     async def _on_prev(self, interaction: discord.Interaction) -> None:
-        self.page -= 1
+        self.page = max(0, min(self.page - 1, self.total - 1))
         self._rebuild()
         await interaction.response.edit_message(embed=self._embed(), view=self)
 
     async def _on_next(self, interaction: discord.Interaction) -> None:
-        self.page += 1
+        self.page = max(0, min(self.page + 1, self.total - 1))
         self._rebuild()
         await interaction.response.edit_message(embed=self._embed(), view=self)
 

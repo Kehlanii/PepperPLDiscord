@@ -98,8 +98,7 @@ class Database:
         self, guild_id: int, slug: str, channel_id: int,
         schedule_type: str, schedule_time: str,
         schedule_day: str | None = None, schedule_date: int | None = None,
-        name: str | None = None, min_temperature: int = 0,
-        max_price: float | None = None,
+        min_temperature: int = 0, max_price: float | None = None,
         words: str | None = None,
     ) -> int | None:
         try:
@@ -108,8 +107,8 @@ class Database:
                     """INSERT INTO category_configs
                        (guild_id, slug, name, channel_id, schedule_type, schedule_time,
                         schedule_day, schedule_date, min_temperature, max_price, words)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (guild_id, slug, name, channel_id, schedule_type, schedule_time,
+                       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (guild_id, slug, channel_id, schedule_type, schedule_time,
                      schedule_day, schedule_date, min_temperature, max_price, words),
                 )
             return cur.lastrowid
@@ -128,16 +127,10 @@ class Database:
             )
         return cur.rowcount > 0
 
-    async def get_guild_categories(
-        self, guild_id: int, status: str | None = None,
-    ) -> list[dict[str, Any]]:
-        if status:
-            sql = "SELECT * FROM category_configs WHERE guild_id = ? AND status = ?"
-            params: tuple = (guild_id, status)
-        else:
-            sql = "SELECT * FROM category_configs WHERE guild_id = ?"
-            params = (guild_id,)
-        async with self.conn.execute(sql, params) as cur:
+    async def get_guild_categories(self, guild_id: int) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT * FROM category_configs WHERE guild_id = ?", (guild_id,)
+        ) as cur:
             return [dict(row) for row in await cur.fetchall()]
 
     async def get_category_by_slug(

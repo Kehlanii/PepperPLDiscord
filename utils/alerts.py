@@ -5,6 +5,7 @@ from typing import Any
 
 from .db import Database
 from .deal import Deal
+from .embeds import cut
 from .phrases import matches, phrase_problem, rejection
 
 logger = logging.getLogger("PepperBot.Alerts")
@@ -88,7 +89,9 @@ class AlertsManager:
         removed = await self.db.remove_alert(user_id, query)
         if removed:
             return True, f"🗑️ Stopped watching: **{query}**"
-        return False, f"⚠️ Alert **{query}** not found.\nUse `p alerts` to see your list."
+        return False, (
+            f"⚠️ Alert **{cut(query, 100)}** not found.\nUse `p alerts` to see your list."
+        )
 
     async def get_alerts(self, user_id: int) -> list[dict[str, Any]]:
         return await self.db.get_user_alerts(user_id)
