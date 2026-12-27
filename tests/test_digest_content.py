@@ -188,12 +188,12 @@ def test_embed_keeps_the_limits_of_discord() -> None:
     [
         (
             "blocked",
-            "⚠️ Group pages blocked since 2027-01-12 09:00: these deals come from the news "
+            "⚠️ Group pages blocked since 2027-01-12 09:00: new deals come from the news "
             "feed, without temperature.",
         ),
         (
             "unreadable",
-            "⚠️ Group pages blocked since 2027-01-12 09:00: these deals come from the news "
+            "⚠️ Group pages blocked since 2027-01-12 09:00: new deals come from the news "
             "feed, without temperature.",
         ),
         (
@@ -229,6 +229,6 @@ def test_nothing_embed_names_the_outage_and_the_way_out() -> None:
     assert embed.title == "📂 lampy"
     assert embed.description == (
         "⚠️ Group pages blocked since 2027-01-12 09:00: this digest reads only the group page, "
-        "so it has nothing to show. Remove it and add it again with `words:` to fill it from "
-        "the news feed."
+        "so it has nothing to show. Give it words to fill it from the news feed: "
+        "`p cat words:lampy a, b`."
     )

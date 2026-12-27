@@ -161,6 +161,15 @@ class Database:
             )
         return cur.rowcount > 0
 
+    async def update_category_words(self, guild_id: int, slug: str, words: str) -> bool:
+        async with self.transaction() as conn:
+            cur = await conn.execute(
+                """UPDATE category_configs SET words = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE guild_id = ? AND slug = ?""",
+                (words, guild_id, slug),
+            )
+        return cur.rowcount > 0
+
     async def update_category_last_run(self, category_id: int) -> None:
         async with self.transaction() as conn:
             await conn.execute(

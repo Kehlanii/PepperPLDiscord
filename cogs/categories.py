@@ -145,6 +145,18 @@ class CategoriesCog(commands.Cog):
             await self.bot.digests.resumed(category["id"])
         return await self.bot.db.update_category_status(guild_id, slug, status)
 
+    async def _set_words(self, guild_id: int, slug: str, words: str) -> str:
+        try:
+            words = DigestWords.parse(words).text
+        except ValueError as exc:
+            return f"❌ {exc}"
+        category = await self.bot.db.get_category_by_slug(guild_id, slug)
+        if category:
+            await self.bot.digests.words_given(category["id"])
+        if not await self.bot.db.update_category_words(guild_id, slug, words):
+            return f"⚠️ **{slug}** not found."
+        return f"✅ Words of **{slug}**:\n🔎 {catmgr.words_text(slug, words)}"
+
     async def _remove(self, guild_id: int, slug: str) -> bool:
         category = await self.bot.db.get_category_by_slug(guild_id, slug)
         removed = await self.bot.db.remove_category_config(guild_id, slug)
@@ -200,6 +212,8 @@ class CategoriesCog(commands.Cog):
                 await self._text_add(message, sub[4:])
             elif sub.startswith("rm:"):
                 await self._text_remove(message, sub[3:])
+            elif sub.startswith("words:"):
+                await self._text_words(message, sub[6:])
             elif sub.startswith("pause:"):
                 await self._text_status(message, sub[6:], "paused")
             elif sub.startswith("resume:"):
@@ -208,7 +222,7 @@ class CategoriesCog(commands.Cog):
                 await self._text_trigger(message, sub[4:])
             else:
                 await message.reply(
-                    "❌ Usage: `p cat [list|add:|rm:|pause:|resume:|run:]`",
+                    "❌ Usage: `p cat [list|add:|rm:|words:|pause:|resume:|run:]`",
                     delete_after=10,
                 )
         except Exception as e:
@@ -310,6 +324,17 @@ class CategoriesCog(commands.Cog):
             else f"⚠️ **{slug}** not found."
         )
         await message.reply(msg, delete_after=10)
+        await safe_delete(message)
+
+    async def _text_words(self, message: discord.Message, args: str) -> None:
+        slug, *rest = args.split(maxsplit=1) or [""]
+        if not slug:
+            await message.reply("❌ `p cat words:slug a, b, -c`", delete_after=15)
+            return
+        text = await self._set_words(
+            message.guild.id, slug.lower(), rest[0] if rest else ""
+        )
+        await message.reply(text, delete_after=30)
         await safe_delete(message)
 
     async def _text_status(
@@ -441,6 +466,22 @@ class CategoriesCog(commands.Cog):
         if created.warning:
             embed.add_field(name="Not checked", value=created.warning, inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @category_group.command(
+        name="words", description="Change the words of a category",
+    )
+    @app_commands.describe(
+        slug="Category slug",
+        words="Words to look for in the news feed, comma-separated, -word excludes",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    async def category_words(
+        self, interaction: discord.Interaction, slug: str, words: str,
+    ) -> None:
+        text = await self._set_words(
+            interaction.guild_id, slug.lower().strip(), words,
+        )
+        await interaction.response.send_message(text, ephemeral=True)
 
     @category_group.command(name="remove", description="Remove a category")
     @app_commands.describe(slug="Category slug to remove")

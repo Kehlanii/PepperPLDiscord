@@ -484,3 +484,61 @@ def test_progress_lives_as_long_as_the_run(tmp_path: Path, ending: str) -> None:
         assert await progress(timetable) is None
 
     with_timetable(tmp_path, scenario)
+
+
+async def covered(timetable: Timetable) -> datetime.datetime | None:
+    async with timetable.db.conn.execute(
+        "SELECT covered FROM digest_runs WHERE digest = ?", (NAME,)
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None or row[0] is None:
+        return None
+    return datetime.datetime.fromtimestamp(row[0], tz=datetime.timezone.utc)
+
+
+@pytest.mark.parametrize("ending", ["done", "plan", "resume", "changed"])
+def test_covered_outlives_the_run(tmp_path: Path, ending: str) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+    changed = Entry(NAME, schedule("daily 10:00"))
+    now = "2027-01-13 09:30"
+
+    async def scenario(timetable: Timetable) -> None:
+        assert await timetable.due([entry], at("2027-01-12 08:00")) == []
+        assert await covered(timetable) is None
+        run = await one_due(timetable, entry, now)
+        await timetable.save_progress(run, "half")
+        assert await covered(timetable) is None
+        await timetable.save_progress(run, "half", covered=True)
+        assert (await one_due(timetable, entry, now)).covered == run.planned
+        await timetable.save_progress(run, "more")
+        if ending == "done":
+            await timetable.done(run)
+        elif ending == "plan":
+            await timetable.plan(entry, at(now))
+        elif ending == "resume":
+            await timetable.resume(entry, at(now))
+        else:
+            await timetable.due([changed], at(now))
+        assert await covered(timetable) == run.planned
+        await timetable.forget(NAME)
+        assert await covered(timetable) is None
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_covered_is_set_by_a_plan_and_raised_only_when_known(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+    early, late = at("2027-01-11 08:00"), at("2027-01-12 08:00")
+
+    async def scenario(timetable: Timetable) -> None:
+        # a tick may plan a new digest first
+        await timetable.due([entry], late)
+        assert not await timetable.raise_covered(NAME, late)
+        assert await covered(timetable) is None
+        await timetable.plan(entry, late, covered=early)
+        assert await covered(timetable) == early
+        assert await timetable.raise_covered(NAME, late)
+        assert not await timetable.raise_covered(NAME, early)
+        assert await covered(timetable) == late
+
+    with_timetable(tmp_path, scenario)

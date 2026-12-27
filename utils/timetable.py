@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import calendar
 import datetime
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from typing import Literal, cast, get_args
+from typing import Any, Literal, cast, get_args
 
 from .config import Config
 from .db import Database
+
+logger = logging.getLogger("PepperBot.Timetable")
 
 Kind = Literal["daily", "weekly", "biweekly", "monthly"]
 
@@ -143,13 +146,32 @@ class Run:
     planned: datetime.datetime
     first: datetime.datetime  # the oldest run that is not done
     progress: str | None = None
+    covered: datetime.datetime | None = None
+
+
+@dataclass(frozen=True)
+class _Row:
+    schedule: str
+    next_run: datetime.datetime
+    progress: str | None
+    # planned time of the last run that was offered everything the feed had
+    covered: datetime.datetime | None
+
+
+def _moment(value: Any) -> datetime.datetime:
+    stamp = float(value)
+    if not stamp >= 0:
+        raise ValueError(f"{value!r} is out of range")
+    return datetime.datetime.fromtimestamp(stamp, tz=_UTC)
 
 
 class Timetable:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    async def plan(self, entry: Entry, now: datetime.datetime) -> None:
+    async def plan(
+        self, entry: Entry, now: datetime.datetime, *, covered: datetime.datetime | None = None
+    ) -> None:
         schedule = entry.schedule
         last = None if entry.last_run is None else entry.last_run.astimezone(_UTC)
         if last is not None and schedule.kind == "biweekly" and schedule.anchor is None:
@@ -159,7 +181,7 @@ class Timetable:
         planned = next_run(schedule, now)
         if last is not None and last >= planned - _EARLY:
             planned = next_run(schedule, planned)
-        await self._store(entry.name, schedule.text, planned)
+        await self._store(entry.name, schedule.text, planned, covered)
 
     async def due(self, entries: Iterable[Entry], now: datetime.datetime) -> list[Run]:
         now = now.astimezone(_UTC)
@@ -167,15 +189,17 @@ class Timetable:
         runs: list[Run] = []
         for entry in entries:
             row = stored.get(entry.name)
-            if row is None or row[0] != entry.schedule.text:
+            if row is None or row.schedule != entry.schedule.text:
                 await self.plan(entry, now)
                 continue
-            first = row[1]
+            first = row.next_run
             if first > now:
                 continue
             planned = _latest_run(_anchored(entry.schedule, first), now)
             schedule = _anchored(entry.schedule, planned)
-            runs.append(Run(entry.name, schedule, planned, first, row[2]))
+            runs.append(
+                Run(entry.name, schedule, planned, first, row.progress, row.covered)
+            )
         return runs
 
     async def done(self, run: Run) -> None:
@@ -187,47 +211,90 @@ class Timetable:
                 (planned.timestamp(), run.name, run.schedule.text),
             )
 
-    async def save_progress(self, run: Run, text: str) -> None:
+    async def save_progress(self, run: Run, text: str, *, covered: bool = False) -> None:
         async with self.db.transaction() as conn:
             await conn.execute(
-                "UPDATE digest_runs SET progress = ? WHERE digest = ? AND schedule = ?",
-                (text, run.name, run.schedule.text),
+                "UPDATE digest_runs SET progress = ?, covered = COALESCE(?, covered) "
+                "WHERE digest = ? AND schedule = ?",
+                (
+                    text,
+                    run.planned.timestamp() if covered else None,
+                    run.name,
+                    run.schedule.text,
+                ),
             )
 
     async def resume(self, entry: Entry, now: datetime.datetime) -> None:
         now = now.astimezone(_UTC)
         row = (await self._rows()).get(entry.name)
-        if row is None or row[0] != entry.schedule.text:
+        if row is None or row.schedule != entry.schedule.text:
             await self.plan(entry, now)
             return
-        if row[1] > now:
+        if row.next_run > now:
             return
-        planned = next_run(_anchored(entry.schedule, row[1]), now)
+        planned = next_run(_anchored(entry.schedule, row.next_run), now)
         await self._store(entry.name, entry.schedule.text, planned)
+
+    async def set_covered(self, name: str, covered: datetime.datetime) -> None:
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE digest_runs SET covered = ? WHERE digest = ?",
+                (covered.timestamp(), name),
+            )
+
+    async def raise_covered(self, name: str, least: datetime.datetime) -> bool:
+        """Whether a known value was moved forward."""
+        async with self.db.transaction() as conn:
+            cur = await conn.execute(
+                "UPDATE digest_runs SET covered = ? WHERE digest = ? AND covered < ?",
+                (least.timestamp(), name, least.timestamp()),
+            )
+        return cur.rowcount > 0
 
     async def forget(self, name: str) -> None:
         async with self.db.transaction() as conn:
             await conn.execute("DELETE FROM digest_runs WHERE digest = ?", (name,))
 
-    async def _rows(self) -> dict[str, tuple[str, datetime.datetime, str | None]]:
+    async def _rows(self) -> dict[str, _Row]:
         async with self.db.conn.execute(
-            "SELECT digest, schedule, next_run, progress FROM digest_runs"
+            "SELECT digest, schedule, next_run, progress, covered FROM digest_runs"
         ) as cur:
             rows = await cur.fetchall()
-        return {
-            str(row["digest"]): (
-                str(row["schedule"]),
-                datetime.datetime.fromtimestamp(float(row["next_run"]), tz=_UTC),
-                row["progress"],
-            )
-            for row in rows
-        }
+        found: dict[str, _Row] = {}
+        for row in rows:
+            name, covered = str(row["digest"]), row["covered"]
+            try:
+                found[name] = _Row(
+                    str(row["schedule"]),
+                    _moment(row["next_run"]),
+                    row["progress"],
+                    None if covered is None else _moment(covered),
+                )
+            except (TypeError, ValueError, OverflowError, OSError) as exc:
+                logger.error("%s: unreadable planned run dropped: %s", name, exc)
+                await self._drop(name, row["next_run"], covered)
+        return found
 
-    async def _store(self, name: str, schedule: str, planned: datetime.datetime) -> None:
+    async def _drop(self, name: str, planned: Any, covered: Any) -> None:
+        # only the row that was read: it may have been planned again since
         async with self.db.transaction() as conn:
             await conn.execute(
-                "INSERT INTO digest_runs (digest, schedule, next_run) VALUES (?, ?, ?) "
-                "ON CONFLICT(digest) DO UPDATE SET "
-                "schedule = excluded.schedule, next_run = excluded.next_run, progress = NULL",
-                (name, schedule, planned.timestamp()),
+                "DELETE FROM digest_runs WHERE digest = ? AND next_run IS ? AND covered IS ?",
+                (name, planned, covered),
+            )
+
+    async def _store(
+        self,
+        name: str,
+        schedule: str,
+        planned: datetime.datetime,
+        covered: datetime.datetime | None = None,
+    ) -> None:
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO digest_runs (digest, schedule, next_run, covered) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(digest) DO UPDATE SET "
+                "schedule = excluded.schedule, next_run = excluded.next_run, progress = NULL, "
+                "covered = COALESCE(excluded.covered, covered)",
+                (name, schedule, planned.timestamp(), covered and covered.timestamp()),
             )

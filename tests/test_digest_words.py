@@ -7,6 +7,7 @@ import logging
 import re
 from typing import Any
 
+import discord
 import pytest
 from discord.ext import commands
 from support.clock import WARSAW, local, real_connect
@@ -65,6 +66,14 @@ def page_requests(sim: Sim, since: str, slug: str = SLUG) -> list[datetime.datet
         request.at
         for request in sim.site.requests
         if request.path_qs == f"/grupa/{slug}" and request.at >= local(since)
+    ]
+
+
+def group_requests(sim: Sim, since: str) -> list[datetime.datetime]:
+    return [
+        request.at
+        for request in sim.site.requests
+        if request.path_qs.startswith("/grupa/") and request.at >= local(since)
     ]
 
 
@@ -265,21 +274,133 @@ def test_digest_without_words_says_once_that_the_pages_are_blocked(sim: Sim, fau
     assert next_run(sim) == "2027-01-14 09:00"
 
 
-def test_refused_announcement_comes_later_once(sim: Sim) -> None:
+def fail_sends(sim: Sim, failure: Exception, *, times: int = 100) -> list[datetime.datetime]:
+    """The first sends fail for the bot; all but the rate limited ones arrive."""
+    original = sim.discord.dispatch
+    failed: list[datetime.datetime] = []
+
+    async def dispatch(method: str, url: Any, body: Any) -> tuple[int, Any]:
+        sends = method == "POST" and url.path.endswith(f"/{CHANNEL}/messages")
+        if sends and isinstance(failure, discord.RateLimited) and len(failed) < times:
+            failed.append(sim.now)
+            raise failure
+        answer: tuple[int, Any] = await original(method, url, body)
+        if sends and len(failed) < times:
+            failed.append(sim.now)
+            raise failure
+        return answer
+
+    sim.monkeypatch.setattr(sim.discord, "dispatch", dispatch)
+    return failed
+
+
+@pytest.mark.parametrize("fault", ["forbidden", "rate_limit", "channel_not_read"])
+def test_refused_announcement_comes_later_once(sim: Sim, fault: str) -> None:
     boot(sim, slug=MONITORS)
     add_schedule(sim, f"{MONITORS} daily 09:00 <#{CHANNEL}>")
     sim.site.fail(403, "/grupa")
-    sim.run_until(f"{DAY} 08:55")
-    sim.discord.fail("send", 500, channel=CHANNEL)
+    if fault == "channel_not_read":
+        sim.kill()
+        sim.discord.guild_available = False
+        sim.discord.fail("fetch_channel", 500)
+        sim.boot(f"{DAY} 08:50")
+        reason = "HTTP 500"
+    elif fault == "rate_limit":
+        fail_sends(sim, discord.RateLimited(1800), times=1)
+        reason = "RateLimited"
+    else:
+        sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+        reason = "HTTP 403"
     sim.run_until(f"{DAY} 09:10")
-    require("send" in sim.discord.fault_hits, "the planned send fault was never hit")
     [(progress,)] = sim.sql("SELECT progress FROM digest_runs")
-    assert json.loads(progress)["reason"].startswith("announcement failed: HTTP 500")
+    assert json.loads(progress)["reason"].startswith(f"announcement failed: {reason}")
+    assert json.loads(progress)["announced"] is False
     sim.discord.heal()
     sim.run_until(f"{DAY} 12:00")
     [message] = sim.discord.sent(channel=CHANNEL)
     assert local(f"{DAY} 09:14") <= message.at <= local(f"{DAY} 09:17"), f"sent {message.at}"
     assert next_run(sim) == f"{NEXT_DAY} 09:00"
+
+
+@pytest.mark.parametrize("fault", ["server_error", "timeout"])
+def test_uncertain_announcement_is_not_repeated(sim: Sim, fault: str) -> None:
+    boot(sim, slug=MONITORS)
+    add_schedule(sim, f"{MONITORS} daily 09:00 <#{CHANNEL}>")
+    sim.site.fail(403, "/grupa")
+    if fault == "server_error":
+        sim.discord.fail("send", 500, channel=CHANNEL)
+    else:
+        fail_sends(sim, asyncio.TimeoutError(), times=3)
+    sim.run_until(f"{DAY} 09:10")
+    sim.discord.heal()
+    sim.run_until(f"{DAY} 12:00")
+    assert len(digest_times(sim)) == int(fault == "timeout"), f"sent at {digest_times(sim)}"
+    assert len(log_lines(sim, "the announcement may have arrived")) == 1
+    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+
+
+def test_crash_after_the_announcement_does_not_repeat_it(sim: Sim) -> None:
+    boot(sim, slug=MONITORS)
+    add_schedule(sim, f"{MONITORS} daily 09:00 <#{CHANNEL}>")
+    sim.site.fail(403, "/grupa")
+    sim.discord.crash_on_send(accepted=True)
+    sim.run_until(f"{DAY} 09:10")
+    require(not sim.alive, "the planned crash did not happen")
+    sim.boot(f"{DAY} 09:12")
+    sim.run_until(f"{DAY} 12:00")
+    assert len(digest_times(sim)) == 1, f"messages left at {digest_times(sim)}"
+    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+
+
+def test_crash_after_a_digest_is_not_followed_by_nothing_to_show(sim: Sim) -> None:
+    boot(sim, slug=MONITORS)
+    add_schedule(sim, f"{MONITORS} daily 09:00 <#{CHANNEL}>")
+    target = feed_deal(1, groups=(MONITORS,))
+    sim.site.add(target)
+    refuse_first_day(sim)
+    sim.site.fail(403, "/grupa")
+
+    async def crash(category_id: int, found: int, sent: int, errors: int = 0) -> None:
+        if sent:
+            sim.crash()
+            await asyncio.get_running_loop().create_future()
+
+    sim.monkeypatch.setattr(sim.bot.db, "update_category_stats", crash)
+    sim.run_until(f"{NEXT_DAY} 09:10")
+    require(not sim.alive, "the planned crash did not happen")
+    sim.boot(f"{NEXT_DAY} 09:12")
+    sim.run_until(f"{NEXT_DAY} 10:00")
+    [message] = sim.discord.sent(channel=CHANNEL)
+    assert message.shows(target), f"the digest says {message.text!r}"
+    assert next_run(sim) == "2027-01-14 09:00"
+
+
+@pytest.mark.parametrize("fault", ["blocked", "unreadable"])
+def test_open_run_without_words_reads_the_page_again(sim: Sim, fault: str) -> None:
+    old = boot(sim, slug=MONITORS)
+    add_schedule(sim, f"{MONITORS} weekly 09:00 <#{CHANNEL}> tuesday")
+    if fault == "blocked":
+        sim.site.fail(403, "/grupa")
+    else:
+        sim.site.replace(NEW_LAYOUT, "/grupa")
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+    sim.run_until(f"{DAY} 11:30")
+    asked = page_requests(sim, f"{DAY} 09:00", MONITORS)
+    if fault == "blocked":
+        # the flight digest shares the pause between two requests
+        asked = group_requests(sim, f"{DAY} 09:00")
+    gaps = [later - earlier for earlier, later in zip(asked, asked[1:], strict=False)]
+    least = 60 if fault == "blocked" else 14
+    assert len(asked) >= 2, f"the page was asked only at {asked}"
+    assert min(gaps) >= least * MINUTE, f"gaps between the requests were {gaps}"
+    sim.site.heal()
+    sim.skip_to("2027-01-14 12:00")
+    sim.discord.heal()
+    sim.run_until("2027-01-14 13:00")
+    [message] = sim.discord.sent(channel=CHANNEL)
+    assert message.shows(old), f"the digest says {message.text!r}"
+    assert "Group pages" not in message.text
+    assert next_run(sim) == "2027-01-19 09:00"
 
 
 def test_page_down_without_words_announces_nothing(sim: Sim) -> None:
@@ -392,6 +513,64 @@ def test_leftover_deals_without_words_do_not_name_the_feed(sim: Sim) -> None:
     assert "news feed" not in message.text
 
 
+def test_leftover_page_deals_name_the_feed_only_for_new_deals(sim: Sim) -> None:
+    old = boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    target = page_deal(1)
+    sim.site.add(target)
+    refuse_first_day(sim)
+    old.groups = ()
+    sim.site.fail(403, "/grupa")
+    sim.run_until(f"{NEXT_DAY} 09:20")
+    [message] = sim.discord.sent(channel=CHANNEL)
+    assert message.shows(target), f"the digest shows {message.text!r}"
+    assert re.search(
+        r"⚠️ Group pages blocked since \S+ \d\d:\d\d: "
+        r"new deals come from the news feed, without temperature\.",
+        message.text,
+    ), f"the digest says {message.text!r}"
+
+
+def test_digest_with_words_and_no_hits_stays_silent_while_blocked(sim: Sim) -> None:
+    boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    sim.site.fail(403, "/grupa")
+    sim.run_until(f"{DAY} 10:00")
+    require(group_requests(sim, f"{DAY} 09:00"), "no page was asked")
+    assert digest_times(sim) == []
+    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+
+
+def test_page_that_stays_down_is_logged_when_it_changes(sim: Sim) -> None:
+    boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    sim.site.fail(503, "/grupa")
+    sim.run_until(f"{DAY} 11:00")
+    require(len(page_requests(sim, f"{DAY} 09:00")) >= 7, "the page was not asked again")
+    [down] = log_lines(sim, f"Scrape failed for {SLUG}")
+    assert "group pages down since" in down
+    sim.site.heal()
+    sim.site.fail(403, "/grupa")
+    sim.run_until(f"{DAY} 11:30")
+    [_, blocked] = log_lines(sim, f"Scrape failed for {SLUG}")
+    assert "group pages blocked since" in blocked
+
+
+def test_deal_refused_in_the_feed_and_on_the_page_is_logged_once(sim: Sim) -> None:
+    boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> max:50 {WORDS}")
+    target = feed_deal(1, groups=(SLUG,), price=150)
+    sim.site.add(target)
+    sim.run_until(f"{DAY} 08:50")
+    sim.site.fail(503, "/grupa")
+    sim.run_until(f"{DAY} 09:40")
+    sim.site.heal()
+    sim.run_until(f"{DAY} 10:00")
+    assert next_run(sim) == f"{NEXT_DAY} 09:00", "the page was not read"
+    line = f"deal {target.id} not in category:1: price 150 zł is over the cap of 50 zł"
+    assert [text for text in log_lines(sim, "not in") if str(target.id) in text] == [line]
+
+
 def test_refused_deal_is_logged_once(sim: Sim) -> None:
     boot(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> min:100 {WORDS}")
@@ -429,6 +608,32 @@ def test_feed_and_pages_blocked_at_nine(sim: Sim) -> None:
     [message] = sim.discord.sent(channel=CHANNEL)
     assert message.shows(target), f"the digest shows {message.text!r}"
     assert "Group pages blocked since" in message.text
+    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+
+
+def test_page_read_while_the_feed_is_blocked_ends_the_run(sim: Sim) -> None:
+    old = boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 09:20")
+    assert counts(sim, old) == [1]
+    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+    assert len(page_requests(sim, f"{DAY} 09:00")) == 1
+
+
+def test_blocked_page_that_is_back_before_the_feed_fills_the_digest(sim: Sim) -> None:
+    boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    target = page_deal(1)
+    sim.site.add(target)
+    sim.run_until(f"{DAY} 08:20")
+    sim.site.fail(403)
+    sim.run_until(f"{DAY} 09:40")
+    sim.site.heal()
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY} 10:30")
+    require(sim.call(lambda bot: bot.source.status()).feed.state == "blocked", "the feed works")
+    assert counts(sim, target) == [1], f"digests left at {digest_times(sim)}"
     assert next_run(sim) == f"{NEXT_DAY} 09:00"
 
 
@@ -551,6 +756,74 @@ def test_unreadable_stored_words_are_logged_once(sim: Sim) -> None:
 
 
 # Commands
+
+
+def change_words(sim: Sim, way: str, slug: str, words: str) -> str:
+    if way == "text":
+        return replies(sim, f"p cat words:{slug} {words}")
+    return slash(sim, "category words", slug=slug, words=words)
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+def test_words_are_changed_in_place(sim: Sim, way: str) -> None:
+    old = boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    first = feed_deal(1)
+    lamp = Deal(OLD_ID + 2, "Lampa", published=f"{DAY} 08:10", groups=(), category="Dom")
+    red = Deal(OLD_ID + 3, "Lampa czerwona", published=f"{DAY} 08:10", groups=(), category="Dom")
+    sim.site.add(first, lamp, red)
+    sim.run_until(f"{DAY} 09:20")
+    assert counts(sim, old, first, lamp, red) == [1, 1, 0, 0]
+    text = change_words(sim, way, SLUG, "zasilacz,lampa, -czerwona")
+    assert text == f"✅ Words of **{SLUG}**:\n🔎 zasilacz, lampa, -czerwona"
+    assert stored(sim) == [(SLUG, "zasilacz, lampa, -czerwona", 0, None, None)]
+    assert len(digest_times(sim)) == 1
+    morning(sim, NEXT_DAY)
+    assert counts(sim, old, first, lamp, red) == [1, 1, 1, 0]
+
+
+def test_words_given_while_the_pages_are_blocked_fill_the_digest(sim: Sim) -> None:
+    old = boot(sim, slug=MONITORS)
+    add_schedule(sim, f"{MONITORS} daily 09:00 <#{CHANNEL}>")
+    shown = feed_deal(1, groups=(MONITORS,))
+    sim.site.add(shown)
+    sim.run_until(f"{DAY} 09:20")
+    fresh = feed_deal(2, f"{NEXT_DAY} 08:10")
+    sim.site.add(fresh)
+    sim.site.fail(403, "/grupa")
+    morning(sim, NEXT_DAY)
+    advice = sim.discord.sent(channel=CHANNEL)[-1].text
+    assert f"`p cat words:{MONITORS} a, b`" in advice, f"the message says {advice!r}"
+    replies(sim, f"p cat words:{MONITORS} zasilacz")
+    morning(sim, "2027-01-14")
+    assert counts(sim, old, shown, fresh) == [1, 1, 1]
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+@pytest.mark.parametrize(
+    ("slug", "words", "answer"),
+    [
+        (SLUG, "-laptop", "❌ Words need at least one phrase to look for."),
+        (SLUG, "ryzen, !!!", "❌ Each phrase needs at least one letter or digit."),
+        ("lampy", "lampa", "⚠️ **lampy** not found."),
+    ],
+)
+def test_refused_change_of_words(sim: Sim, way: str, slug: str, words: str, answer: str) -> None:
+    boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    assert change_words(sim, way, slug, words) == answer
+    assert stored(sim) == [(SLUG, "zasilacz", 0, None, None)]
+
+
+def test_change_of_words_without_words_or_rights(sim: Sim) -> None:
+    boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    assert replies(sim, "p cat words:") == "❌ `p cat words:slug a, b, -c`"
+    text = replies(sim, f"p cat words:{SLUG}")
+    assert text == "❌ Words need at least one phrase to look for."
+    sim.say(3, f"p cat words:{SLUG} lampa")
+    sim.slash(3, "category words", slug=SLUG, words="lampa")
+    assert stored(sim) == [(SLUG, "zasilacz", 0, None, None)]
 
 
 def stored(sim: Sim) -> list[tuple[Any, ...]]:
@@ -679,6 +952,41 @@ def test_manual_run_shows_feed_deals_while_pages_are_blocked(sim: Sim, way: str)
     assert message.shows(target)
     assert "Group pages blocked since" in message.text
     assert snapshot(sim) == before
+
+
+def test_manual_run_never_asks_a_blocked_page(sim: Sim) -> None:
+    boot(sim)
+    add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> monday {WORDS}")
+    target = feed_deal(1)
+    sim.site.add(target)
+    sim.site.fail(403, "/grupa")
+    sim.run_until(f"{DAY} 12:00")
+    with pytest.raises(Exception, match="group pages blocked"):
+        sim.call(lambda bot: bot.source.group(SLUG, for_digest=True))
+    for _ in range(8):
+        due = sim.call(lambda bot: bot.source.status()).pages.next_attempt
+        if due <= sim.now:
+            break
+        sim.run_until(due + MINUTE)
+    require(due <= sim.now, "the next attempt never came")
+    asked = len(page_requests(sim, f"{DAY} 08:00"))
+    replies(sim, f"p cat run:{SLUG}")
+    assert len(page_requests(sim, f"{DAY} 08:00")) == asked
+    [message] = sim.discord.sent(channel=CHANNEL)
+    assert message.shows(target)
+    assert "Group pages blocked since" in message.text
+
+
+def test_manual_run_while_the_page_is_down_says_only_that(sim: Sim) -> None:
+    boot(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    sim.site.add(feed_deal(1))
+    sim.run_until(f"{DAY} 08:20")
+    sim.site.fail(503, "/grupa")
+    replies(sim, f"p cat run:{SLUG}")
+    [message] = sim.discord.sent(channel=CHANNEL)
+    [line] = [line for line in message.text.splitlines() if "Group pages" in line]
+    assert re.fullmatch(r"⚠️ Group pages down since \S+ 08:20\.", line), f"it says {line!r}"
 
 
 @pytest.mark.parametrize("way", ["text", "slash"])

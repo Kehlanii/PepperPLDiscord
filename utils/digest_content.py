@@ -81,7 +81,7 @@ def page_note(exc: SourceUnavailable, *, feed: bool = True) -> str:
     elif not feed:
         rest = "new deals of this group cannot be read."
     else:
-        rest = "these deals come from the news feed, without temperature."
+        rest = "new deals come from the news feed, without temperature."
     return f"⚠️ {outage(exc)}: {rest}"
 
 
@@ -149,8 +149,8 @@ def nothing_embed(category: dict[str, Any], note: str) -> discord.Embed:
         title=_title(category),
         description=(
             f"⚠️ {noted_outage(note)}: this digest reads only the group page, so it has "
-            "nothing to show. Remove it and add it again with `words:` to fill it from the "
-            "news feed."
+            "nothing to show. Give it words to fill it from the news feed: "
+            f"`p cat words:{category['slug']} a, b`."
         ),
         color=Config.COLOR_PRIMARY,
     )

@@ -60,6 +60,7 @@ class Flushed:
     waiting: int = 0
     reason: str | None = None
     unknown_channel: bool = False
+    uncertain: bool = False  # an announcement that may have arrived
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,12 @@ def _reason(exc: BaseException) -> str:
 
 def _unknown_channel(exc: BaseException) -> bool:
     return isinstance(exc, discord.HTTPException) and exc.code == 10003
+
+
+def _refused(exc: BaseException) -> bool:
+    if isinstance(exc, discord.HTTPException):
+        return exc.status < 500
+    return isinstance(exc, discord.RateLimited)
 
 
 def _content_refused(exc: discord.HTTPException) -> bool:
@@ -340,17 +347,20 @@ class Outbox:
 
     async def announce(self, recipient: Recipient, embed: discord.Embed) -> Flushed:
         """Send an embed that shows no deal; the deliveries stay as they are."""
+        sending = uncertain = False
         async with self._locks[recipient.key]:
             try:
                 channel = await self._open_channel(recipient)
                 if channel is not None:
+                    sending = True
                     await channel.send(embed=embed)
                     return Flushed()
                 reason, unknown = "not a text channel", False
             except Exception as exc:
                 reason, unknown = _reason(exc), _unknown_channel(exc)
+                uncertain = sending and not _refused(exc)
         logger.warning("%s: announcement failed: %s", recipient.key, reason)
-        return Flushed(reason=reason, unknown_channel=unknown)
+        return Flushed(reason=reason, unknown_channel=unknown, uncertain=uncertain)
 
     async def waiting_people(self) -> list[int]:
         async with self.db.conn.execute(

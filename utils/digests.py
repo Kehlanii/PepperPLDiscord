@@ -37,6 +37,7 @@ logger = logging.getLogger("PepperBot.Digests")
 RETRY_AFTER = datetime.timedelta(minutes=15)
 _FEED_SLACK = datetime.timedelta(minutes=20)
 _STALE_AFTER = datetime.timedelta(days=7)
+_DAY = datetime.timedelta(days=1)
 _PERIODS: dict[Kind, datetime.timedelta] = {
     "daily": datetime.timedelta(days=1),
     "weekly": datetime.timedelta(days=7),
@@ -91,11 +92,27 @@ class Digest:
     def entry(self) -> Entry:
         return Entry(self.key, self.schedule, _utc(self.config.get("last_run")))
 
-    def feed_start(self, planned: datetime.datetime) -> datetime.datetime:
-        period = _PERIODS[self.schedule.kind]
-        start = planned - max(_STALE_AFTER, period + datetime.timedelta(days=1))
+    @property
+    def period(self) -> datetime.timedelta:
+        return _PERIODS[self.schedule.kind]
+
+    @property
+    def reach(self) -> datetime.timedelta:
+        """How far back a run looks when nothing better is known."""
+        return max(_STALE_AFTER, self.period + _DAY)
+
+    def feed_start(
+        self, planned: datetime.datetime, covered: datetime.datetime | None
+    ) -> datetime.datetime:
+        if covered is not None:
+            return covered - _DAY
+        start = planned - self.reach
         created = _utc(self.config.get("created_at"))
-        return start if created is None else max(start, created - period)
+        return start if created is None else max(start, created - self.period)
+
+    def reaching_back(self, now: datetime.datetime, periods: int = 1) -> datetime.datetime:
+        """The covered time that lets the next run reach back so many periods from now."""
+        return now - periods * self.period + _DAY
 
 
 @dataclass(frozen=True)
@@ -113,6 +130,7 @@ class _Try:
     feed_done: bool = False
     note: str | None = None
     sent: int = 0
+    announced: bool = False
     reason: str | None = None
     next_try: datetime.datetime | None = None  # not stored: a restart may send at once
 
@@ -128,6 +146,7 @@ class _Try:
                 feed_done=bool(data["feed_done"]),
                 note=None if data["note"] is None else str(data["note"]),
                 sent=int(data["sent"]),
+                announced=bool(data.get("announced")),
                 reason=data["reason"],
             )
         except (
@@ -144,12 +163,15 @@ class _Try:
                 "feed_done": self.feed_done,
                 "note": self.note,
                 "sent": self.sent,
+                "announced": self.announced,
                 "reason": self.reason,
             }
         )
 
-    def asks_page(self, now: datetime.datetime) -> bool:
-        return not self.page_done and (self.page_after is None or self.page_after <= now)
+    def asks_page(self, item: Digest, now: datetime.datetime) -> bool:
+        # an open run without words has nothing but the page, which may be back
+        wanted = not self.page_done or (item.words is None and self.note is not None)
+        return wanted and (self.page_after is None or self.page_after <= now)
 
     def missing(self) -> list[str]:
         """What the run has not read yet, for the log."""
@@ -201,13 +223,28 @@ class Digests:
     async def added(self, category_id: int) -> None:
         item = await self._find(category_id)
         if item is not None:
-            await self.timetable.plan(item.entry, _now())
+            now = _now()
+            await self.timetable.plan(item.entry, now, covered=item.reaching_back(now))
 
     async def resumed(self, category_id: int) -> None:
         self._tries.pop(_key(category_id), None)
         item = await self._find(category_id)
         if item is not None:
-            await self.timetable.resume(item.entry, _now())
+            now = _now()
+            await self.timetable.resume(item.entry, now)
+            # two, or a pause over a single run would lose deals
+            least = item.reaching_back(now, periods=2)
+            if await self.timetable.raise_covered(item.key, least):
+                logger.info(
+                    "%s: resumed, deals posted before %s are left out",
+                    item.key, _local(least - _DAY),
+                )
+
+    async def words_given(self, category_id: int) -> None:
+        """Call it before the new words are stored, or a run could use them too early."""
+        item = await self._find(category_id)
+        if item is not None and item.words is None:
+            await self.timetable.set_covered(item.key, item.reaching_back(_now()))
 
     async def removed(self, category_id: int) -> None:
         key = _key(category_id)
@@ -217,7 +254,7 @@ class Digests:
         await self.timetable.forget(key)
 
     async def preview(self, category_id: int) -> Preview | None:
-        """What the digest would show now, sent or not; None when it cannot be read."""
+        """What the page and the feed hold for the digest, sent or not; None: unreadable."""
         item = await self._find(category_id)
         if item is None:
             return None
@@ -227,11 +264,13 @@ class Digests:
         try:
             page = await self.source.group(item.slug)
         except SourceUnavailable as exc:
-            note = page_note(exc, feed=item.words is not None)
             problem = outage(exc)
+            note = f"⚠️ {problem}."
+            if exc.problem != "down":
+                note = page_note(exc, feed=item.words is not None)
         except UnknownGroup:
             problem = "Pepper.pl has no such group"
-        feed = await self._feed_deals(item, _now())
+        feed = await self._feed_deals(item, _now() - item.reach)
         return Preview(choose(page, feed, item.words, item.filters).deals, note, problem)
 
     async def _active(self) -> dict[str, Digest]:
@@ -382,19 +421,22 @@ class Digests:
         self, run: Run, item: Digest, attempt: _Try, now: datetime.datetime
     ) -> str | None:
         """Why the run stays open; None when it is done, or its digest removed or paused."""
-        if not (attempt.page_done and attempt.feed_done):
+        if not (attempt.page_done and attempt.feed_done) or attempt.asks_page(item, now):
             if not await self._collect(run, item, attempt, now):
                 return None
         if not await self._is_active(item):
             return None
-        outcome = await self._flush(item, attempt)
-        attempt.sent += outcome.sent
+        outcome = await self._flush(run, item, attempt)
         reasons = attempt.missing()
         if outcome.unknown_channel or outcome.waiting:
             reasons.append(f"{outcome.waiting} deals waiting: {outcome.reason}")
         # a note on a page that is done: it is blocked or unreadable
-        elif not reasons and item.words is None and attempt.note and not attempt.sent:
-            failure = await self._announce(item, attempt.note)
+        elif (
+            item.words is None
+            and attempt.note
+            and not (reasons or attempt.sent or attempt.announced)
+        ):
+            failure = await self._announce(run, item, attempt, attempt.note)
             if failure is not None:
                 reasons.append(f"announcement failed: {failure}")
         if reasons:
@@ -412,7 +454,7 @@ class Digests:
         """Offer the deals of the page and the feed; False when the digest is not active."""
         page: list[Deal] = []
         refusal: SourceUnavailable | UnknownGroup | None = None
-        asked = attempt.asks_page(now)
+        asked = attempt.asks_page(item, now)
         if asked:
             # set first: an unexpected error must not repeat the request either
             attempt.page_after = now + RETRY_AFTER
@@ -423,8 +465,9 @@ class Digests:
 
         feed: list[Deal] = []
         covered = attempt.feed_done or item.words is None or await self._feed_covers(run.planned)
-        if not attempt.feed_done:
-            feed = await self._feed_deals(item, run.planned)
+        offers_feed = item.words is not None and not attempt.feed_done
+        if offers_feed:
+            feed = await self._feed_deals(item, item.feed_start(run.planned, run.covered))
 
         if not await self._is_active(item):
             return False
@@ -439,7 +482,7 @@ class Digests:
             self._judge_page(item, attempt, refusal, covered)
         attempt.feed_done = covered or (asked and refusal is None)
         attempt.reason = None
-        await self._save(run, item, attempt)
+        await self._save(run, item, attempt, covered=offers_feed and covered)
         self._report_refused(item, run.planned, choice.refused)
         await self._count(item, found=found, errors=0 if refusal is None else 1)
         return True
@@ -457,24 +500,22 @@ class Digests:
             logger.warning("digest group %s has no page: %s", item.slug, refusal)
         elif refusal is not None:
             note = page_note(refusal, feed=item.words is not None)
-            if refusal.problem == "down":
-                attempt.page_done = False
-                logger.warning("Scrape failed for %s: %s", item.slug, refusal)
-            else:
-                # with nothing from the feed yet, the page may be back before it
-                attempt.page_done = covered or refusal.problem != "blocked"
-                if note != attempt.note:
-                    logger.error("Scrape failed for %s: %s", item.slug, refusal)
+            down = refusal.problem == "down"
+            # with nothing from the feed yet, a blocked page may be back before it
+            attempt.page_done = not down and (covered or refusal.problem != "blocked")
+            if note != attempt.note:
+                level = logging.WARNING if down else logging.ERROR
+                logger.log(level, "Scrape failed for %s: %s", item.slug, refusal)
         attempt.note = note
 
     async def _feed_covers(self, planned: datetime.datetime) -> bool:
         last_read = (await self.source.status()).feed.last_read
         return last_read is not None and last_read >= planned - _FEED_SLACK
 
-    async def _feed_deals(self, item: Digest, planned: datetime.datetime) -> list[Deal]:
+    async def _feed_deals(self, item: Digest, start: datetime.datetime) -> list[Deal]:
         if item.words is None:
             return []
-        return await self.source.kept_deals(_now() - item.feed_start(planned))
+        return await self.source.kept_deals(_now() - start)
 
     def _report_refused(
         self, item: Digest, planned: datetime.datetime, refused: list[tuple[Deal, str]]
@@ -486,11 +527,15 @@ class Digests:
                 logger.info("deal %d not in %s: %s", deal.thread_id, item.key, why)
         self._refused[item.key] = (planned, known | found if latest == planned else found)
 
-    async def _save(self, run: Run, item: Digest, attempt: _Try) -> None:
+    async def _save(
+        self, run: Run, item: Digest, attempt: _Try, *, covered: bool = False
+    ) -> bool:
         try:
-            await self.timetable.save_progress(run, attempt.dumps())
+            await self.timetable.save_progress(run, attempt.dumps(), covered=covered)
         except Exception as exc:
             logger.warning("%s (%s): progress not saved: %s", item.key, item.slug, exc)
+            return False
+        return True
 
     async def _count(
         self, item: Digest, *, found: int = 0, sent: int = 0, errors: int = 0
@@ -500,7 +545,7 @@ class Digests:
         except Exception as exc:
             logger.warning("%s (%s): statistics not saved: %s", item.key, item.slug, exc)
 
-    async def _flush(self, item: Digest, attempt: _Try) -> Flushed:
+    async def _flush(self, run: Run, item: Digest, attempt: _Try) -> Flushed:
         limit = AgeLimit(
             posted_before=attempt.planned - _STALE_AFTER,
             offered_before=attempt.planned,
@@ -511,6 +556,10 @@ class Digests:
             lambda deals: digest_embed(item.config, deals, attempt.note),
             limit=limit,
         )
+        if outcome.sent > 0:
+            # first of all: after a restart the run must know that it sent something
+            attempt.sent += outcome.sent
+            await self._save(run, item, attempt)
         if outcome.unknown_channel:
             await self._disable(item)
         if outcome.sent > 0:
@@ -518,9 +567,22 @@ class Digests:
             await self._count(item, sent=outcome.sent)
         return outcome
 
-    async def _announce(self, item: Digest, note: str) -> str | None:
-        """Say why the digest is empty; returns what went wrong."""
+    async def _announce(self, run: Run, item: Digest, attempt: _Try, note: str) -> str | None:
+        """Say why the digest is empty; returns why it was certainly not said."""
+        attempt.announced = True
+        if not await self._save(run, item, attempt):
+            attempt.announced = False
+            return "progress not saved"
         outcome = await self.outbox.announce(item.recipient, nothing_embed(item.config, note))
+        if outcome.uncertain:
+            logger.warning(
+                "%s (%s): the announcement may have arrived, it is not repeated",
+                item.key, item.slug,
+            )
+        if outcome.reason is None or outcome.uncertain:
+            return None
+        attempt.announced = False
+        await self._save(run, item, attempt)
         if outcome.unknown_channel:
             await self._disable(item)
         return outcome.reason

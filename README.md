@@ -50,8 +50,9 @@ FLIGHT_SCHEDULE_HOUR=8
 
 | Command | What it does |
 |---------|-------------|
-| `/category add <slug> <freq> <time> <channel> [day] [date] [min_temp] [max_price]` | Add scheduled category notifications (admin only) |
+| `/category add <slug> <freq> <time> <channel> [day] [date] [min_temp] [max_price] [words]` | Add scheduled category notifications (admin only) |
 | `/category list` | Show all active categories |
+| `/category words <slug> <words>` | Change the words looked for in the feed (admin only) |
 | `/category remove <slug>` | Remove a category (admin only) |
 | `/category trigger <slug>` | Manually trigger a category check (admin only) |
 | `/category pause <slug>` | Pause a category (admin only) |
@@ -76,6 +77,7 @@ All text commands use the `p ` prefix (with a space).
 | `p clean [N]` | Delete bot's last N messages |
 | `p cat list` | List categories |
 | `p cat add:<slug> <freq> <time> <#channel> [day] [min:N] [max:N] [words:a, b]` | Add category (admin) |
+| `p cat words:<slug> a, b, -c` | Change the words looked for in the feed (admin) |
 | `p cat rm:<slug>` | Remove category (admin) |
 | `p cat pause:<slug>` | Pause category (admin) |
 | `p cat resume:<slug>` | Resume category (admin) |
@@ -226,8 +228,9 @@ FLIGHT_SCHEDULE_HOUR=8
 
 | Komenda | Opis |
 |---------|------|
-| `/category add <slug> <częstotliwość> <czas> <kanał> [dzień] [data] [min_temp] [max_price]` | Dodaj zaplanowane powiadomienia (tylko admin) |
+| `/category add <slug> <częstotliwość> <czas> <kanał> [dzień] [data] [min_temp] [max_price] [words]` | Dodaj zaplanowane powiadomienia (tylko admin) |
 | `/category list` | Pokaż aktywne kategorie |
+| `/category words <slug> <słowa>` | Zmień słowa szukane w kanale RSS (tylko admin) |
 | `/category remove <slug>` | Usuń kategorię (tylko admin) |
 | `/category trigger <slug>` | Ręczne wywołanie sprawdzenia (tylko admin) |
 | `/category pause <slug>` | Wstrzymaj kategorię (tylko admin) |
@@ -250,6 +253,7 @@ FLIGHT_SCHEDULE_HOUR=8
 | `p clean [N]` | Usuń wiadomości bota |
 | `p cat list` | Lista kategorii |
 | `p cat add:<slug> <freq> <czas> <#kanał> [dzień] [min:N] [max:N] [words:a, b]` | Dodaj kategorię (admin) |
+| `p cat words:<slug> a, b, -c` | Zmień słowa szukane w kanale RSS (admin) |
 | `p cat rm:<slug>` | Usuń kategorię (admin) |
 | `p cat pause:<slug>` | Wstrzymaj (admin) |
 | `p cat resume:<slug>` | Wznów (admin) |
