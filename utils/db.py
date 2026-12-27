@@ -175,18 +175,3 @@ class Database:
             "SELECT * FROM category_configs WHERE status = 'active' ORDER BY guild_id, id"
         ) as cur:
             return [dict(row) for row in await cur.fetchall()]
-
-    async def update_category_stats(
-        self, category_id: int, deals_found: int, deals_sent: int, errors: int = 0,
-    ) -> None:
-        async with self.transaction() as conn:
-            await conn.execute(
-                """INSERT INTO category_stats
-                       (category_id, date, deals_found, deals_sent, scrape_errors)
-                   VALUES (?, DATE('now'), ?, ?, ?)
-                   ON CONFLICT(category_id, date) DO UPDATE SET
-                       deals_found = deals_found + excluded.deals_found,
-                       deals_sent = deals_sent + excluded.deals_sent,
-                       scrape_errors = scrape_errors + excluded.scrape_errors""",
-                (category_id, deals_found, deals_sent, errors),
-            )

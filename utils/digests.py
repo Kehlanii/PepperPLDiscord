@@ -101,9 +101,6 @@ class Digest(ABC):
     async def is_active(self, db: Database) -> bool:
         return True
 
-    async def count(self, db: Database, *, found: int, sent: int, errors: int) -> None:
-        return None
-
     async def finished(self, db: Database) -> None:
         return None
 
@@ -168,9 +165,6 @@ class CategoryDigest(Digest):
             (self.config["id"],),
         ) as cur:
             return await cur.fetchone() is not None
-
-    async def count(self, db: Database, *, found: int, sent: int, errors: int) -> None:
-        await db.update_category_stats(self.config["id"], found, sent, errors=errors)
 
     async def finished(self, db: Database) -> None:
         await db.update_category_last_run(self.config["id"])
@@ -534,7 +528,6 @@ class Digests:
             reason = await self._try_run(run, item, attempt, now)
         except Exception as e:
             logger.error("%s (%s) error: %s", item.key, item.slug, e, exc_info=True)
-            await self._count(item, errors=1)
             reason = f"{type(e).__name__}: {e}"
         if reason is None:
             return
@@ -600,7 +593,7 @@ class Digests:
         if not await item.is_active(self.db):
             return False
         choice = choose(page, feed, item.words, item.filters)
-        found = await self.outbox.offer(
+        await self.outbox.offer(
             item.recipient, choice.deals, listed={deal.thread_id for deal in page}
         )
         await self.outbox.dismiss(
@@ -612,7 +605,6 @@ class Digests:
         attempt.reason = None
         await self._save(run, item, attempt, covered=offers_feed and covered)
         self._report_refused(item, run.planned, choice.refused)
-        await self._count(item, found=found, errors=0 if refusal is None else 1)
         return True
 
     def _judge_page(
@@ -667,14 +659,6 @@ class Digests:
             return False
         return True
 
-    async def _count(
-        self, item: Digest, *, found: int = 0, sent: int = 0, errors: int = 0
-    ) -> None:
-        try:
-            await item.count(self.db, found=found, sent=sent, errors=errors)
-        except Exception as exc:
-            logger.warning("%s (%s): statistics not saved: %s", item.key, item.slug, exc)
-
     async def _flush(self, run: Run, item: Digest, attempt: _Try) -> Flushed:
         limit = AgeLimit(
             posted_before=attempt.planned - item.stale_after,
@@ -694,7 +678,6 @@ class Digests:
             await self._channel_missing(item, attempt)
         if outcome.sent > 0:
             logger.info("%s (%s): sent %d deals", item.key, item.slug, outcome.sent)
-            await self._count(item, sent=outcome.sent)
         return outcome
 
     async def _announce(self, run: Run, item: Digest, attempt: _Try, note: str) -> str | None:

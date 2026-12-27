@@ -207,7 +207,7 @@ The database is upgraded at the first start. Before it rewrites data, the bot wr
 uv sync --frozen --extra dev --group test
 uv run ruff check .           # lint
 uv run mypy                   # type check
-uv run pytest -q -n 2         # tests
+uv run pytest -q -n 6         # tests
 ```
 
 The pre-commit hook is `scripts/pre-commit.sh`; its first line says how to install it:
@@ -216,7 +216,7 @@ The pre-commit hook is `scripts/pre-commit.sh`; its first line says how to insta
 printf '#!/bin/sh\nexec sh scripts/pre-commit.sh\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 ```
 
-The hook runs `ruff check .`, `mypy` and `pytest -q -W error -n 2`.
+The hook runs `ruff check .`, `mypy` and `pytest -q -W error -n 6`.
 
 ---
 
@@ -429,7 +429,7 @@ Baza danych jest ulepszana przy pierwszym starcie. Zanim bot przepisze dane, zap
 uv sync --frozen --extra dev --group test
 uv run ruff check .           # lint
 uv run mypy                   # typy
-uv run pytest -q -n 2         # testy
+uv run pytest -q -n 6         # testy
 ```
 
 Hook pre-commit to `scripts/pre-commit.sh`; jego pierwsza linia mówi, jak go zainstalować:
@@ -438,4 +438,4 @@ Hook pre-commit to `scripts/pre-commit.sh`; jego pierwsza linia mówi, jak go za
 printf '#!/bin/sh\nexec sh scripts/pre-commit.sh\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 ```
 
-Hook uruchamia `ruff check .`, `mypy` i `pytest -q -W error -n 2`.
+Hook uruchamia `ruff check .`, `mypy` i `pytest -q -W error -n 6`.

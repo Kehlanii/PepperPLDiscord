@@ -815,7 +815,6 @@ def test_manual_run_touches_no_schedule_state(sim: Sim) -> None:
     sim.run_for(minutes=6)
     queries = (
         "SELECT last_run FROM category_configs WHERE slug = ?",
-        "SELECT COUNT(*) FROM category_stats",
         "SELECT COUNT(*) FROM deliveries",
     )
 
@@ -830,7 +829,7 @@ def test_manual_run_touches_no_schedule_state(sim: Sim) -> None:
     )
     after = snapshot()
     assert after == before, (
-        f"a manual run changed last_run, category_stats and deliveries from {before} to {after}"
+        f"a manual run changed last_run and deliveries from {before} to {after}"
     )
 
 
