@@ -650,6 +650,8 @@ def test_manual_run_does_not_postpone_schedule(sim: Sim, manual: bool) -> None:
     require(sim.discord.delivered(first, channel=CHANNEL), "the first digest was not sent")
     if manual:
         skip_to(sim, "2027-01-27 12:00")
+        # the feed and the flight page are asked first, 3 s apart
+        sim.run_for(seconds=10)
         before = len(digests(sim))
         sim.say(2, f"p cat run:{SLUG}", admin=True)
         require(len(digests(sim)) == before + 1, "the manual run sent no digest")

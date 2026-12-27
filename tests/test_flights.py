@@ -5,7 +5,6 @@ from typing import Any
 
 import pytest
 from support.clock import WARSAW, local
-from support.marks import failing
 from support.pepper import Deal
 from support.sim import Sim, require
 
@@ -16,11 +15,6 @@ MORNING_START = "07:30"
 MORNING_END = "10:30"
 LONG_TITLE = ("Lotnicza okazja " * 9)[:140]
 LONG_SLUG = ("bilety-lotnicze-" * 9)[:131]
-
-F4 = "F4: the hour is taken as UTC"
-F5 = "F5: the .env file is read after the settings were fixed"
-F6 = "F6: one failed morning is not made up the same day"
-F7 = "F7: only the first twenty deals of the page are read"
 
 
 def flight_deal(
@@ -196,8 +190,8 @@ def test_crash_while_sending_digest_is_not_silent(sim: Sim, crash: bool) -> None
 @pytest.mark.parametrize(
     "day",
     [
-        pytest.param("2027-01-12", marks=failing(F4), id="winter"),
-        pytest.param("2027-07-13", marks=failing(F4), id="summer"),
+        pytest.param("2027-01-12", id="winter"),
+        pytest.param("2027-07-13", id="summer"),
     ],
 )
 def test_digest_leaves_at_eight_local(sim: Sim, day: str) -> None:
@@ -215,7 +209,7 @@ def test_digest_leaves_at_eight_local(sim: Sim, day: str) -> None:
     "source",
     [
         pytest.param("env", id="control"),
-        pytest.param("dotenv", marks=failing(F5), id="dotenv_file"),
+        pytest.param("dotenv", id="dotenv_file"),
     ],
 )
 def test_flight_settings_are_read_from_the_env_file(sim: Sim, source: str) -> None:
@@ -247,9 +241,9 @@ def test_flight_settings_are_read_from_the_env_file(sim: Sim, source: str) -> No
     "case",
     [
         pytest.param("control", id="control"),
-        pytest.param("site_403", marks=failing(F6), id="site_403"),
-        pytest.param("down", marks=failing(F6), id="down"),
-        pytest.param("channel_unavailable", marks=failing(F6), id="channel_unavailable"),
+        pytest.param("site_403", id="site_403"),
+        pytest.param("down", id="down"),
+        pytest.param("channel_unavailable", id="channel_unavailable"),
     ],
 )
 def test_failed_morning_is_made_up_same_day(sim: Sim, case: str) -> None:
@@ -297,7 +291,7 @@ def test_failed_morning_is_made_up_same_day(sim: Sim, case: str) -> None:
     "hot_count",
     [
         pytest.param(19, id="control"),
-        pytest.param(20, marks=failing(F7), id="twenty_hot"),
+        pytest.param(20, id="twenty_hot"),
     ],
 )
 def test_cooler_flight_deal_is_delivered(sim: Sim, hot_count: int) -> None:

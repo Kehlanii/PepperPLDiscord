@@ -5,7 +5,6 @@ import re
 
 import pytest
 from support.clock import WARSAW, local
-from support.marks import failing
 from support.pepper import Deal, group_page
 from support.sim import Sim, require
 from support.steps import add_schedule, newcomers, says_blocked_since, words_option
@@ -18,7 +17,6 @@ FLIGHT_CHANNEL = 1002
 DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
 OLD_ID = 1400000
-WORDS_REASON = "design: a digest has no words yet"
 
 
 def boot(
@@ -138,7 +136,7 @@ def test_blocked_digest_is_filled_by_its_own_words(sim: Sim) -> None:
     "path",
     [
         pytest.param("category", id="category"),
-        pytest.param("flight", marks=failing(WORDS_REASON), id="flight"),
+        pytest.param("flight", id="flight"),
     ],
 )
 def test_blocked_digest_uses_the_starting_words(sim: Sim, path: str) -> None:
@@ -236,7 +234,7 @@ def test_digest_goes_out_from_the_page_when_the_feed_is_blocked(sim: Sim) -> Non
     [
         pytest.param("category", False, id="pages_work"),
         pytest.param("category", True, id="pages_blocked"),
-        pytest.param("flight", True, marks=failing(WORDS_REASON), id="flight_pages_blocked"),
+        pytest.param("flight", True, id="flight_pages_blocked"),
     ],
 )
 def test_digest_says_that_the_pages_are_blocked(sim: Sim, path: str, blocked: bool) -> None:

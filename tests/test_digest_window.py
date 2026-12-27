@@ -180,6 +180,8 @@ def test_manual_run_looks_back_over_the_week(sim: Sim) -> None:
     sim.run_until(f"{DAY} 09:20")
     assert counts(sim, target) == [1]
     sim.skip_to("2027-01-13 10:00")
+    # the feed and the flight page are asked first, 3 s apart
+    sim.run_for(seconds=10)
     sim.say(2, f"p cat run:{SLUG}", admin=True)
     assert counts(sim, target) == [2], f"digests left at {digest_times(sim)}"
 

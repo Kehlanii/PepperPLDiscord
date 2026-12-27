@@ -3,8 +3,11 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
+
+import discord
 
 from .config import Config
 from .db import Database
@@ -13,6 +16,7 @@ from .digest_content import (
     Filters,
     choose,
     digest_embed,
+    flight_embed,
     noted_outage,
     nothing_embed,
     outage,
@@ -34,6 +38,7 @@ from .words import DigestWords, words_for
 
 logger = logging.getLogger("PepperBot.Digests")
 
+FLIGHT_SLUG = "bilety-lotnicze"
 RETRY_AFTER = datetime.timedelta(minutes=15)
 _FEED_SLACK = datetime.timedelta(minutes=20)
 _STALE_AFTER = datetime.timedelta(days=7)
@@ -71,18 +76,45 @@ def _utc(text: str | None) -> datetime.datetime | None:
 
 
 @dataclass(frozen=True)
-class Digest:
+class Digest(ABC):
+    """What a run needs to know; the parts that need a stored row do nothing here."""
+
     key: str
     slug: str
     channel_id: int
     schedule: Schedule
-    config: dict[str, Any]
     words: DigestWords | None
     filters: Filters
 
     @property
-    def category_id(self) -> int:
-        return int(self.config["id"])
+    def last_run(self) -> datetime.datetime | None:
+        return None
+
+    @property
+    def created(self) -> datetime.datetime | None:
+        return None
+
+    @property
+    def channel_problem(self) -> str:
+        return f"Channel {self.channel_id} missing for {self.slug}"
+
+    @abstractmethod
+    def embed(self, deals: list[Deal], note: str | None) -> discord.Embed: ...
+
+    def nothing(self, note: str) -> discord.Embed:
+        return nothing_embed({"slug": self.slug}, note)
+
+    async def is_active(self, db: Database) -> bool:
+        return True
+
+    async def count(self, db: Database, *, found: int, sent: int, errors: int) -> None:
+        return None
+
+    async def finished(self, db: Database) -> None:
+        return None
+
+    async def disable(self, db: Database) -> None:
+        return None
 
     @property
     def recipient(self) -> Recipient:
@@ -90,7 +122,7 @@ class Digest:
 
     @property
     def entry(self) -> Entry:
-        return Entry(self.key, self.schedule, _utc(self.config.get("last_run")))
+        return Entry(self.key, self.schedule, self.last_run)
 
     @property
     def period(self) -> datetime.timedelta:
@@ -107,12 +139,72 @@ class Digest:
         if covered is not None:
             return covered - _DAY
         start = planned - self.reach
-        created = _utc(self.config.get("created_at"))
-        return start if created is None else max(start, created - self.period)
+        return start if self.created is None else max(start, self.created - self.period)
 
     def reaching_back(self, now: datetime.datetime, periods: int = 1) -> datetime.datetime:
         """The covered time that lets the next run reach back so many periods from now."""
         return now - periods * self.period + _DAY
+
+
+@dataclass(frozen=True)
+class CategoryDigest(Digest):
+    config: dict[str, Any]
+
+    @property
+    def last_run(self) -> datetime.datetime | None:
+        return _utc(self.config.get("last_run"))
+
+    @property
+    def created(self) -> datetime.datetime | None:
+        return _utc(self.config.get("created_at"))
+
+    def embed(self, deals: list[Deal], note: str | None) -> discord.Embed:
+        return digest_embed(self.config, deals, note)
+
+    def nothing(self, note: str) -> discord.Embed:
+        return nothing_embed(self.config, note)
+
+    async def is_active(self, db: Database) -> bool:
+        async with db.conn.execute(
+            "SELECT 1 FROM category_configs WHERE id = ? AND status = 'active'",
+            (self.config["id"],),
+        ) as cur:
+            return await cur.fetchone() is not None
+
+    async def count(self, db: Database, *, found: int, sent: int, errors: int) -> None:
+        await db.update_category_stats(self.config["id"], found, sent, errors=errors)
+
+    async def finished(self, db: Database) -> None:
+        await db.update_category_last_run(self.config["id"])
+
+    async def disable(self, db: Database) -> None:
+        await db.update_category_status(self.config["guild_id"], self.slug, "disabled")
+
+
+@dataclass(frozen=True)
+class FlightDigest(Digest):
+    @classmethod
+    def configured(cls) -> FlightDigest | None:
+        """The digest of the settings; None when one of them cannot be used."""
+        channel_id, hour = Config.FLIGHT_CHANNEL_ID, Config.FLIGHT_SCHEDULE_HOUR
+        if channel_id is None or hour is None:
+            return None
+        return cls(
+            # the history of the old bot is stored under this key
+            "flights",
+            FLIGHT_SLUG,
+            channel_id,
+            Schedule("daily", hour, 0),
+            words_for(FLIGHT_SLUG, None),
+            Filters(0, None),
+        )
+
+    @property
+    def channel_problem(self) -> str:
+        return f"Flight channel {self.channel_id} not found"
+
+    def embed(self, deals: list[Deal], note: str | None) -> discord.Embed:
+        return flight_embed(deals, note, self.schedule.hour)
 
 
 @dataclass(frozen=True)
@@ -131,6 +223,7 @@ class _Try:
     note: str | None = None
     sent: int = 0
     announced: bool = False
+    no_channel: bool = False  # said once a run
     reason: str | None = None
     next_try: datetime.datetime | None = None  # not stored: a restart may send at once
 
@@ -147,6 +240,7 @@ class _Try:
                 note=None if data["note"] is None else str(data["note"]),
                 sent=int(data["sent"]),
                 announced=bool(data.get("announced")),
+                no_channel=bool(data.get("no_channel")),
                 reason=data["reason"],
             )
         except (
@@ -164,6 +258,7 @@ class _Try:
                 "note": self.note,
                 "sent": self.sent,
                 "announced": self.announced,
+                "no_channel": self.no_channel,
                 "reason": self.reason,
             }
         )
@@ -172,6 +267,9 @@ class _Try:
         # an open run without words has nothing but the page, which may be back
         wanted = not self.page_done or (item.words is None and self.note is not None)
         return wanted and (self.page_after is None or self.page_after <= now)
+
+    def collects(self, item: Digest, now: datetime.datetime) -> bool:
+        return not (self.page_done and self.feed_done) or self.asks_page(item, now)
 
     def missing(self) -> list[str]:
         """What the run has not read yet, for the log."""
@@ -195,6 +293,7 @@ class Digests:
         self.source = source
         self.outbox = outbox
         self.timetable = Timetable(db)
+        self._flights = FlightDigest.configured()
         self._tries: dict[str, _Try] = {}
         self._broken: set[str] = set()
         self._stuck: set[str] = set()
@@ -215,7 +314,7 @@ class Digests:
             runs = await self.timetable.due([item.entry for item in digests.values()], now)
             tries = await self._current_tries(runs, digests, now)
             runs = [run for run in runs if run.name in tries]
-            picked = self._pick(runs, tries, now)
+            picked = self._pick(runs, digests, tries, now)
             if picked is None:
                 return
             await self._work(picked, digests[picked.name], tries[picked.name], now)
@@ -258,20 +357,34 @@ class Digests:
         item = await self._find(category_id)
         if item is None:
             return None
+        return await self._preview(item.slug, item.words, item.filters, item.reach)
+
+    async def preview_flights(self) -> Preview:
+        """Works without usable settings, too."""
+        words = words_for(FLIGHT_SLUG, None)
+        return await self._preview(FLIGHT_SLUG, words, Filters(0, None), _STALE_AFTER)
+
+    async def _preview(
+        self,
+        slug: str,
+        words: DigestWords | None,
+        filters: Filters,
+        reach: datetime.timedelta,
+    ) -> Preview:
         page: list[Deal] = []
         note: str | None = None
         problem: str | None = None
         try:
-            page = await self.source.group(item.slug)
+            page = await self.source.group(slug)
         except SourceUnavailable as exc:
             problem = outage(exc)
             note = f"⚠️ {problem}."
             if exc.problem != "down":
-                note = page_note(exc, feed=item.words is not None)
+                note = page_note(exc, feed=words is not None)
         except UnknownGroup:
             problem = "Pepper.pl has no such group"
-        feed = await self._feed_deals(item, _now() - item.reach)
-        return Preview(choose(page, feed, item.words, item.filters).deals, note, problem)
+        feed = await self._feed_deals(words, _now() - reach)
+        return Preview(choose(page, feed, words, filters).deals, note, problem)
 
     async def _active(self) -> dict[str, Digest]:
         digests: dict[str, Digest] = {}
@@ -279,23 +392,18 @@ class Digests:
             item = self._digest(config)
             if item is not None:
                 digests[item.key] = item
+        if self._flights is not None:
+            digests[self._flights.key] = self._flights
         return digests
 
-    async def _find(self, category_id: int) -> Digest | None:
+    async def _find(self, category_id: int) -> CategoryDigest | None:
         async with self.db.conn.execute(
             "SELECT * FROM category_configs WHERE id = ?", (category_id,)
         ) as cur:
             row = await cur.fetchone()
         return None if row is None else self._digest(dict(row))
 
-    async def _is_active(self, item: Digest) -> bool:
-        async with self.db.conn.execute(
-            "SELECT 1 FROM category_configs WHERE id = ? AND status = 'active'",
-            (item.category_id,),
-        ) as cur:
-            return await cur.fetchone() is not None
-
-    def _digest(self, config: dict[str, Any]) -> Digest | None:
+    def _digest(self, config: dict[str, Any]) -> CategoryDigest | None:
         key = _key(config["id"])
         try:
             schedule = Schedule.parse(
@@ -309,14 +417,14 @@ class Digests:
                 self._broken.add(key)
                 logger.error("%s (%s) has an unusable schedule: %s", key, config["slug"], e)
             return None
-        return Digest(
+        return CategoryDigest(
             key,
             config["slug"],
             config["channel_id"],
             schedule,
-            config,
             self._words_of(key, config["slug"], config["words"]),
             Filters.stored(config),
+            config,
         )
 
     def _words_of(self, key: str, slug: str, text: str | None) -> DigestWords | None:
@@ -327,16 +435,23 @@ class Digests:
         return known[1]
 
     def _pick(
-        self, runs: list[Run], tries: dict[str, _Try], now: datetime.datetime
+        self,
+        runs: list[Run],
+        digests: dict[str, Digest],
+        tries: dict[str, _Try],
+        now: datetime.datetime,
     ) -> Run | None:
-        ranked: list[tuple[bool, float, Run]] = []
+        ranked: list[tuple[tuple[bool, bool, float], Run]] = []
         for run in runs:
-            next_try = tries[run.name].next_try
-            if next_try is None or next_try <= now:
-                ranked.append((next_try is not None, -run.planned.timestamp(), run))
+            attempt = tries[run.name]
+            if attempt.next_try is None or attempt.next_try <= now:
+                # what is only left to send need not wait for the page of another digest
+                collects = attempt.collects(digests[run.name], now)
+                rank = (attempt.next_try is not None, collects, -run.planned.timestamp())
+                ranked.append((rank, run))
         if not ranked:
             return None
-        return min(ranked, key=lambda item: item[:2])[2]
+        return min(ranked, key=lambda item: item[0])[1]
 
     async def _current_tries(
         self, runs: list[Run], digests: dict[str, Digest], now: datetime.datetime
@@ -407,7 +522,7 @@ class Digests:
         try:
             reason = await self._try_run(run, item, attempt, now)
         except Exception as e:
-            logger.error("Category %s error: %s", item.slug, e, exc_info=True)
+            logger.error("%s (%s) error: %s", item.key, item.slug, e, exc_info=True)
             await self._count(item, errors=1)
             reason = f"{type(e).__name__}: {e}"
         if reason is None:
@@ -421,10 +536,10 @@ class Digests:
         self, run: Run, item: Digest, attempt: _Try, now: datetime.datetime
     ) -> str | None:
         """Why the run stays open; None when it is done, or its digest removed or paused."""
-        if not (attempt.page_done and attempt.feed_done) or attempt.asks_page(item, now):
+        if attempt.collects(item, now):
             if not await self._collect(run, item, attempt, now):
                 return None
-        if not await self._is_active(item):
+        if not await item.is_active(self.db):
             return None
         outcome = await self._flush(run, item, attempt)
         reasons = attempt.missing()
@@ -445,7 +560,7 @@ class Digests:
         logger.info(
             "%s: run of %s done, %d deals sent", item.key, _local(run.planned), attempt.sent
         )
-        await self.db.update_category_last_run(item.category_id)
+        await item.finished(self.db)
         return None
 
     async def _collect(
@@ -467,9 +582,11 @@ class Digests:
         covered = attempt.feed_done or item.words is None or await self._feed_covers(run.planned)
         offers_feed = item.words is not None and not attempt.feed_done
         if offers_feed:
-            feed = await self._feed_deals(item, item.feed_start(run.planned, run.covered))
+            feed = await self._feed_deals(
+                item.words, item.feed_start(run.planned, run.covered)
+            )
 
-        if not await self._is_active(item):
+        if not await item.is_active(self.db):
             return False
         choice = choose(page, feed, item.words, item.filters)
         found = await self.outbox.offer(
@@ -512,8 +629,10 @@ class Digests:
         last_read = (await self.source.status()).feed.last_read
         return last_read is not None and last_read >= planned - _FEED_SLACK
 
-    async def _feed_deals(self, item: Digest, start: datetime.datetime) -> list[Deal]:
-        if item.words is None:
+    async def _feed_deals(
+        self, words: DigestWords | None, start: datetime.datetime
+    ) -> list[Deal]:
+        if words is None:
             return []
         return await self.source.kept_deals(_now() - start)
 
@@ -541,7 +660,7 @@ class Digests:
         self, item: Digest, *, found: int = 0, sent: int = 0, errors: int = 0
     ) -> None:
         try:
-            await self.db.update_category_stats(item.category_id, found, sent, errors=errors)
+            await item.count(self.db, found=found, sent=sent, errors=errors)
         except Exception as exc:
             logger.warning("%s (%s): statistics not saved: %s", item.key, item.slug, exc)
 
@@ -553,7 +672,7 @@ class Digests:
         )
         outcome = await self.outbox.flush(
             item.recipient,
-            lambda deals: digest_embed(item.config, deals, attempt.note),
+            lambda deals: item.embed(deals, attempt.note),
             limit=limit,
         )
         if outcome.sent > 0:
@@ -561,9 +680,9 @@ class Digests:
             attempt.sent += outcome.sent
             await self._save(run, item, attempt)
         if outcome.unknown_channel:
-            await self._disable(item)
+            await self._channel_missing(item, attempt)
         if outcome.sent > 0:
-            logger.info("Sent %d deals for category %s", outcome.sent, item.slug)
+            logger.info("%s (%s): sent %d deals", item.key, item.slug, outcome.sent)
             await self._count(item, sent=outcome.sent)
         return outcome
 
@@ -573,7 +692,7 @@ class Digests:
         if not await self._save(run, item, attempt):
             attempt.announced = False
             return "progress not saved"
-        outcome = await self.outbox.announce(item.recipient, nothing_embed(item.config, note))
+        outcome = await self.outbox.announce(item.recipient, item.nothing(note))
         if outcome.uncertain:
             logger.warning(
                 "%s (%s): the announcement may have arrived, it is not repeated",
@@ -584,9 +703,11 @@ class Digests:
         attempt.announced = False
         await self._save(run, item, attempt)
         if outcome.unknown_channel:
-            await self._disable(item)
+            await self._channel_missing(item, attempt)
         return outcome.reason
 
-    async def _disable(self, item: Digest) -> None:
-        logger.warning("Channel %d missing for %s", item.channel_id, item.slug)
-        await self.db.update_category_status(item.config["guild_id"], item.slug, "disabled")
+    async def _channel_missing(self, item: Digest, attempt: _Try) -> None:
+        if not attempt.no_channel:
+            attempt.no_channel = True
+            logger.warning(item.channel_problem)
+        await item.disable(self.db)

@@ -6,18 +6,19 @@ import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+# utils.config reads the settings, and reports bad ones, when it is imported
+load_dotenv()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+
 from utils.db import Database
 from utils.digests import Digests
 from utils.outbox import Outbox
 from utils.scraper import PepperScraper
 from utils.source import PepperSource
 
-load_dotenv()
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
 logger = logging.getLogger("PepperBot")
 
 COGS = [

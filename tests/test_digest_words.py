@@ -168,7 +168,7 @@ def test_old_page_deal_waits_until_the_page_answers(sim: Sim) -> None:
     sim.discord.heal()
     sim.run_until(f"{NEXT_DAY} 09:40")
     assert counts(sim, old) == [0], f"an old deal was sent without the page: {digest_times(sim)}"
-    [(progress,)] = sim.sql("SELECT progress FROM digest_runs")
+    [(progress,)] = sim.sql("SELECT progress FROM digest_runs WHERE digest = 'category:1'")
     assert "1 deals waiting: older deals wait for the group page" in json.loads(progress)["reason"]
     sim.site.heal()
     sim.run_until(f"{NEXT_DAY} 10:00")
@@ -312,7 +312,7 @@ def test_refused_announcement_comes_later_once(sim: Sim, fault: str) -> None:
         sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
         reason = "HTTP 403"
     sim.run_until(f"{DAY} 09:10")
-    [(progress,)] = sim.sql("SELECT progress FROM digest_runs")
+    [(progress,)] = sim.sql("SELECT progress FROM digest_runs WHERE digest = 'category:1'")
     assert json.loads(progress)["reason"].startswith(f"announcement failed: {reason}")
     assert json.loads(progress)["announced"] is False
     sim.discord.heal()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -95,9 +96,13 @@ def _title(category: dict[str, Any]) -> str:
     return f"{get_category_emoji(slug)} {category.get('name') or slug}"
 
 
+def _any_temperature(deals: list[Deal]) -> bool:
+    return any(deal.temperature is not None for deal in deals)
+
+
 def _summary(deals: list[Deal]) -> str:
     text = f"Found **{len(deals)}** new {'deal' if len(deals) == 1 else 'deals'}."
-    if any(deal.temperature is not None for deal in deals):
+    if _any_temperature(deals):
         text += " Hottest:"
     return text
 
@@ -108,7 +113,7 @@ def _short_link(deal: Deal) -> str:
     return f"{Config.BASE_URL}/share-deal/{deal.thread_id}"
 
 
-def _add_deal(embed: discord.Embed, number: int, deal: Deal) -> None:
+def _add_deal(embed: discord.Embed, number: int, deal: Deal, *, shop: str, view: str) -> None:
     title = deal.title
     if len(title) > _TITLE_CUT:
         title = title[:_TITLE_CUT] + "…"
@@ -117,30 +122,47 @@ def _add_deal(embed: discord.Embed, number: int, deal: Deal) -> None:
         temp = int(deal.temperature)
         parts.append(f"{temperature_icon(temp)} {temp}°")
     if deal.merchant:
-        parts.append(f"🪐 {deal.merchant[:_MERCHANT_CUT]}")
+        parts.append(f"{shop} {deal.merchant[:_MERCHANT_CUT]}")
     embed.add_field(
         name=f"{number}. {title}",
-        value=f"{' | '.join(parts)}\n[🔗 View deal]({_short_link(deal)})",
+        value=f"{' | '.join(parts)}\n[🔗 {view}]({_short_link(deal)})",
         inline=False,
     )
+
+
+def _embed(
+    title: str, summary: str, deals: list[Deal], note: str | None, *, shop: str, view: str
+) -> discord.Embed:
+    description = summary if note is None else f"{summary}\n{note}"
+    embed = discord.Embed(title=title, description=description, color=Config.COLOR_PRIMARY)
+    for number, deal in enumerate(deals, 1):
+        _add_deal(embed, number, deal, shop=shop, view=view)
+    picture = next((deal.picture for deal in deals if deal.picture), None)
+    if picture:
+        embed.set_thumbnail(url=picture)
+    return embed
 
 
 def digest_embed(
     category: dict[str, Any], deals: list[Deal], note: str | None = None
 ) -> discord.Embed:
-    description = _summary(deals)
-    if note is not None:
-        description += f"\n{note}"
-    embed = discord.Embed(
-        title=_title(category), description=description, color=Config.COLOR_PRIMARY
+    embed = _embed(_title(category), _summary(deals), deals, note, shop="🪐", view="View deal")
+    return embed.set_footer(text=f"Pepper.pl • {format_schedule(category)}")
+
+
+def flight_embed(deals: list[Deal], note: str | None, hour: int | None) -> discord.Embed:
+    today = datetime.datetime.now(Config.TIMEZONE).date()
+    summary = f"Znaleziono **{len(deals)}** okazji."
+    if _any_temperature(deals):
+        summary += " Najlepsze:"
+    footer = "Pepper.pl Bot"
+    if hour is not None:
+        footer += f" • Aktualizacja codzienna o {hour:02d}:00"
+    embed = _embed(
+        f"✈️ Dzienny Raport Lotniczy - {today}", summary, deals, note,
+        shop="🏪", view="Zobacz okazję",
     )
-    for number, deal in enumerate(deals, 1):
-        _add_deal(embed, number, deal)
-    embed.set_footer(text=f"Pepper.pl • {format_schedule(category)}")
-    picture = next((deal.picture for deal in deals if deal.picture), None)
-    if picture:
-        embed.set_thumbnail(url=picture)
-    return embed
+    return embed.set_footer(text=footer)
 
 
 def nothing_embed(category: dict[str, Any], note: str) -> discord.Embed:

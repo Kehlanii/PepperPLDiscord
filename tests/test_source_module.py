@@ -1199,37 +1199,21 @@ def test_bad_group_slug_command_leaves_the_pages_alone(sim: Sim, command: str) -
 def test_flight_digest_retries_after_a_server_error(sim: Sim) -> None:
     sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
     sim.boot(f"{DAY} 07:30")
-    deal = Deal(1400001, "Lot do Rzymu", published=f"{DAY} 06:00", groups=(FLIGHT_SLUG,))
+    deal = Deal(
+        1400001, "Lot do Rzymu", published=f"{DAY} 06:00", groups=(FLIGHT_SLUG,),
+        feed_from="2028-01-01 00:00",
+    )
     sim.site.add(deal)
     sim.site.fail(503, f"/grupa/{FLIGHT_SLUG}")
-    sim.run_until(f"{DAY} 09:02")
+    sim.run_until(f"{DAY} 08:20")
     sim.site.heal()
-    sim.run_until(f"{DAY} 09:20")
+    sim.run_until(f"{DAY} 10:30")
     messages = sim.discord.sent(channel=FLIGHT_CHANNEL)
     got = sim.discord.delivered(deal, channel=FLIGHT_CHANNEL)
     assert (len(messages), len(got)) == (1, 1), (
-        f"by 09:20 the flight digest sent {len(messages)} messages and showed deal {deal.id} "
+        f"by 10:30 the flight digest sent {len(messages)} messages and showed deal {deal.id} "
         f"{len(got)} times, expected 1 and 1"
     )
-
-
-def test_flight_digest_gives_up_after_three_tries(sim: Sim) -> None:
-    sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
-    sim.boot(f"{DAY} 07:30")
-    sim.site.add(Deal(1400001, "Lot do Rzymu", published=f"{DAY} 06:00", groups=(FLIGHT_SLUG,)))
-    sim.site.fail(503, f"/grupa/{FLIGHT_SLUG}")
-    mark = len(sim.site.requests)
-    sim.run_until(f"{DAY} 10:30")
-    asked = flight_requests(sim, mark)
-    assert len(asked) == 3, (
-        f"the flight digest asked {len(asked)} times with 503 all morning: "
-        f"{[(request.at.strftime('%H:%M'), request.status) for request in asked]}"
-    )
-    waits = [asked[index + 1].at - asked[index].at for index in range(2)]
-    tolerance = datetime.timedelta(seconds=10)
-    five_minutes = datetime.timedelta(minutes=5)
-    wrong = [wait for wait in waits if abs(wait - five_minutes) > tolerance]
-    assert not wrong, f"the three tries were {waits} apart, expected about 5 minutes"
 
 
 def test_flight_digest_does_not_retry_a_refusal(sim: Sim) -> None:
@@ -1246,28 +1230,15 @@ def test_flight_digest_does_not_retry_a_refusal(sim: Sim) -> None:
     )
 
 
-def test_manual_flight_call_does_not_retry_a_server_error(sim: Sim) -> None:
-    sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
-    sim.boot(f"{DAY} 07:30")
-    sim.run_until(f"{DAY} 07:31")
-    sim.site.fail(503, f"/grupa/{FLIGHT_SLUG}")
-    mark = len(sim.site.requests)
-    result = sim.call(lambda bot: bot.scraper.get_flight_deals(for_digest=False))
-    asked = flight_requests(sim, mark)
-    assert (result["success"], len(asked)) == (False, 1), (
-        f"a manual flight call returned success {result['success']!r} after {len(asked)} requests"
-    )
-
-
-def test_group_digest_does_not_retry_a_server_error(sim: Sim) -> None:
+def test_group_command_does_not_retry_a_server_error(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
     sim.run_until(f"{DAY} 10:01")
     sim.site.fail(503, "/grupa")
     mark = len(sim.site.requests)
-    result = sim.call(lambda bot: bot.scraper.get_group_deals(SLUG, for_digest=True))
+    result = sim.call(lambda bot: bot.scraper.get_group_deals(SLUG))
     asked = page_requests(sim, mark)
     assert (result["success"], len(asked)) == (False, 1), (
-        f"a category digest returned success {result['success']!r} after {len(asked)} requests"
+        f"a group command returned success {result['success']!r} after {len(asked)} requests"
     )
 
 

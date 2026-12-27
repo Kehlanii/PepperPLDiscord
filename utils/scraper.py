@@ -16,10 +16,6 @@ from .source import HEADERS, PepperSource, SourceUnavailable, UnknownGroup
 
 logger = logging.getLogger("PepperBot.Scraper")
 
-FLIGHT_SLUG = "bilety-lotnicze"
-FLIGHT_DIGEST_TRIES = 3
-FLIGHT_DIGEST_RETRY_SECONDS = 300.0
-
 
 def _deal_dict(deal: Deal) -> dict[str, Any]:
     return {
@@ -53,26 +49,8 @@ class PepperScraper:
     async def get_hot_deals(self, limit: int = 7) -> dict[str, Any]:
         return await self._page_result(self.source.front_page, limit)
 
-    async def get_group_deals(
-        self, slug: str, limit: int = 7, *, for_digest: bool = False
-    ) -> dict[str, Any]:
-        return await self._page_result(
-            lambda: self.source.group(slug, for_digest=for_digest),
-            limit,
-            slug=slug,
-            for_digest=for_digest,
-        )
-
-    async def get_flight_deals(
-        self, limit: int = 10, *, for_digest: bool = False
-    ) -> dict[str, Any]:
-        return await self._page_result(
-            lambda: self.source.group(FLIGHT_SLUG, for_digest=for_digest),
-            limit,
-            slug=FLIGHT_SLUG,
-            for_digest=for_digest,
-            tries=FLIGHT_DIGEST_TRIES if for_digest else 1,
-        )
+    async def get_group_deals(self, slug: str, limit: int = 7) -> dict[str, Any]:
+        return await self._page_result(lambda: self.source.group(slug), limit, slug=slug)
 
     async def _page_result(
         self,
@@ -80,35 +58,22 @@ class PepperScraper:
         limit: int,
         *,
         slug: str | None = None,
-        for_digest: bool = False,
-        tries: int = 1,
     ) -> dict[str, Any]:
-        result: dict[str, Any] = {"success": False, "error": "no answer", "deals": []}
-        for attempt in range(tries):
-            try:
-                deals = await fetch()
-            except SourceUnavailable as exc:
-                result = {"success": False, "error": str(exc), "deals": []}
-                if exc.problem != "down" or attempt + 1 >= tries:
-                    return result
-                await asyncio.sleep(FLIGHT_DIGEST_RETRY_SECONDS)
-            except UnknownGroup as exc:
-                if for_digest:
-                    logger.warning("digest group %s has no page: %s", slug, exc)
-                return {"success": False, "error": "HTTP 404", "deals": []}
-            except Exception as exc:
-                logger.error("%s fetch failed: %s", slug or "front page", exc, exc_info=True)
-                return {"success": False, "error": str(exc), "deals": []}
-            else:
-                deals_out = [deal for deal in deals if not deal.expired]
-                kept = deals_out[:limit]
-                return {
-                    "success": True,
-                    "deals": [_deal_dict(deal) for deal in kept],
-                    "source_deals": kept,
-                    "total": len(deals_out),
-                }
-        return result
+        try:
+            deals = await fetch()
+        except SourceUnavailable as exc:
+            return {"success": False, "error": str(exc), "deals": []}
+        except UnknownGroup:
+            return {"success": False, "error": "HTTP 404", "deals": []}
+        except Exception as exc:
+            logger.error("%s fetch failed: %s", slug or "front page", exc, exc_info=True)
+            return {"success": False, "error": str(exc), "deals": []}
+        deals_out = [deal for deal in deals if not deal.expired]
+        return {
+            "success": True,
+            "deals": [_deal_dict(deal) for deal in deals_out[:limit]],
+            "total": len(deals_out),
+        }
 
     async def _fetch_and_parse(
         self, url: str, limit: int, context: str, retries: int = 3,

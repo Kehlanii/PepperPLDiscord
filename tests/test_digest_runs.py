@@ -331,7 +331,7 @@ def test_each_replaced_run_is_logged_once(sim: Sim, fault: str, restarts: bool) 
     if restarts:
         sim.boot(sim.now + MINUTE)
         sim.run_for(minutes=20)
-    logged = warnings(sim, "was not done")
+    logged = [text for text in warnings(sim, "was not done") if not text.startswith("flights")]
     assert len(logged) == 3, f"warnings were {logged}"
     for day, text in zip((12, 13, 14), logged, strict=True):
         start_of_text = f"category:1 ({SLUG}): run of 2027-01-{day} 09:00 was not done: {reason}"
@@ -356,7 +356,8 @@ def test_runs_missed_while_the_bot_was_off_are_logged_once(sim: Sim, failed_firs
         f"category:1 ({SLUG}): missed {count} run(s) from {first} 09:00 to 2027-01-14 09:00, "
         "one late digest instead"
     )
-    assert warnings(sim, "missed") == [expected]
+    missed = [text for text in warnings(sim, "missed") if not text.startswith("flights")]
+    assert missed == [expected]
     assert len(warnings(sim, "was not done")) == int(failed_first)
     sim.site.heal()
     sim.run_for(minutes=20)

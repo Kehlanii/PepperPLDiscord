@@ -1,5 +1,22 @@
+import logging
 import os
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger("PepperBot.Config")
+
+
+def _flight_setting(name: str, default: str, least: int, most: int | None = None) -> int | None:
+    """None when the value cannot be used: a bad setting must not stop the bot."""
+    text = os.getenv(name, "").strip() or default
+    try:
+        value = int(text)
+    except ValueError:
+        value = None
+    if value is None or value < least or (most is not None and value > most):
+        wanted = "a channel id" if most is None else f"a number from {least} to {most}"
+        logger.error("%s=%r is not %s: no scheduled flight digest", name, text, wanted)
+        return None
+    return value
 
 
 class Config:
@@ -23,8 +40,8 @@ class Config:
     TIMEZONE = ZoneInfo("Europe/Warsaw")
 
     # From .env with hardcoded fallback for backwards compat
-    FLIGHT_CHANNEL_ID = int(os.getenv("FLIGHT_CHANNEL_ID", "1448267942826475574"))
-    FLIGHT_SCHEDULE_HOUR = int(os.getenv("FLIGHT_SCHEDULE_HOUR", "8"))
+    FLIGHT_CHANNEL_ID = _flight_setting("FLIGHT_CHANNEL_ID", "1448267942826475574", 1)
+    FLIGHT_SCHEDULE_HOUR = _flight_setting("FLIGHT_SCHEDULE_HOUR", "8", 0, 23)
 
     WATCH_INTERVAL_MINUTES = 15
 

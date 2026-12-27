@@ -9,6 +9,7 @@ from utils.digest_content import (
     Filters,
     choose,
     digest_embed,
+    flight_embed,
     noted_outage,
     nothing_embed,
     page_note,
@@ -181,6 +182,34 @@ def test_embed_keeps_the_limits_of_discord() -> None:
         assert len(str(field.name)) <= 256
         assert len(str(field.value)) <= 1024
         assert str(deal.thread_id) in str(field.value)
+
+
+def test_flight_embed() -> None:
+    deals = [make_deal(temperature=120.7), make_deal(2, price=0.0, merchant=None)]
+    embed = flight_embed(deals, "Uwaga.", 7)
+    assert str(embed.title).startswith("✈️ Dzienny Raport Lotniczy - ")
+    assert embed.description == "Znaleziono **2** okazji. Najlepsze:\nUwaga."
+    assert embed.footer.text == "Pepper.pl Bot • Aktualizacja codzienna o 07:00"
+    assert [field.value for field in embed.fields] == [
+        "💰 **10 zł** | 🔥 120° | 🏪 x-kom\n"
+        "[🔗 Zobacz okazję](https://www.pepper.pl/promocje/okazja-1400001)",
+        "💰 **za darmo**\n[🔗 Zobacz okazję](https://www.pepper.pl/promocje/okazja-1400002)",
+    ]
+
+
+def test_flight_embed_without_temperature_or_hour() -> None:
+    embed = flight_embed([make_deal(title="a" * 81)], None, None)
+    assert embed.description == "Znaleziono **1** okazji."
+    assert embed.footer.text == "Pepper.pl Bot"
+    assert embed.fields[0].name == "1. " + "a" * 80 + "…"
+
+
+@pytest.mark.parametrize("kind", ["category", "flights"])
+def test_embed_shortens_a_long_link(kind: str) -> None:
+    link = f"https://www.pepper.pl/promocje/{'a' * 900}-1400001"
+    deal = Deal(1400001, "Lot", link, EIGHT)
+    embed = digest_embed(CATEGORY, [deal]) if kind == "category" else flight_embed([deal], None, 8)
+    assert "(https://www.pepper.pl/share-deal/1400001)" in str(embed.fields[0].value)
 
 
 @pytest.mark.parametrize(

@@ -54,7 +54,7 @@ indent-style = "space"
 [tool.mypy]
 python_version = "3.10"
 # grows with every rewritten module until it covers the whole bot
-files = ["tests", "cogs/digests.py", "utils/db.py", "utils/deal.py", "utils/digest_content.py", "utils/digests.py", "utils/migrations.py", "utils/alerts.py", "utils/outbox.py", "utils/phrases.py", "utils/pricing.py", "utils/source.py", "utils/source_parsers.py", "utils/timetable.py", "utils/words.py"]
+files = ["tests", "cogs/digests.py", "cogs/flights.py", "utils/config.py", "utils/db.py", "utils/deal.py", "utils/digest_content.py", "utils/digests.py", "utils/migrations.py", "utils/alerts.py", "utils/outbox.py", "utils/phrases.py", "utils/pricing.py", "utils/source.py", "utils/source_parsers.py", "utils/timetable.py", "utils/words.py"]
 follow_imports = "silent"
 disallow_untyped_defs = true
 warn_return_any = true
