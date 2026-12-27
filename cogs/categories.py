@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -12,7 +13,7 @@ from utils.channels import find_channel
 from utils.config import Config
 from utils.deal import Deal
 from utils.digest_content import digest_embed, outage
-from utils.embeds import safe_delete, temperature_icon
+from utils.embeds import cut, safe_delete, temperature_icon
 from utils.permissions import answer_command_error, is_admin
 from utils.pricing import price_label
 from utils.source import SourceUnavailable, UnknownGroup
@@ -30,6 +31,9 @@ _WORDS_WIDTHS = (100, 60, 25)
 _LIST_LIMIT = 5900
 _PREVIEW_DEALS = 3
 _TITLE_WIDTH = 60
+_ECHO_WIDTH = 100
+_INTEGER = re.compile(r"[0-9]+")
+_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+")
 
 
 @dataclass(frozen=True)
@@ -38,9 +42,17 @@ class _Created:
     warning: str | None = None
 
 
-def _cut(text: str, width: int) -> str:
-    line = " ".join(text.split())
-    return line if len(line) <= width else line[: width - 1] + "…"
+def _not_found(slug: str) -> str:
+    return f"⚠️ **{cut(slug, _ECHO_WIDTH)}** not found."
+
+
+def _parse_number(raw: str, *, integer: bool) -> int | float | None:
+    if (_INTEGER if integer else _NUMBER).fullmatch(raw) is None:
+        return None
+    if integer:
+        return int(raw)
+    value = float(raw)
+    return value if math.isfinite(value) else None
 
 
 def _guild_id(interaction: discord.Interaction) -> int:
@@ -89,7 +101,7 @@ class CategoriesCog(commands.Cog):
         except UnknownGroup:
             return f"❌ **{slug[:50]}** not found on Pepper.pl"
         except SourceUnavailable as exc:
-            return f"⚠️ {outage(exc)}: **{slug}** cannot be checked now."
+            return f"⚠️ {outage(exc)}: **{cut(slug, _ECHO_WIDTH)}** cannot be checked now."
         live = [deal for deal in deals if not deal.expired]
         if not live:
             return f"✅ Found: **{slug}**\n📭 No deals currently."
@@ -109,7 +121,7 @@ class CategoriesCog(commands.Cog):
             if deal.merchant:
                 parts.append(f"🪐 {deal.merchant}")
             embed.add_field(
-                name=f"{i}. {_cut(deal.title, _TITLE_WIDTH)}",
+                name=f"{i}. {cut(deal.title, _TITLE_WIDTH)}",
                 value=" | ".join(parts),
                 inline=False,
             )
@@ -130,6 +142,8 @@ class CategoriesCog(commands.Cog):
         words: str | None,
     ) -> _Created | str:
         """Returns the refusal as text when nothing was created."""
+        if min_temp < 0 or (max_price is not None and max_price < 0):
+            return "❌ Prices and temperatures cannot be negative."
         slug = slug.lower().strip()
         if words is not None:
             try:
@@ -158,7 +172,7 @@ class CategoriesCog(commands.Cog):
             if refusal is not None:
                 return refusal
 
-        refusal = await catmgr.validate_channel(self.bot, channel)
+        refusal = await catmgr.validate_channel(channel)
         if refusal is not None:
             return refusal
 
@@ -200,7 +214,7 @@ class CategoriesCog(commands.Cog):
         if category:
             await self.bot.digests.words_given(category["id"])
         if not await self.bot.db.update_category_words(guild_id, slug, words):
-            return f"⚠️ **{slug}** not found."
+            return _not_found(slug)
         return f"✅ Words of **{slug}**:\n🔎 {catmgr.words_text(slug, words)}"
 
     async def _remove(self, guild_id: int, slug: str) -> bool:
@@ -235,7 +249,7 @@ class CategoriesCog(commands.Cog):
             filter_str = " | ".join(filters) or "No filters"
             sched = catmgr.format_schedule(cat)
             icon = "✅" if cat["status"] == "active" else "⏸️"
-            words = _cut(f"🔎 {catmgr.words_text(cat['slug'], cat['words'])}", words_width)
+            words = cut(f"🔎 {catmgr.words_text(cat['slug'], cat['words'])}", words_width)
             embed.add_field(
                 name=f"{i}. {emoji} {cat['slug']}",
                 value=f"{icon} {sched}\n📍 <#{cat['channel_id']}>\n{filter_str}\n{words}",
@@ -326,18 +340,29 @@ class CategoriesCog(commands.Cog):
             )
             return
 
-        day, date, min_temp, max_price = None, None, 0, None
+        day: str | None = None
+        date: int | None = None
+        min_temp = 0
+        max_price: float | None = None
         for part in parts:
             if part.startswith("min:"):
-                try:
-                    min_temp = int(part[4:])
-                except ValueError:
-                    pass
+                parsed = _parse_number(part[4:], integer=True)
+                if parsed is None:
+                    await message.reply(
+                        f"❌ Cannot read `{cut(part, 30)}`. Example: `min:100`",
+                        delete_after=10,
+                    )
+                    return
+                min_temp = int(parsed)
             elif part.startswith("max:"):
-                try:
-                    max_price = float(part[4:])
-                except ValueError:
-                    pass
+                parsed = _parse_number(part[4:], integer=False)
+                if parsed is None:
+                    await message.reply(
+                        f"❌ Cannot read `{cut(part, 30)}`. Example: `max:500`",
+                        delete_after=10,
+                    )
+                    return
+                max_price = float(parsed)
             elif part.lower() in WEEKDAYS:
                 day = part.lower()
             elif (
@@ -377,7 +402,7 @@ class CategoriesCog(commands.Cog):
         removed = await self._remove(guild.id, slug)
         msg = (
             f"🗑️ Removed: **{slug}**" if removed
-            else f"⚠️ **{slug}** not found."
+            else _not_found(slug)
         )
         await message.reply(msg, delete_after=10)
         await safe_delete(message)
@@ -405,7 +430,7 @@ class CategoriesCog(commands.Cog):
             label = "Paused" if new_status == "paused" else "Resumed"
             await message.reply(f"{icon} {label}: **{slug}**", delete_after=10)
         else:
-            await message.reply(f"⚠️ **{slug}** not found.", delete_after=10)
+            await message.reply(_not_found(slug), delete_after=10)
         await safe_delete(message)
 
     async def _text_trigger(
@@ -414,7 +439,7 @@ class CategoriesCog(commands.Cog):
         slug = slug.strip().lower()
         cat = await self.bot.db.get_category_by_slug(guild.id, slug)
         if not cat:
-            await message.reply(f"⚠️ **{slug}** not found.", delete_after=10)
+            await message.reply(_not_found(slug), delete_after=10)
             return
         await message.reply(f"⚡ Triggering: **{slug}**...", delete_after=5)
         sent, text = await self._preview_digest(cat)
@@ -535,7 +560,7 @@ class CategoriesCog(commands.Cog):
             )
         else:
             await interaction.followup.send(
-                f"⚠️ **{slug}** not found.", ephemeral=True,
+                _not_found(slug), ephemeral=True,
             )
 
     @category_group.command(
@@ -571,7 +596,7 @@ class CategoriesCog(commands.Cog):
         )
         if not cat:
             await interaction.followup.send(
-                f"⚠️ **{slug}** not found.", ephemeral=True,
+                _not_found(slug), ephemeral=True,
             )
             return
         await interaction.followup.send(
@@ -599,7 +624,7 @@ class CategoriesCog(commands.Cog):
             )
         else:
             await interaction.response.send_message(
-                f"⚠️ **{slug}** not found.", ephemeral=True,
+                _not_found(slug), ephemeral=True,
             )
 
     @category_group.command(
@@ -616,7 +641,7 @@ class CategoriesCog(commands.Cog):
         cat = await self.bot.db.get_category_by_slug(guild_id, slug) if updated else None
         if cat is None:
             await interaction.response.send_message(
-                f"⚠️ **{slug}** not found.", ephemeral=True,
+                _not_found(slug), ephemeral=True,
             )
             return
         await interaction.response.send_message(

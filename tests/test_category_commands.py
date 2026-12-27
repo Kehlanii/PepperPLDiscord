@@ -10,6 +10,7 @@ from support.sim import Sim, require
 from support.steps import add_schedule, says_blocked_since
 
 from utils.deal import Deal as StoredDeal
+from utils.embeds import cut
 
 SLUG = "podzespoly-komputerowe"
 UNKNOWN_SLUG = "nie-ma-takiej-grupy"
@@ -283,6 +284,90 @@ def test_text_add_takes_the_channel_only_from_the_guild(sim: Sim) -> None:
     accepted = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{OTHER_CHANNEL}>")
     assert "✅ Added:" in accepted, f"the bot answered {accepted!r}"
     assert sim.sql("SELECT slug FROM category_configs") == [(SLUG,)]
+
+
+@pytest.mark.parametrize(
+    ("part", "example"),
+    [
+        pytest.param("min:abc", "min:100", id="min_letters"),
+        pytest.param("max:1,299", "max:500", id="max_comma"),
+        pytest.param("min:-5", "min:100", id="min_negative"),
+        pytest.param("max:-5", "max:500", id="max_negative"),
+        pytest.param("min:nan", "min:100", id="min_nan"),
+        pytest.param("max:nan", "max:500", id="max_nan"),
+        pytest.param("min:inf", "min:100", id="min_inf"),
+        pytest.param("max:inf", "max:500", id="max_inf"),
+        pytest.param("min:1.5", "min:100", id="min_decimal"),
+        pytest.param("max:1e3", "max:500", id="max_exponent"),
+        pytest.param("max:" + "x" * 40, "max:500", id="max_long"),
+    ],
+)
+def test_text_add_refuses_unreadable_limits(sim: Sim, part: str, example: str) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    answer = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> {part}")
+    expected = f"❌ Cannot read `{cut(part, 30)}`. Example: `{example}`"
+    assert answer == expected, f"the bot answered {answer!r}"
+    assert configs(sim) == [], f"a category was created: {configs(sim)}"
+
+
+def test_text_add_keeps_zero_and_decimal_limits(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(
+        group_deal(1),
+        Deal(
+            id=1400002,
+            title="Okazja numer 2",
+            published=f"{DAY} 07:00",
+            temperature=300,
+            price=99.99,
+            groups=("monitory",),
+        ),
+    )
+    first = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> min:0 max:0")
+    assert "✅ Added:" in first, f"the bot answered {first!r}"
+    second = said(
+        sim, ADMIN,
+        f"p cat add:monitory daily 10:00 <#{CHANNEL}> min:0 max:99.99",
+    )
+    assert "✅ Added:" in second, f"the bot answered {second!r}"
+    assert sim.sql(
+        "SELECT slug, min_temperature, max_price FROM category_configs ORDER BY id"
+    ) == [(SLUG, 0, 0.0), ("monitory", 0, 99.99)]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"max_price": -1.0}, id="negative_price"),
+        pytest.param({"min_temp": -1}, id="negative_temp"),
+        pytest.param({"max_price": -0.01, "min_temp": -5}, id="both_negative"),
+    ],
+)
+def test_slash_category_add_refuses_negative_limits(
+    sim: Sim, options: dict[str, Any]
+) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    answer = slashed(
+        sim, ADMIN, "category add",
+        slug=SLUG, frequency="daily", time="09:00", **options,
+    )
+    assert answer == "❌ Prices and temperatures cannot be negative.", (
+        f"the bot answered {answer!r}"
+    )
+    assert configs(sim) == [], f"a category was created: {configs(sim)}"
+
+
+def test_pause_with_a_long_slug_is_answered(sim: Sim) -> None:
+    boot(sim)
+    slug = "a" * 1900
+    mark = len(sim.logs)
+    answer = said(sim, ADMIN, f"p cat pause:{slug}")
+    expected = f"⚠️ **{slug[:99]}…** not found."
+    assert answer == expected, f"the bot answered {answer!r}"
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR, since=mark)]
+    assert not errors, f"the bot logged errors: {errors}"
 
 
 def test_category_group_is_guild_only(sim: Sim) -> None:

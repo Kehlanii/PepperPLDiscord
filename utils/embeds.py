@@ -18,6 +18,11 @@ def temperature_icon(temp: int) -> str:
     return "❄️"
 
 
+def cut(text: str, width: int) -> str:
+    line = " ".join(text.split())
+    return line if len(line) <= width else line[: width - 1] + "…"
+
+
 def short_link(deal: Deal, limit: int) -> str:
     if len(deal.link) <= limit:
         return deal.link

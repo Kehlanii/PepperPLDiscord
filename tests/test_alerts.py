@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 import re
 from typing import Any
 
@@ -722,6 +723,17 @@ def test_unusable_phrase_is_refused(sim: Sim, phrase: str, english: str, polish:
     assert polish in replies, f"expected {polish!r}, saw {replies}"
     stored = sim.sql("SELECT query FROM alerts")
     assert not stored, f"expected no stored alert, saw {stored}"
+
+
+def test_unwatch_with_a_long_query_is_answered(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    query = "a" * 1950
+    mark = len(sim.logs)
+    replies = replies_to(sim, f"p unwatch:{query}")
+    expected = f"⚠️ Alert **{query[:99]}…** not found.\nUse `p alerts` to see your list."
+    assert replies == [expected], f"replies were {replies!r}"
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR, since=mark)]
+    assert not errors, f"the bot logged errors: {errors}"
 
 
 def test_many_deals_go_out_in_three_messages(sim: Sim) -> None:

@@ -49,9 +49,14 @@ class FlightsCog(commands.Cog):
             return
         await message.reply("⚡ Triggering flight deals...", delete_after=5)
         channel_id = Config.FLIGHT_CHANNEL_ID
-        sent, text = await self._send_preview(
-            None if channel_id is None else await find_channel(self.bot, channel_id)
-        )
+        channel = None if channel_id is None else await find_channel(self.bot, channel_id)
+        if channel is not None and (
+            message.guild is None
+            or not isinstance(channel, (discord.abc.GuildChannel, discord.Thread))
+            or channel.guild.id != message.guild.id
+        ):
+            channel = None
+        sent, text = await self._send_preview(channel)
         if not sent:
             await message.reply(text, delete_after=15)
         await safe_delete(message)

@@ -81,9 +81,7 @@ async def validate_slug(source: PepperSource, slug: str) -> str | None:
     return f"Category '{slug}' not found on Pepper.pl"
 
 
-async def validate_channel(
-    bot: discord.Client, channel: discord.TextChannel,
-) -> str | None:
+async def validate_channel(channel: discord.TextChannel) -> str | None:
     perms = channel.permissions_for(channel.guild.me)
     if not perms.send_messages:
         return f"Missing 'Send Messages' in {channel.mention}"
