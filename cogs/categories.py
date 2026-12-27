@@ -1,7 +1,7 @@
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -9,11 +9,17 @@ from discord.ext import commands
 
 from utils import category_manager as catmgr
 from utils.config import Config
+from utils.deal import Deal
 from utils.digest_content import digest_embed, outage
 from utils.embeds import safe_delete, temperature_icon
-from utils.source import SourceUnavailable
+from utils.permissions import answer_command_error, is_admin
+from utils.pricing import price_label
+from utils.source import SourceUnavailable, UnknownGroup
 from utils.timetable import WEEKDAYS
 from utils.words import DigestWords, words_for
+
+if TYPE_CHECKING:
+    from bot import PepperBot
 
 logger = logging.getLogger("PepperBot.Categories")
 
@@ -21,6 +27,8 @@ _WORDS_OPTION = re.compile(r"words:", re.IGNORECASE)
 _WORDS_WIDTHS = (100, 60, 25)
 # Discord allows 6000 characters
 _LIST_LIMIT = 5900
+_PREVIEW_DEALS = 3
+_TITLE_WIDTH = 60
 
 
 @dataclass(frozen=True)
@@ -34,29 +42,42 @@ def _cut(text: str, width: int) -> str:
     return line if len(line) <= width else line[: width - 1] + "…"
 
 
+def _guild_id(interaction: discord.Interaction) -> int:
+    guild_id = interaction.guild_id
+    if guild_id is None:
+        raise RuntimeError("category command outside a guild")
+    return guild_id
+
+
 class CategoriesCog(commands.Cog):
     category_group = app_commands.Group(
         name="category",
         description="Manage automated category notifications",
+        guild_only=True,
     )
 
-    def __init__(self, bot: commands.Bot):
+    def __init__(self, bot: "PepperBot") -> None:
         self.bot = bot
+
+    async def _digest_channel(self, channel_id: int) -> discord.abc.Messageable | None:
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except Exception:
+                logger.debug("fetch_channel %d failed", channel_id)
+        return channel if isinstance(channel, discord.abc.Messageable) else None
 
     async def _preview_digest(self, category: dict[str, Any]) -> tuple[bool, str]:
         """Send the preview to the digest's channel: whether it was sent, and what to say."""
         slug = category["slug"]
-        channel = self.bot.get_channel(category["channel_id"])
-        if not channel:
-            try:
-                channel = await self.bot.fetch_channel(category["channel_id"])
-            except Exception:
-                logger.debug("fetch_channel %d failed", category["channel_id"])
-        if not channel:
-            logger.warning("Channel %d missing for %s", category["channel_id"], slug)
+        channel_id = int(category["channel_id"])
+        channel = await self._digest_channel(channel_id)
+        if channel is None:
+            logger.warning("Channel %d missing for %s", channel_id, slug)
             return False, "⚠️ Channel not found."
 
-        preview = await self.bot.digests.preview(category["id"])
+        preview = await self.bot.digests.preview(int(category["id"]))
         if preview is None:
             return False, f"❌ The schedule of **{slug}** cannot be read."
         if preview.problem and words_for(slug, category["words"]) is None:
@@ -68,7 +89,40 @@ class CategoriesCog(commands.Cog):
 
         top = preview.deals[: Config.MAX_DEALS_PER_NOTIFICATION]
         await channel.send(embed=digest_embed(category, top, preview.note))
-        return True, f"✅ Sent {len(top)} deals to {channel.mention}"
+        return True, f"✅ Sent {len(top)} deals to <#{channel_id}>"
+
+    async def _preview_answer(self, slug: str, footer: str) -> str | discord.Embed:
+        try:
+            deals = await self.bot.source.group(slug)
+        except UnknownGroup:
+            return f"❌ **{slug[:50]}** not found on Pepper.pl"
+        except SourceUnavailable as exc:
+            return f"⚠️ {outage(exc)}: **{slug}** cannot be checked now."
+        live = [deal for deal in deals if not deal.expired]
+        if not live:
+            return f"✅ Found: **{slug}**\n📭 No deals currently."
+        return self._preview_embed(slug, live[:_PREVIEW_DEALS], footer)
+
+    def _preview_embed(self, slug: str, deals: list[Deal], footer: str) -> discord.Embed:
+        embed = discord.Embed(
+            title=f"✅ Preview: {slug}",
+            description=f"Latest {len(deals)} deals:",
+            color=Config.COLOR_SUCCESS,
+        )
+        for i, deal in enumerate(deals, 1):
+            parts = [f"💰 {price_label(deal.price)}"]
+            if deal.temperature is not None:
+                temp = int(deal.temperature)
+                parts.append(f"{temperature_icon(temp)} {temp}°")
+            if deal.merchant:
+                parts.append(f"🪐 {deal.merchant}")
+            embed.add_field(
+                name=f"{i}. {_cut(deal.title, _TITLE_WIDTH)}",
+                value=" | ".join(parts),
+                inline=False,
+            )
+        embed.set_footer(text=footer)
+        return embed
 
     async def _validate_and_create(
         self,
@@ -100,7 +154,7 @@ class CategoriesCog(commands.Cog):
 
         warning = None
         try:
-            ok, err = await catmgr.validate_slug(self.bot.source, slug)
+            refusal = await catmgr.validate_slug(self.bot.source, slug)
         except SourceUnavailable as exc:
             if words_for(slug, words) is None:
                 return (
@@ -109,16 +163,16 @@ class CategoriesCog(commands.Cog):
                 )
             warning = f"⚠️ {outage(exc)}: the slug could not be checked."
         else:
-            if not ok:
-                return err
+            if refusal is not None:
+                return refusal
 
-        ok, err = await catmgr.validate_channel(self.bot, channel)
-        if not ok:
-            return err
+        refusal = await catmgr.validate_channel(self.bot, channel)
+        if refusal is not None:
+            return refusal
 
-        ok, schedule, err = catmgr.parse_schedule(frequency, time, day, date)
-        if not ok:
-            return err
+        schedule = catmgr.parse_schedule(frequency, time, day, date)
+        if isinstance(schedule, str):
+            return schedule
 
         cat_id = await self.bot.db.add_category_config(
             guild_id=guild_id,
@@ -164,14 +218,16 @@ class CategoriesCog(commands.Cog):
             await self.bot.digests.removed(category["id"])
         return removed
 
-    def _category_list_embed(self, categories: list[dict]) -> discord.Embed:
+    def _category_list_embed(self, categories: list[dict[str, Any]]) -> discord.Embed:
         for width in _WORDS_WIDTHS:
             embed = self._list_embed(categories, width)
             if len(embed) <= _LIST_LIMIT:
                 break
         return embed
 
-    def _list_embed(self, categories: list[dict], words_width: int) -> discord.Embed:
+    def _list_embed(
+        self, categories: list[dict[str, Any]], words_width: int
+    ) -> discord.Embed:
         embed = discord.Embed(
             title="📋 Active Categories",
             description=f"Managing {len(categories)} automated notifications",
@@ -200,26 +256,27 @@ class CategoriesCog(commands.Cog):
     async def handle_cat_command(
         self, message: discord.Message, content: str,
     ) -> None:
-        if not message.author.guild_permissions.administrator:
+        guild = message.guild
+        if guild is None or not is_admin(message.author):
             await message.reply("❌ Admin only.", delete_after=10)
             return
 
         sub = content[4:].strip()
         try:
             if sub == "list":
-                await self._text_list(message)
+                await self._text_list(message, guild)
             elif sub.startswith("add:"):
-                await self._text_add(message, sub[4:])
+                await self._text_add(message, guild, sub[4:])
             elif sub.startswith("rm:"):
-                await self._text_remove(message, sub[3:])
+                await self._text_remove(message, guild, sub[3:])
             elif sub.startswith("words:"):
-                await self._text_words(message, sub[6:])
+                await self._text_words(message, guild, sub[6:])
             elif sub.startswith("pause:"):
-                await self._text_status(message, sub[6:], "paused")
+                await self._text_status(message, guild, sub[6:], "paused")
             elif sub.startswith("resume:"):
-                await self._text_status(message, sub[7:], "active")
+                await self._text_status(message, guild, sub[7:], "active")
             elif sub.startswith("run:"):
-                await self._text_trigger(message, sub[4:])
+                await self._text_trigger(message, guild, sub[4:])
             else:
                 await message.reply(
                     "❌ Usage: `p cat [list|add:|rm:|words:|pause:|resume:|run:]`",
@@ -229,8 +286,8 @@ class CategoriesCog(commands.Cog):
             logger.error("Category cmd error: %s", e, exc_info=True)
             await message.reply(f"⚠️ Error: {e}", delete_after=10)
 
-    async def _text_list(self, message: discord.Message) -> None:
-        cats = await self.bot.db.get_guild_categories(message.guild.id)
+    async def _text_list(self, message: discord.Message, guild: discord.Guild) -> None:
+        cats = await self.bot.db.get_guild_categories(guild.id)
         if not cats:
             await message.reply(
                 "📭 No categories. Use `p cat add:slug ...`", delete_after=10,
@@ -240,7 +297,9 @@ class CategoriesCog(commands.Cog):
         await message.reply(embed=self._category_list_embed(cats))
         await safe_delete(message)
 
-    async def _text_add(self, message: discord.Message, args: str) -> None:
+    async def _text_add(
+        self, message: discord.Message, guild: discord.Guild, args: str,
+    ) -> None:
         # words can look like the other options, so they are cut off first
         args, *rest = _WORDS_OPTION.split(args, maxsplit=1)
         words = rest[0] if rest else None
@@ -257,16 +316,19 @@ class CategoriesCog(commands.Cog):
         frequency = parts[1].lower()
         time = parts[2]
 
-        channel = None
+        # only of this server: its admins have no say in another
+        channel: discord.TextChannel | None = None
         for word in parts:
             if word.startswith("<#") and word.endswith(">"):
                 try:
-                    channel = self.bot.get_channel(int(word[2:-1]))
+                    found = guild.get_channel(int(word[2:-1]))
                 except ValueError:
-                    pass
+                    found = None
+                if isinstance(found, discord.TextChannel):
+                    channel = found
                 break
 
-        if not channel:
+        if channel is None:
             await message.reply(
                 "❌ Channel not found. Use #channel mention.", delete_after=10,
             )
@@ -294,7 +356,7 @@ class CategoriesCog(commands.Cog):
                 date = int(part)
 
         created = await self._validate_and_create(
-            message.guild.id, slug, channel,
+            guild.id, slug, channel,
             frequency, time, day, date, min_temp, max_price, words,
         )
         if isinstance(created, str):
@@ -311,14 +373,16 @@ class CategoriesCog(commands.Cog):
         )
         await safe_delete(message)
 
-    async def _text_remove(self, message: discord.Message, slug: str) -> None:
+    async def _text_remove(
+        self, message: discord.Message, guild: discord.Guild, slug: str,
+    ) -> None:
         slug = slug.strip().lower()
         if slug == "bilety-lotnicze":
             await message.reply(
                 "🔒 Cannot remove protected category.", delete_after=10,
             )
             return
-        removed = await self._remove(message.guild.id, slug)
+        removed = await self._remove(guild.id, slug)
         msg = (
             f"🗑️ Removed: **{slug}**" if removed
             else f"⚠️ **{slug}** not found."
@@ -326,22 +390,24 @@ class CategoriesCog(commands.Cog):
         await message.reply(msg, delete_after=10)
         await safe_delete(message)
 
-    async def _text_words(self, message: discord.Message, args: str) -> None:
+    async def _text_words(
+        self, message: discord.Message, guild: discord.Guild, args: str,
+    ) -> None:
         slug, *rest = args.split(maxsplit=1) or [""]
         if not slug:
             await message.reply("❌ `p cat words:slug a, b, -c`", delete_after=15)
             return
         text = await self._set_words(
-            message.guild.id, slug.lower(), rest[0] if rest else ""
+            guild.id, slug.lower(), rest[0] if rest else ""
         )
         await message.reply(text, delete_after=30)
         await safe_delete(message)
 
     async def _text_status(
-        self, message: discord.Message, slug: str, new_status: str,
+        self, message: discord.Message, guild: discord.Guild, slug: str, new_status: str,
     ) -> None:
         slug = slug.strip().lower()
-        updated = await self._set_status(message.guild.id, slug, new_status)
+        updated = await self._set_status(guild.id, slug, new_status)
         if updated:
             icon = "⏸️" if new_status == "paused" else "▶️"
             label = "Paused" if new_status == "paused" else "Resumed"
@@ -350,9 +416,11 @@ class CategoriesCog(commands.Cog):
             await message.reply(f"⚠️ **{slug}** not found.", delete_after=10)
         await safe_delete(message)
 
-    async def _text_trigger(self, message: discord.Message, slug: str) -> None:
+    async def _text_trigger(
+        self, message: discord.Message, guild: discord.Guild, slug: str,
+    ) -> None:
         slug = slug.strip().lower()
-        cat = await self.bot.db.get_category_by_slug(message.guild.id, slug)
+        cat = await self.bot.db.get_category_by_slug(guild.id, slug)
         if not cat:
             await message.reply(f"⚠️ **{slug}** not found.", delete_after=10)
             return
@@ -364,40 +432,12 @@ class CategoriesCog(commands.Cog):
 
     async def handle_preview(self, message: discord.Message, slug: str) -> None:
         """Text command handler for 'p preview:slug'."""
-        result = await self.bot.scraper.get_group_deals(slug, limit=3)
-        if not result["success"]:
-            await message.reply(
-                f"❌ Category **{slug}** not found.", delete_after=10,
-            )
+        answer = await self._preview_answer(slug, f"Add with: p cat add:{slug} ...")
+        if isinstance(answer, discord.Embed):
+            await message.reply(embed=answer, delete_after=30)
+            await safe_delete(message)
             return
-
-        deals = result["deals"]
-        if not deals:
-            await message.reply(
-                f"✅ Found: **{slug}**\n📭 No deals available.",
-                delete_after=15,
-            )
-            return
-
-        embed = discord.Embed(
-            title=f"✅ Preview: {slug}",
-            description=f"Latest {len(deals)} deals:",
-            color=Config.COLOR_SUCCESS,
-        )
-        for i, deal in enumerate(deals, 1):
-            temp = deal.get("temperature", 0)
-            icon = temperature_icon(temp)
-            embed.add_field(
-                name=f"{i}. {deal['title'][:60]}...",
-                value=(
-                    f"💰 {deal.get('price', '???')} | {icon} {temp}° "
-                    f"| 🪐 {deal.get('merchant', 'Unknown')}"
-                ),
-                inline=False,
-            )
-        embed.set_footer(text=f"Add with: p cat add:{slug} ...")
-        await message.reply(embed=embed, delete_after=30)
-        await safe_delete(message)
+        await message.reply(answer, delete_after=10 if answer.startswith("❌") else 15)
 
     # Slash commands
 
@@ -431,7 +471,7 @@ class CategoriesCog(commands.Cog):
     ) -> None:
         await interaction.response.defer(ephemeral=True)
         created = await self._validate_and_create(
-            interaction.guild_id, slug, channel,
+            _guild_id(interaction), slug, channel,
             frequency, time, day, date, min_temp or 0, max_price, words,
         )
         if isinstance(created, str):
@@ -479,7 +519,7 @@ class CategoriesCog(commands.Cog):
         self, interaction: discord.Interaction, slug: str, words: str,
     ) -> None:
         text = await self._set_words(
-            interaction.guild_id, slug.lower().strip(), words,
+            _guild_id(interaction), slug.lower().strip(), words,
         )
         await interaction.response.send_message(text, ephemeral=True)
 
@@ -496,7 +536,7 @@ class CategoriesCog(commands.Cog):
                 "🔒 Cannot remove protected category.", ephemeral=True,
             )
             return
-        removed = await self._remove(interaction.guild_id, slug)
+        removed = await self._remove(_guild_id(interaction), slug)
         if removed:
             await interaction.followup.send(
                 f"🗑️ Removed: **{slug}**", ephemeral=True,
@@ -512,7 +552,7 @@ class CategoriesCog(commands.Cog):
     async def category_list(
         self, interaction: discord.Interaction,
     ) -> None:
-        cats = await self.bot.db.get_guild_categories(interaction.guild_id)
+        cats = await self.bot.db.get_guild_categories(_guild_id(interaction))
         if not cats:
             await interaction.response.send_message(
                 "📭 No categories. Use `/category add`", ephemeral=True,
@@ -520,8 +560,8 @@ class CategoriesCog(commands.Cog):
             return
         embed = self._category_list_embed(cats)
         for field in embed.fields:
-            if "bilety-lotnicze" in field.name.lower():
-                field.name += " [PROTECTED]"
+            if field.name and "bilety-lotnicze" in field.name.lower():
+                field.name = f"{field.name} [PROTECTED]"
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @category_group.command(
@@ -535,7 +575,7 @@ class CategoriesCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         slug = slug.lower().strip()
         cat = await self.bot.db.get_category_by_slug(
-            interaction.guild_id, slug,
+            _guild_id(interaction), slug,
         )
         if not cat:
             await interaction.followup.send(
@@ -560,7 +600,7 @@ class CategoriesCog(commands.Cog):
                 "🔒 Cannot pause protected category.", ephemeral=True,
             )
             return
-        updated = await self._set_status(interaction.guild_id, slug, "paused")
+        updated = await self._set_status(_guild_id(interaction), slug, "paused")
         if updated:
             await interaction.response.send_message(
                 f"⏸️ Paused: **{slug}**", ephemeral=True,
@@ -578,20 +618,19 @@ class CategoriesCog(commands.Cog):
     async def category_resume(
         self, interaction: discord.Interaction, slug: str,
     ) -> None:
+        guild_id = _guild_id(interaction)
         slug = slug.lower().strip()
-        updated = await self._set_status(interaction.guild_id, slug, "active")
-        if updated:
-            cat = await self.bot.db.get_category_by_slug(
-                interaction.guild_id, slug,
-            )
-            await interaction.response.send_message(
-                f"▶️ Resumed: **{slug}**\nNext: {catmgr.format_schedule(cat)}",
-                ephemeral=True,
-            )
-        else:
+        updated = await self._set_status(guild_id, slug, "active")
+        cat = await self.bot.db.get_category_by_slug(guild_id, slug) if updated else None
+        if cat is None:
             await interaction.response.send_message(
                 f"⚠️ **{slug}** not found.", ephemeral=True,
             )
+            return
+        await interaction.response.send_message(
+            f"▶️ Resumed: **{slug}**\nNext: {catmgr.format_schedule(cat)}",
+            ephemeral=True,
+        )
 
     @category_group.command(
         name="preview", description="Preview deals before adding category",
@@ -602,57 +641,19 @@ class CategoriesCog(commands.Cog):
     ) -> None:
         await interaction.response.defer(ephemeral=True)
         slug = slug.lower().strip()
-        result = await self.bot.scraper.get_group_deals(slug, limit=3)
-
-        if not result["success"]:
-            await interaction.followup.send(
-                f"❌ **{slug}** not found on Pepper.pl", ephemeral=True,
-            )
+        answer = await self._preview_answer(slug, f"Add with: /category add {slug} ...")
+        if isinstance(answer, discord.Embed):
+            await interaction.followup.send(embed=answer, ephemeral=True)
             return
+        await interaction.followup.send(answer, ephemeral=True)
 
-        deals = result["deals"]
-        if not deals:
-            await interaction.followup.send(
-                f"✅ Found: **{slug}**\n📭 No deals currently.", ephemeral=True,
-            )
-            return
-
-        embed = discord.Embed(
-            title=f"✅ Preview: {slug}",
-            description=f"Latest {len(deals)} deals:",
-            color=Config.COLOR_SUCCESS,
-        )
-        for i, deal in enumerate(deals, 1):
-            temp = deal.get("temperature", 0)
-            icon = temperature_icon(temp)
-            embed.add_field(
-                name=f"{i}. {deal['title'][:60]}...",
-                value=(
-                    f"💰 {deal.get('price', '???')} | {icon} {temp}° "
-                    f"| 🪐 {deal.get('merchant', 'Unknown')}"
-                ),
-                inline=False,
-            )
-        embed.set_footer(text=f"Add with: /category add {slug} ...")
-        await interaction.followup.send(embed=embed, ephemeral=True)
-
-    @category_add.error
-    async def category_add_error(
+    async def cog_app_command_error(
         self,
         interaction: discord.Interaction,
         error: app_commands.AppCommandError,
     ) -> None:
-        if isinstance(error, app_commands.MissingPermissions):
-            await interaction.response.send_message(
-                "❌ Admin permission required.", ephemeral=True,
-            )
-        else:
-            logger.error("Category add error: %s", error, exc_info=True)
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "⚠️ Unexpected error.", ephemeral=True,
-                )
+        await answer_command_error(interaction, error, logger, english=True)
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: "PepperBot") -> None:
     await bot.add_cog(CategoriesCog(bot))

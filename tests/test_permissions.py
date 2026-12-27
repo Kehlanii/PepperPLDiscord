@@ -251,3 +251,40 @@ def test_unexpected_command_error_is_logged_and_reported(sim: Sim) -> None:
     assert interaction.response.sent == [("⚠️ Nieoczekiwany błąd.", True)], (
         f"the person got {interaction.response.sent}"
     )
+
+
+@pytest.mark.parametrize(
+    ("error", "answer"),
+    [
+        pytest.param(
+            app_commands.MissingPermissions(["administrator"]),
+            "❌ Admin permission required.",
+            id="refused",
+        ),
+        pytest.param(
+            app_commands.AppCommandError("boom"),
+            "⚠️ Unexpected error.",
+            id="unexpected",
+        ),
+    ],
+)
+def test_english_command_error_is_answered(
+    sim: Sim, error: app_commands.AppCommandError, answer: str
+) -> None:
+    interaction = _FakeInteraction("category pause")
+    mark = len(sim.logs)
+    logger = logging.getLogger("PepperBot.PermissionsTest")
+    asyncio.run(
+        answer_command_error(
+            cast(discord.Interaction, interaction), error, logger, english=True
+        )
+    )
+    assert interaction.response.sent == [(answer, True)], (
+        f"the person got {interaction.response.sent}"
+    )
+    records = sim.logged(logging.ERROR, since=mark)
+    if isinstance(error, app_commands.MissingPermissions):
+        assert not records, f"the refusal logged {[r.getMessage() for r in records]}"
+    else:
+        assert len(records) == 1, f"logged records were {[r.getMessage() for r in records]}"
+        assert records[0].exc_info is not None, "the error was logged without a traceback"
