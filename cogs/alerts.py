@@ -3,7 +3,7 @@ import datetime
 import logging
 import math
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -14,8 +14,13 @@ from utils.config import Config
 from utils.deal import Deal
 from utils.embeds import safe_delete, temperature_icon
 from utils.outbox import PERSON_MAX_AGE, person
+from utils.permissions import answer_command_error
 from utils.pricing import price_label
+from utils.shutdown import LET_END, finish
 from utils.source import SourceUnavailable
+
+if TYPE_CHECKING:
+    from bot import PepperBot
 
 logger = logging.getLogger("PepperBot.AlertsCog")
 
@@ -75,18 +80,28 @@ class AlertsCog(commands.Cog):
         description="Zarządzaj powiadomieniami o okazjach",
     )
 
-    def __init__(self, bot: commands.Bot):
+    def __init__(self, bot: "PepperBot") -> None:
         self.bot = bot
         self.alerts_manager = AlertsManager(self.bot.db)
         # (user, deal, phrase, kind) of every reason already logged
         self._reported: set[tuple[int, int, str, str]] = set()
         self._deliveries: dict[int, asyncio.Task[None]] = {}
+        self._stopping = False
         self.alerts_task.start()
 
     async def cog_unload(self) -> None:
+        self._stopping = True
         self.alerts_task.cancel()
-        for task in self._deliveries.values():
-            task.cancel()
+        tasks: list[asyncio.Task[Any]] = list(self._deliveries.values())
+        loop_task = self.alerts_task.get_task()
+        if loop_task is not None and not loop_task.done():
+            tasks.append(loop_task)
+        await finish(tasks, LET_END)
+
+    async def cog_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        await answer_command_error(interaction, error, logger)
 
     # Task loop
 
@@ -124,6 +139,8 @@ class AlertsCog(commands.Cog):
         users = dict.fromkeys([*alerts, *await self.bot.outbox.waiting_people()])
         started: list[asyncio.Task[None]] = []
         for user in users:
+            if self._stopping:
+                break
             running = self._deliveries.get(user)
             if running is not None and not running.done():
                 logger.warning("Delivery to user:%d still runs, skipped in this check", user)
@@ -354,5 +371,5 @@ class AlertsCog(commands.Cog):
         await interaction.response.send_message(msg, ephemeral=True)
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: "PepperBot") -> None:
     await bot.add_cog(AlertsCog(bot))

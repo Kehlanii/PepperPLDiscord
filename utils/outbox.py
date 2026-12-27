@@ -28,9 +28,13 @@ BATCH_SIZE = 10
 PERSON_MAX_AGE = datetime.timedelta(days=1)
 # our clock and Discord's can differ
 LOOKUP_MARGIN = datetime.timedelta(minutes=5)
-_CONTENT_CODES = frozenset({200000, 200001, 240000})
+_CONTENT_CODES = frozenset({20009, 200000, 200001, 240000})
 # 400s about the channel or the person, not the message
-_RECIPIENT_CODES = frozenset({50008, 50024, 50033})
+_RECIPIENT_CODES = frozenset(
+    {20016, 20028, 20029, 40004, 40058, 50008, 50024, 50033, 50083, 160005}
+)
+# discord.py sleeps at least this long before repeating a send after a server error
+_RETRY_DELAY = 1.0
 _HISTORY_DENIED = "the bot may not read message history"
 _UNREADABLE_DEAL = "unreadable stored deal"
 _HELD = "older deals wait for the group page"
@@ -198,6 +202,12 @@ def _refused(exc: BaseException) -> bool:
     return isinstance(exc, discord.RateLimited)
 
 
+def _after_retry(exc: BaseException, started: float) -> bool:
+    if not isinstance(exc, discord.HTTPException) or exc.status >= 500:
+        return False
+    return asyncio.get_running_loop().time() - started >= _RETRY_DELAY
+
+
 def _content_refused(exc: discord.HTTPException) -> bool:
     if exc.status == 400 and exc.code in _RECIPIENT_CODES:
         return False
@@ -348,17 +358,21 @@ class Outbox:
     async def announce(self, recipient: Recipient, embed: discord.Embed) -> Flushed:
         """Send an embed that shows no deal; the deliveries stay as they are."""
         sending = uncertain = False
+        started = 0.0
         async with self._locks[recipient.key]:
             try:
                 channel = await self._open_channel(recipient)
                 if channel is not None:
                     sending = True
+                    started = asyncio.get_running_loop().time()
                     await channel.send(embed=embed)
                     return Flushed()
                 reason, unknown = "not a text channel", False
             except Exception as exc:
                 reason, unknown = _reason(exc), _unknown_channel(exc)
-                uncertain = sending and not _refused(exc)
+                uncertain = sending and (
+                    not _refused(exc) or _after_retry(exc, started)
+                )
         logger.warning("%s: announcement failed: %s", recipient.key, reason)
         return Flushed(reason=reason, unknown_channel=unknown, uncertain=uncertain)
 
@@ -471,12 +485,15 @@ class Outbox:
             ids = [row.thread_id for row in batch]
             nonce = _nonce(recipient.key, ids)
             await self._claim(recipient, ids, nonce)
+            started = asyncio.get_running_loop().time()
             try:
                 message = await channel.send(embed=embed, nonce=nonce)
             except discord.HTTPException as exc:
                 reason = _reason(exc)
-                if exc.status >= 500:
-                    self._count_failure(nonce)
+                if exc.status >= 500 or _after_retry(exc, started):
+                    # counted, or a bad deal would never leave its batch when answers are slow
+                    if exc.status >= 500 or _content_refused(exc):
+                        self._count_failure(nonce)
                     await self._note_unknown(recipient, ids, reason)
                     return await self._result(
                         recipient, sent, reason, _unknown_channel(exc)
