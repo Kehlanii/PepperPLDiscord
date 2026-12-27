@@ -386,3 +386,46 @@ def test_covered_in_2030_reaches_back_over_the_feed(sim: Sim) -> None:
     errors = [r.getMessage() for r in sim.logged(logging.ERROR)]
     assert not errors, f"errors were {errors}"
     assert counts(sim, target) == [1], f"digests left at {digest_times(sim)}"
+
+
+def test_far_weekly_next_run_is_planned_again(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:00")
+    add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday {WORDS}")
+    target = feed_deal(1, "2027-01-11 09:00")
+    show_in_feed(sim, target)
+    sim.kill()
+    far = datetime.datetime(2030, 1, 1, 8, 0, tzinfo=datetime.timezone.utc).timestamp()
+    offline_sql(
+        sim,
+        "UPDATE digest_runs SET next_run = ?, covered = ? WHERE digest = 'category:1'",
+        far,
+        far,
+    )
+    offline_sql(
+        sim,
+        "UPDATE category_configs SET last_run = '2030-01-01 08:00:00' WHERE slug = ?",
+        SLUG,
+    )
+    sim.boot(f"{DAY} 08:50")
+    sim.run_until(f"{DAY} 09:05")
+    assert digest_times(sim) == [f"{DAY} 09:00"], f"digests left at {digest_times(sim)}"
+    assert counts(sim, target) == [1], f"digests left at {digest_times(sim)}"
+    errors = [r.getMessage() for r in sim.logged(logging.ERROR)]
+    assert len(errors) == 1, f"errors were {errors}"
+    assert errors[0].startswith("category:1: unusable planned run, planned again: ")
+
+
+def test_weekly_digest_keeps_a_deal_two_periods_and_a_day_old(sim: Sim) -> None:
+    boot(sim, "2027-01-05 08:00")
+    add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday {WORDS}")
+    target = feed_deal(1, "2027-01-05 08:00")
+    show_in_feed(sim, target)
+    sim.skip_to(f"{DAY} 08:50")
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+    sim.run_until(f"{DAY} 09:05")
+    require(not sim.discord.delivered(target, channel=CHANNEL), "the deal left while refused")
+    sim.kill()
+    sim.discord.heal()
+    sim.skip_to("2027-01-19 12:00")
+    sim.run_until("2027-01-19 12:30")
+    assert counts(sim, target) == [1], f"digests left at {digest_times(sim)}"

@@ -473,7 +473,11 @@ def test_fly_command_asks_a_down_flight_page_once_and_answers(sim: Sim) -> None:
 def test_config_import_reads_no_env_file(tmp_path: Path) -> None:
     folder = tmp_path / "app"
     folder.mkdir()
-    shutil.copytree(Path(__file__).resolve().parents[1] / "utils", folder / "utils")
+    shutil.copytree(
+        Path(__file__).resolve().parents[1] / "utils",
+        folder / "utils",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
     (folder / ".env").write_text("FLIGHT_SCHEDULE_HOUR=17\n", encoding="utf-8")
     env = {key: value for key, value in os.environ.items() if not key.startswith("FLIGHT_")}
     env["PYTHONPATH"] = str(folder)

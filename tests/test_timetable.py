@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -245,6 +246,13 @@ async def stored(timetable: Timetable) -> str | None:
     return moment.strftime("%Y-%m-%d %H:%M")
 
 
+async def rewrite_next_run(timetable: Timetable, stamp: float) -> None:
+    async with timetable.db.transaction() as conn:
+        await conn.execute(
+            "UPDATE digest_runs SET next_run = ? WHERE digest = ?", (stamp, NAME)
+        )
+
+
 async def one_due(timetable: Timetable, entry: Entry, now: str) -> Run:
     runs = await timetable.due([entry], at(now))
     assert len(runs) == 1, f"due runs at {now} were {runs}"
@@ -383,6 +391,77 @@ def test_changed_schedule_is_planned_again(tmp_path: Path) -> None:
         assert await stored(timetable) == "2027-01-13 10:00"
         await timetable.done(run)
         assert await stored(timetable) == "2027-01-13 10:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        pytest.param("daily 09:00", False, id="daily"),
+        pytest.param("weekly 09:00 tuesday", False, id="weekly"),
+        pytest.param("biweekly 09:00 monday", True, id="biweekly"),
+        pytest.param("monthly 09:00 28", True, id="monthly"),
+    ],
+)
+def test_next_run_twenty_days_ahead(tmp_path: Path, text: str, kept: bool) -> None:
+    entry = Entry(NAME, schedule(text))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:50"))
+        await rewrite_next_run(timetable, at("2027-02-01 08:50").timestamp())
+        assert await timetable.due([entry], at("2027-01-12 08:50")) == []
+        expected = "2027-02-01 08:50" if kept else "2027-01-12 09:00"
+        assert await stored(timetable) == expected
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_monthly_run_skipped_by_the_clock_change_is_planned_past_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = Entry(NAME, schedule("monthly 02:30 28"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-02-28 03:00"))
+        assert await stored(timetable) == "2027-04-28 02:30"
+        with caplog.at_level(logging.WARNING, logger="PepperBot.Timetable"):
+            assert await timetable.due([entry], at("2027-02-28 03:01")) == []
+        assert not caplog.records, f"logs were {[r.getMessage() for r in caplog.records]}"
+        assert await stored(timetable) == "2027-04-28 02:30"
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_changed_schedule_with_no_due_run_logs_no_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    old = Entry(NAME, schedule("daily 09:00"))
+    new = Entry(NAME, schedule("daily 10:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(old, at("2027-01-12 10:00"))
+        with caplog.at_level(logging.WARNING, logger="PepperBot.Timetable"):
+            assert await timetable.due([new], at("2027-01-13 08:00")) == []
+        assert not caplog.records, f"logs were {[r.getMessage() for r in caplog.records]}"
+        assert await stored(timetable) == "2027-01-13 10:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_resume_of_a_biweekly_run_at_the_epoch_plans_it_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = Entry(NAME, schedule("biweekly 09:00 monday"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        await rewrite_next_run(timetable, 0.0)
+        with caplog.at_level(logging.ERROR, logger="PepperBot.Timetable"):
+            await timetable.resume(entry, at("2027-01-12 10:00"))
+        assert await stored(timetable) == "2027-01-18 09:00"
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 1, f"errors were {errors}"
 
     with_timetable(tmp_path, scenario)
 

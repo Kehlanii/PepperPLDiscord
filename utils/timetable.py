@@ -15,6 +15,12 @@ logger = logging.getLogger("PepperBot.Timetable")
 
 Kind = Literal["daily", "weekly", "biweekly", "monthly"]
 
+PERIODS: dict[Kind, datetime.timedelta] = {
+    "daily": datetime.timedelta(days=1),
+    "weekly": datetime.timedelta(days=7),
+    "biweekly": datetime.timedelta(days=14),
+    "monthly": datetime.timedelta(days=31),
+}
 WEEKDAYS = (
     "monday", "tuesday", "wednesday", "thursday",
     "friday", "saturday", "sunday",
@@ -24,8 +30,8 @@ _DAY_LIMIT = 100
 MISSED_LIMIT = 1000
 # the old bot sent up to 2 minutes early
 _EARLY = datetime.timedelta(minutes=3)
-# no schedule plans a run further ahead than this
-_FAR = datetime.timedelta(days=70)
+# on top of two periods, the longest gap when the clock change removes a run
+_SLACK = datetime.timedelta(days=3)
 _UTC = datetime.timezone.utc
 
 
@@ -178,8 +184,12 @@ class Timetable:
     async def plan(
         self, entry: Entry, now: datetime.datetime, *, covered: datetime.datetime | None = None
     ) -> None:
+        now = now.astimezone(_UTC)
         schedule = entry.schedule
         last = None if entry.last_run is None else entry.last_run.astimezone(_UTC)
+        if last is not None and last > now:
+            # the server clock was ahead for a while
+            last = None
         if last is not None and schedule.kind == "biweekly" and schedule.anchor is None:
             day = _local_day(last + _EARLY)
             if day.weekday() == schedule.weekday:
@@ -205,7 +215,7 @@ class Timetable:
                 await self.plan(entry, now)
                 continue
             first = row.next_run
-            if first > now + _FAR:
+            if first > now + 2 * PERIODS[entry.schedule.kind] + _SLACK:
                 logger.error(
                     "%s: unusable planned run, planned again: %s",
                     entry.name, f"{first:%Y-%m-%d %H:%M} UTC is too far ahead",

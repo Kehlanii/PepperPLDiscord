@@ -26,8 +26,8 @@ from .outbox import AgeLimit, Flushed, Outbox, Recipient, digest
 from .source import PepperSource, SourceUnavailable, UnknownGroup
 from .timetable import (
     MISSED_LIMIT,
+    PERIODS,
     Entry,
-    Kind,
     Run,
     Schedule,
     Timetable,
@@ -43,12 +43,6 @@ RETRY_AFTER = datetime.timedelta(minutes=15)
 _FEED_SLACK = datetime.timedelta(minutes=20)
 _STALE_AFTER = datetime.timedelta(days=7)
 _DAY = datetime.timedelta(days=1)
-_PERIODS: dict[Kind, datetime.timedelta] = {
-    "daily": datetime.timedelta(days=1),
-    "weekly": datetime.timedelta(days=7),
-    "biweekly": datetime.timedelta(days=14),
-    "monthly": datetime.timedelta(days=31),
-}
 
 
 def _key(category_id: int) -> str:
@@ -126,7 +120,7 @@ class Digest(ABC):
 
     @property
     def period(self) -> datetime.timedelta:
-        return _PERIODS[self.schedule.kind]
+        return PERIODS[self.schedule.kind]
 
     @property
     def reach(self) -> datetime.timedelta:
