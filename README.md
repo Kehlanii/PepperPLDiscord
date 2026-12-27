@@ -23,14 +23,14 @@ uv run bot.py
 
 ```env
 DISCORD_BOT_TOKEN=your_token_here
-FLIGHT_CHANNEL_ID=1448267942826475574
+FLIGHT_CHANNEL_ID=your_channel_id
 FLIGHT_SCHEDULE_HOUR=8
 ```
 
 | Variable | Meaning |
 |----------|---------|
 | `DISCORD_BOT_TOKEN` | Discord bot token |
-| `FLIGHT_CHANNEL_ID` | Channel for the daily flight digest |
+| `FLIGHT_CHANNEL_ID` | Channel for the daily flight digest; without it there is none |
 | `FLIGHT_SCHEDULE_HOUR` | Hour of the flight digest, 0 to 23, Polish time (default 8) |
 
 ## Commands
@@ -45,7 +45,7 @@ FLIGHT_SCHEDULE_HOUR=8
 | `/pepperclean [limit]` | Delete the bot's messages among the last N of the channel (default 20, admin only) |
 | `/flynow` | Send a preview of the flight digest to the current channel (admin only) |
 
-`/pepperhot`, `p hot`, `/pepper_group` and `p group:` read Pepper's pages. For these commands a page is read at most once in 5 minutes. While Pepper refuses them, the answer says since when.
+`/pepperhot`, `p hot`, `/pepper_group` and `p group:` read Pepper's pages. For these commands a page is read at most once in 5 minutes. While Pepper refuses them or the bot cannot read them, the answer says so and since when.
 
 #### PepperWatch (alert system)
 
@@ -135,8 +135,8 @@ A digest with words reads the group page and the feed. A digest without words re
 
 Words are given as `words:a, b, -c`. Every entry is matched like a phrase (every word begins a title word, case and Polish letters do not matter, at most 100 characters). An entry with `-` excludes deals whose title matches it. There must be at least one entry to look for. The whole list has at most 1000 characters. `podzespoly-komputerowe` and `bilety-lotnicze` have starting lists; `p cat words:<slug> ...` and `/category words` change the words.
 
-- `podzespoly-komputerowe`: procesor, ryzen, core ultra, kart graficzn, geforce, rtx, radeon, płyt główn, pamię ram, ddr4, ddr5, ssd, nvme, dysk hdd, zasilacz, obudow, chłodzeni; excludes laptop, notebook, macbook, thinkpad
-- `bilety-lotnicze`: lot, wylot, ryanair, wizz, samolot; only the Podróże category
+- `podzespoly-komputerowe`: procesor, ryzen, core ultra, kart graficzn, geforce, rtx, radeon, płyt główn, pamię ram, ddr4, ddr5, ssd, nvme, dysk hdd, zasilacz, obudow, chłodzeni, wentylator pwm, wentylator arctic; excludes laptop, notebook, macbook, thinkpad
+- `bilety-lotnicze`: lot, wylot, ryanair, wizz, samolot, bagaż rejestrowan; only the Podróże category
 
 ## When Pepper refuses the bot
 
@@ -144,7 +144,7 @@ When Pepper refuses requests, the bot asks again rarely: the feed after 1 hour, 
 
 The owner of the Discord application gets one private message when a refusal starts and one when it is over. Start titles: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` or `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; the state can also be `unreadable` or `down`. End titles: `✅ Pepper: feed works again` or `✅ Pepper: group pages work again`. The bot writes after it is sure it is not a short glitch: two refused or unreadable answers in a row (the same unreadable group page asked for again by a command counts once), or three hours without an answer.
 
-Digests with words go on from the feed; their embed says `⚠️ Group pages blocked since YYYY-MM-DD HH:MM: new deals come from the news feed, without temperature.` A digest without words has nothing to show and says so.
+Digests with words go on from the feed; their embed says `⚠️ Group pages blocked since YYYY-MM-DD HH:MM: new deals come from the news feed, without temperature.` It says `unreadable` instead of `blocked` when Pepper answers but the bot cannot read the page. A digest without words has nothing to show and says so.
 
 ## Project Structure
 
@@ -245,14 +245,14 @@ uv run bot.py
 
 ```env
 DISCORD_BOT_TOKEN=twoj_token
-FLIGHT_CHANNEL_ID=1448267942826475574
+FLIGHT_CHANNEL_ID=id_kanalu
 FLIGHT_SCHEDULE_HOUR=8
 ```
 
 | Zmienna | Znaczenie |
 |---------|-----------|
 | `DISCORD_BOT_TOKEN` | Token bota Discord |
-| `FLIGHT_CHANNEL_ID` | Kanał codziennego podsumowania lotów |
+| `FLIGHT_CHANNEL_ID` | Kanał codziennego podsumowania lotów; bez niego podsumowania nie ma |
 | `FLIGHT_SCHEDULE_HOUR` | Godzina podsumowania lotów, 0 do 23, czas polski (domyślnie 8) |
 
 ## Komendy
@@ -267,7 +267,7 @@ FLIGHT_SCHEDULE_HOUR=8
 | `/pepperclean [limit]` | Usuń wiadomości bota spośród ostatnich N na kanale (domyślnie 20, tylko admin) |
 | `/flynow` | Wyślij podgląd podsumowania lotów na bieżący kanał (tylko admin) |
 
-`/pepperhot`, `p hot`, `/pepper_group` i `p group:` czytają strony Peppera. Dla tych komend strona jest czytana najwyżej raz na 5 minut. Gdy Pepper odmawia, odpowiedź podaje od kiedy.
+`/pepperhot`, `p hot`, `/pepper_group` i `p group:` czytają strony Peppera. Dla tych komend strona jest czytana najwyżej raz na 5 minut. Gdy Pepper odmawia albo bot nie może ich odczytać, odpowiedź mówi o tym i podaje od kiedy.
 
 #### PepperWatch (system alertów)
 
@@ -357,8 +357,8 @@ Podsumowanie ze słowami czyta stronę grupy i kanał RSS. Podsumowanie bez sł�
 
 Słowa podaje się jako `words:a, b, -c`. Każdy wpis pasuje jak fraza (każde słowo zaczyna słowo tytułu, wielkość liter i polskie znaki nie mają znaczenia, najwyżej 100 znaków). Wpis z `-` wyklucza okazje, których tytuł do niego pasuje. Musi być co najmniej jeden wpis do szukania. Cała lista ma najwyżej 1000 znaków. `podzespoly-komputerowe` i `bilety-lotnicze` mają listy początkowe; `p cat words:<slug> ...` i `/category words` zmieniają słowa.
 
-- `podzespoly-komputerowe`: procesor, ryzen, core ultra, kart graficzn, geforce, rtx, radeon, płyt główn, pamię ram, ddr4, ddr5, ssd, nvme, dysk hdd, zasilacz, obudow, chłodzeni; wyklucza laptop, notebook, macbook, thinkpad
-- `bilety-lotnicze`: lot, wylot, ryanair, wizz, samolot; tylko kategoria Podróże
+- `podzespoly-komputerowe`: procesor, ryzen, core ultra, kart graficzn, geforce, rtx, radeon, płyt główn, pamię ram, ddr4, ddr5, ssd, nvme, dysk hdd, zasilacz, obudow, chłodzeni, wentylator pwm, wentylator arctic; wyklucza laptop, notebook, macbook, thinkpad
+- `bilety-lotnicze`: lot, wylot, ryanair, wizz, samolot, bagaż rejestrowan; tylko kategoria Podróże
 
 ## Gdy Pepper odmawia botowi
 
@@ -366,7 +366,7 @@ Gdy Pepper odrzuca zapytania, bot pyta ponownie rzadko: kanał RSS po 1 godzinie
 
 Właściciel aplikacji Discord dostaje jedną wiadomość prywatną, gdy odmowa się zaczyna, i jedną, gdy się kończy. Tytuły początkowe: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` lub `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; stan może być też `unreadable` lub `down`. Tytuły końcowe: `✅ Pepper: feed works again` lub `✅ Pepper: group pages work again`. Bot pisze, gdy ma pewność, że to nie krótka awaria: dwie odmowy lub nieczytelne odpowiedzi z rzędu (ta sama nieczytelna strona grupy, o którą znów pyta komenda, liczy się raz) albo trzy godziny bez odpowiedzi.
 
-Podsumowania ze słowami idą dalej z kanału RSS; ich embed mówi `⚠️ Group pages blocked since YYYY-MM-DD HH:MM: new deals come from the news feed, without temperature.` Podsumowanie bez słów nie ma nic do pokazania i mówi o tym.
+Podsumowania ze słowami idą dalej z kanału RSS; ich embed mówi `⚠️ Group pages blocked since YYYY-MM-DD HH:MM: new deals come from the news feed, without temperature.` Zamiast `blocked` jest tam `unreadable`, gdy Pepper odpowiada, ale bot nie może odczytać strony. Podsumowanie bez słów nie ma nic do pokazania i mówi o tym.
 
 ## Struktura Projektu
 

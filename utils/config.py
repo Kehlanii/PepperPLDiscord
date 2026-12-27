@@ -38,8 +38,7 @@ class Config:
     GROUP_URL_TEMPLATE = f"{BASE_URL}/grupa/{{}}"
     TIMEZONE = ZoneInfo("Europe/Warsaw")
 
-    # From .env with hardcoded fallback for backwards compat
-    FLIGHT_CHANNEL_ID = _flight_setting("FLIGHT_CHANNEL_ID", "1448267942826475574", 1)
+    FLIGHT_CHANNEL_ID = _flight_setting("FLIGHT_CHANNEL_ID", "", 1)
     FLIGHT_SCHEDULE_HOUR = _flight_setting("FLIGHT_SCHEDULE_HOUR", "8", 0, 23)
 
     WATCH_INTERVAL_MINUTES = 15

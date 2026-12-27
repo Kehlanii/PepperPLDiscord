@@ -171,7 +171,7 @@ def test_hour_changed_over_an_open_run_sends_the_deal_next_day(sim: Sim) -> None
     ("name", "text", "usable"),
     [
         ("FLIGHT_CHANNEL_ID", "abc", False),
-        ("FLIGHT_CHANNEL_ID", "", True),
+        ("FLIGHT_CHANNEL_ID", "", False),
         ("FLIGHT_CHANNEL_ID", "0", False),
         ("FLIGHT_SCHEDULE_HOUR", "abc", False),
         ("FLIGHT_SCHEDULE_HOUR", "", True),
@@ -196,8 +196,7 @@ def test_bad_setting_costs_only_the_scheduled_flight_digest(
     if usable:
         assert errors == []
         assert next_runs(sim)["flights"].endswith(" 08:00")
-        # the channel used without a setting is not one of the fake server
-        assert counts(sim, trip) == [int(name == "FLIGHT_SCHEDULE_HOUR")]
+        assert counts(sim, trip) == [1]
         return
     [error] = errors
     assert name in error, f"the error says {error!r}"
