@@ -375,7 +375,7 @@ class PepperSource:
                 error = SourceUnavailable(
                     source.name, cast(Problem, row.state), _from_stamp(row.since)
                 )
-                if source is _PAGES and row.state != "blocked":
+                if source is _PAGES and answer.state != "blocked":
                     self._keep_page(url, error)
                 raise error
             if answer.parsed is None:

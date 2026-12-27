@@ -281,6 +281,29 @@ def test_long_link_is_shown_short(sim: Sim) -> None:
     assert not sim.discord.refused, f"Discord refused the message: {sim.discord.refused}"
 
 
+def test_a_page_that_fails_during_an_old_block_is_asked_once(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 12:00")
+    sim.run_until(f"{DAY} 12:01")
+    sim.site.fail(403, "/", exclude="/rss")
+    sim.site.fail(404, "/grupa/bilety-lotnicze")
+    sim.say(MEMBER, "p hot")
+    pages = sim.call(lambda bot: bot.source.status()).pages
+    assert pages.next_attempt is not None, f"blocked pages have no next_attempt: {pages}"
+    sim.run_until(pages.next_attempt + datetime.timedelta(hours=24, minutes=1))
+    sim.site.heal()
+    sim.site.fail(500, "/", exclude="/rss")
+    mark_requests = len(sim.site.requests)
+    mark_messages = len(sim.discord.messages)
+    for _ in range(3):
+        sim.say(MEMBER, "p hot")
+    asked = [r.path_qs for r in sim.site.requests[mark_requests:] if r.path_qs == "/"]
+    assert len(asked) == 1, f"three p hot made {len(asked)} requests"
+    answers = texts(sim, mark_messages)
+    assert len(answers) == 3, f"three p hot got {answers}"
+    assert all("blocked since" in answer for answer in answers), f"the bot said {answers}"
+
+
 def test_command_asks_blocked_pages_only_after_a_day_overdue(sim: Sim) -> None:
     sim.env["FLIGHT_CHANNEL_ID"] = "9999"
     sim.boot(f"{DAY} 12:00")
