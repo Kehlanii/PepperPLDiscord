@@ -621,3 +621,242 @@ def test_covered_is_set_by_a_plan_and_raised_only_when_known(tmp_path: Path) -> 
         assert await covered(timetable) == late
 
     with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("index", range(7))
+def test_every_weekday_can_be_parsed(index: int) -> None:
+    # 4 January 2027 is a Monday
+    day = datetime.date(2027, 1, 4) + datetime.timedelta(days=index)
+    planned = schedule(f"weekly 09:00 {day:%A}".lower())
+    assert chain(planned, "2027-01-04 00:00", 1) == [f"{day} 09:00"]
+
+
+def test_monthly_on_the_first_day() -> None:
+    planned = schedule("monthly 09:00 1")
+    assert chain(planned, "2027-01-01 09:00", 2) == ["2027-02-01 09:00", "2027-03-01 09:00"]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (("hourly", "09:00", None, None), "unknown schedule kind 'hourly'"),
+        (("daily", "9", None, None), "time '9' is not HH:MM"),
+        (("weekly", "09:00", None, None), "weekly needs a weekday, not None"),
+        (("monthly", "09:00", None, 0), "monthly needs a day from 1 to 31, not 0"),
+    ],
+)
+def test_a_refused_schedule_says_why(arguments: tuple[str, str, None, int], message: str) -> None:
+    with pytest.raises(ValueError, match="needs|unknown|time") as caught:
+        Schedule.parse(*arguments)
+    assert str(caught.value) == message
+
+
+def test_a_run_is_due_in_its_own_second(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        run = await one_due(timetable, entry, "2027-01-12 09:00")
+        assert (run.first, run.planned) == (at("2027-01-12 09:00"),) * 2
+
+    with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("case", ["changed", "too_far", "later", "no_run"])
+def test_one_entry_does_not_hide_the_due_ones_after_it(tmp_path: Path, case: str) -> None:
+    planned = "biweekly 09:00 monday" if case == "no_run" else "daily 10:00"
+    first, second = Entry(NAME, schedule(planned)), Entry("category:2", schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        for entry in (first, second):
+            await timetable.plan(entry, at("2027-01-12 08:00"))
+        entry = first
+        if case == "changed":
+            entry = Entry(NAME, schedule("daily 11:00"))
+        elif case == "too_far":
+            await rewrite_next_run(timetable, at("2027-12-01 09:00").timestamp())
+        elif case == "no_run":
+            # a Tuesday: no Monday lies 14 days from it
+            await rewrite_next_run(timetable, at("2027-01-05 09:00").timestamp())
+        due = await timetable.due([entry, second], at("2027-01-12 09:30"))
+        assert [run.name for run in due] == ["category:2"]
+
+    with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("text", ["daily 09:00", "biweekly 09:00 tuesday"])
+def test_a_last_run_in_the_future_is_ignored(tmp_path: Path, text: str) -> None:
+    entry = Entry(NAME, schedule(text), last_run=at("2027-01-12 08:59"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        assert await stored(timetable) == "2027-01-12 09:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "why"),
+    [
+        ("next_run", "soon", "soon"),
+        ("covered", -1.0, "-1.0 is out of range"),
+    ],
+)
+def test_an_unreadable_row_is_dropped_and_planned_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, column: str, value: object, why: str
+) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        async with timetable.db.transaction() as conn:
+            await conn.execute(f"UPDATE digest_runs SET {column} = ?", (value,))  # noqa: S608
+        with caplog.at_level(logging.ERROR, logger="PepperBot.Timetable"):
+            assert await timetable.due([entry], at("2027-01-12 08:30")) == []
+        assert await stored(timetable) == "2027-01-12 09:00"
+        assert await timetable.due([entry], at("2027-01-12 08:30")) == []
+        [record] = caplog.records
+        message = record.getMessage()
+        prefix = f"{NAME}: unreadable planned run dropped: "
+        if column == "next_run":
+            assert message.startswith(prefix), message
+            assert why in message, message
+        else:
+            assert message == f"{prefix}{why}"
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_a_dropped_run_is_logged_in_polish_time(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    daily = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(daily, at("2027-07-12 08:00"))
+        changed = Entry(NAME, schedule("daily 10:00"))
+        with caplog.at_level(logging.WARNING, logger="PepperBot.Timetable"):
+            await timetable.due([changed], at("2027-07-12 09:30"))
+            await rewrite_next_run(timetable, at("2027-12-01 09:00").timestamp())
+            await timetable.due([changed], at("2027-07-12 09:30"))
+        messages = [record.getMessage() for record in caplog.records]
+        assert len(messages) == 2
+        assert messages[0] == (
+            f"{NAME}: the schedule changed, the open run of 2027-07-12 09:00 is dropped and "
+            "its deals wait for the next one"
+        )
+        assert messages[1].startswith(f"{NAME}: unusable planned run, planned again: ")
+        assert "too far ahead" in messages[1]
+
+    with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize(
+    ("text", "days"),
+    [
+        ("daily 09:00", 5),
+        ("weekly 09:00 tuesday", 17),
+        ("biweekly 09:00 tuesday", 31),
+        ("monthly 09:00 12", 65),
+    ],
+)
+def test_how_far_ahead_a_planned_run_may_be(tmp_path: Path, text: str, days: int) -> None:
+    entry = Entry(NAME, schedule(text))
+    now = at("2027-04-12 08:50")
+    limit = now + datetime.timedelta(days=days)
+
+    async def scenario(timetable: Timetable) -> None:
+        for stamp, kept in ((limit.timestamp(), True), (limit.timestamp() + 60, False)):
+            await timetable.plan(entry, now)
+            await rewrite_next_run(timetable, stamp)
+            assert await timetable.due([entry], now) == []
+            row = await timetable.db.conn.execute_fetchall("SELECT next_run FROM digest_runs")
+            assert (next(iter(row))[0] == stamp) is kept, f"{stamp - now.timestamp()} s ahead"
+
+    with_timetable(tmp_path, scenario)
+
+
+@pytest.mark.parametrize(
+    ("last", "expected"),
+    [("2027-01-12 08:57:00", "2027-01-13 09:00"), ("2027-01-12 08:56:30", "2027-01-12 09:00")],
+)
+def test_a_run_up_to_three_minutes_early_was_the_run_of_the_day(
+    tmp_path: Path, last: str, expected: str
+) -> None:
+    async def scenario(timetable: Timetable) -> None:
+        entry = Entry(NAME, schedule("daily 09:00"), last_run=at(last))
+        await timetable.plan(entry, at("2027-01-12 08:58"))
+        assert await stored(timetable) == expected
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_a_last_run_this_second_starts_the_two_weeks(tmp_path: Path) -> None:
+    now = at("2027-01-11 09:00")
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(Entry(NAME, schedule("biweekly 09:00 monday"), last_run=now), now)
+        assert await stored(timetable) == "2027-01-25 09:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_resuming_in_the_second_of_the_run_leaves_it_out(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        await timetable.resume(entry, at("2027-01-12 09:00"))
+        assert await stored(timetable) == "2027-01-13 09:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_covered_can_be_set_and_may_be_this_second(tmp_path: Path) -> None:
+    entry = Entry(NAME, schedule("daily 09:00"))
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        await timetable.set_covered(NAME, at("2027-01-12 09:30"))
+        assert (await one_due(timetable, entry, "2027-01-12 09:30")).covered == at(
+            "2027-01-12 09:30"
+        )
+        assert (await one_due(timetable, entry, "2027-01-12 09:29")).covered is None
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_a_run_on_the_wrong_weekday_says_why_it_is_planned_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = Entry(NAME, schedule("biweekly 09:00 monday"))
+    tuesday = at("2027-01-05 09:00").timestamp()
+    start = f"{NAME}: unusable planned run, planned again: no run of 'biweekly 09:00 monday'"
+
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(entry, at("2027-01-12 08:00"))
+        with caplog.at_level(logging.ERROR, logger="PepperBot.Timetable"):
+            await rewrite_next_run(timetable, tuesday)
+            assert await timetable.due([entry], at("2027-01-12 10:00")) == []
+            await rewrite_next_run(timetable, tuesday)
+            await timetable.resume(entry, at("2027-01-12 10:00"))
+        assert [record.getMessage() for record in caplog.records] == [
+            f"{start} in the last 100 days",
+            f"{start} within 100 days",
+        ]
+        assert await stored(timetable) == "2027-01-18 09:00"
+
+    with_timetable(tmp_path, scenario)
+
+
+def test_a_schedule_changed_in_the_second_of_the_run_is_named(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario(timetable: Timetable) -> None:
+        await timetable.plan(Entry(NAME, schedule("daily 09:00")), at("2027-01-12 08:00"))
+        with caplog.at_level(logging.WARNING, logger="PepperBot.Timetable"):
+            changed = Entry(NAME, schedule("daily 10:00"))
+            assert await timetable.due([changed], at("2027-01-12 09:00")) == []
+        assert len(caplog.records) == 1, f"logs were {[r.getMessage() for r in caplog.records]}"
+
+    with_timetable(tmp_path, scenario)

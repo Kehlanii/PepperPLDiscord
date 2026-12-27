@@ -73,7 +73,7 @@ class AgeLimit:
 
     posted_before: datetime.datetime
     offered_before: datetime.datetime
-    hold: bool = False
+    hold: bool
 
 
 @dataclass(frozen=True)

@@ -204,6 +204,14 @@ def test_flight_embed_without_temperature_or_hour() -> None:
     assert embed.fields[0].name == "1. " + "a" * 80 + "…"
 
 
+def test_flight_title_has_no_none_and_the_report_names_the_hour() -> None:
+    without_hour = flight_embed([], None, None)
+    with_hour = flight_embed([], None, 7)
+    assert "None" not in str(without_hour.title)
+    assert str(with_hour.title) == str(without_hour.title)
+    assert "07:00" in str(with_hour.footer.text)
+
+
 @pytest.mark.parametrize("kind", ["category", "flights"])
 def test_embed_shortens_a_long_link(kind: str) -> None:
     link = f"https://www.pepper.pl/promocje/{'a' * 900}-1400001"
@@ -261,3 +269,18 @@ def test_nothing_embed_names_the_outage_and_the_way_out() -> None:
         "so it has nothing to show. Give it words to fill it from the news feed: "
         "`p cat words:lampy a, b`."
     )
+
+
+@pytest.mark.parametrize(("least", "temperature", "fits"), [(1, 0.9, False), (0.5, 0.5, True)])
+def test_a_minimum_of_one_degree_or_less_counts(
+    least: float, temperature: float, fits: bool
+) -> None:
+    why = refusal(Filters(least, None), make_deal(temperature=temperature))
+    assert (why is None) is fits, f"refusal was {why!r}"
+    assert refusal(Filters(least, None), make_deal()) is not None
+
+
+def test_a_deal_at_zero_degrees_ranks_below_a_warmer_one() -> None:
+    page = [make_deal(1, temperature=0.0), make_deal(2, temperature=0.5), make_deal(3, temperature=-1)]
+    chosen = choose(page, [], None, ANYTHING).deals
+    assert [deal.thread_id for deal in chosen] == [1400002, 1400001, 1400003]

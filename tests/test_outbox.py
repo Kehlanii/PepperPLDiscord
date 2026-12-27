@@ -103,6 +103,24 @@ def rows(sim: Sim, recipient_key: str) -> list[tuple[Any, ...]]:
     )
 
 
+def break_send(sim: Sim, error: Exception) -> None:
+    def send_message(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    sim.monkeypatch.setattr(sim.bot.http, "send_message", send_message)
+
+
+def mark_sending(sim: Sim) -> None:
+    async def run(bot: Any) -> None:
+        async with bot.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE deliveries SET state = 'sending', nonce = thread_id, attempt_at = ?",
+                (sim.now.timestamp(),),
+            )
+
+    sim.call(run)
+
+
 def record_bodies(sim: Sim, calls: list[tuple[str, str]] | None = None) -> list[dict[str, Any]]:
     bodies: list[dict[str, Any]] = []
     original = sim.discord.dispatch
@@ -1781,11 +1799,7 @@ def test_a_failed_announcement_is_a_result(sim: Sim, kind: str) -> None:
         limited = kind == "rate limit"
         error = discord.RateLimited(1800) if limited else OSError("network is unreachable")
         expected = f"{type(error).__name__}: {error}"
-
-        def send_message(*args: Any, **kwargs: Any) -> Any:
-            raise error
-
-        sim.monkeypatch.setattr(sim.bot.http, "send_message", send_message)
+        break_send(sim, error)
     before = sim.sql("SELECT * FROM deliveries")
     mark = len(sim.logs)
     result = announce(sim, recipient)
@@ -2018,3 +2032,397 @@ def test_a_bad_deal_leaves_its_batch_when_every_answer_is_slow(sim: Sim) -> None
         sim, [deal.thread_id for deal in deals if deal.thread_id != BAD_DEAL], channel=CHANNEL
     )
     assert not delivered_messages(sim, BAD_DEAL, channel=CHANNEL), "the refused deal was sent"
+
+
+def log_lines(sim: Sim, mark: int) -> list[str]:
+    return [
+        record.getMessage()
+        for record in sim.logs[mark:]
+        if record.name == "PepperBot.Outbox"
+    ]
+
+
+def test_embed_text_has_every_part_and_no_empty_ones(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    embed_text = module(sim, "outbox").embed_text
+    embed = discord.Embed(title="Tytuł", description="Opis", url="https://a.pl")
+    embed.set_footer(text="Stopka").add_field(name="Nazwa", value="Wartość")
+    text = embed_text(embed)
+    for part in ("Tytuł", "Opis", "https://a.pl", "Stopka", "Nazwa", "Wartość"):
+        assert part in text
+    empty = discord.Embed(title="Tytuł", description="").set_footer(text="")
+    assert embed_text(empty.add_field(name="", value="")).split() == ["Tytuł"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("1400001", True), ("nr 1400001.", True), ("14000012", False), ("91400001", False)],
+)
+def test_a_deal_is_shown_by_its_whole_number(sim: Sim, text: str, expected: bool) -> None:
+    sim.boot(f"{DAY} 10:00")
+    assert module(sim, "outbox").shows(text, make_deal(sim, 1400001)) is expected
+
+
+def test_states_reports_the_first_deal(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+
+    async def run(bot: Any) -> Any:
+        return await bot.outbox.states(recipient, [1400001])
+
+    assert sim.call(run) == {1400001: "waiting"}
+
+
+def render_of_length(length: int) -> Any:
+    def render(deals: list[Any]) -> discord.Embed:
+        embed = render_links(deals)
+        while missing := length - len(embed):
+            embed.add_field(name="x", value="y" * min(1000, missing - 1), inline=False)
+        return embed
+
+    return render
+
+
+def raise_error(deals: list[Any]) -> discord.Embed:
+    raise ValueError("render gave up")
+
+
+@pytest.mark.parametrize(
+    ("render", "problem"),
+    [
+        (render_of_length(6000), None),
+        (render_of_length(6001), "embed too long: 6001 characters"),
+        (raise_error, "render failed: ValueError: render gave up"),
+        (lambda deals: 5, "unreadable embed: "),
+        (lambda deals: discord.Embed(title="x"), "embed does not show deal(s) 1400001"),
+    ],
+    ids=["6000", "6001", "raises", "no embed", "deal missing"],
+)
+def test_the_reason_of_an_unusable_embed(sim: Sim, render: Any, problem: str | None) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    mark = len(sim.logs)
+    result = flush(sim, recipient, render)
+    if problem is None:
+        assert (result.sent, result.reason) == (1, None)
+        return
+    assert result.sent == 0
+    stored = rows(sim, "flights")[0][5]
+    assert result.reason == stored
+    if problem == "unreadable embed: ":
+        assert stored.startswith(problem)
+        assert stored.removeprefix(problem)
+    else:
+        assert stored == problem
+    assert log_lines(sim, mark) == [f"flights: deal 1400001 not sent: {stored}"]
+
+
+@pytest.mark.parametrize(
+    ("status", "code"), [(403, 20009), (403, 200001), (403, 240000), (413, 0)]
+)
+def test_refused_content_is_split_off_and_named(sim: Sim, status: int, code: int) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001 + index) for index in range(3)])
+    fail_posts_showing(sim, BAD_DEAL, status, code)
+    mark = len(sim.logs)
+    result = flush(sim, recipient)
+    reason = f"HTTP {status} ({code}): refused"
+    assert (result.sent, result.waiting, result.reason) == (2, 1, reason)
+    assert f"flights: deal {BAD_DEAL} refused: {reason}" in log_lines(sim, mark)
+
+
+@pytest.mark.parametrize(
+    ("kind", "uncertain"),
+    [("ok", False), ("403", False), ("unknown channel", False), ("no channel", False),
+     ("rate limit", False), ("network", True), ("500", True)],
+)
+def test_only_an_announcement_that_may_have_arrived_is_uncertain(
+    sim: Sim, kind: str, uncertain: bool
+) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", UNKNOWN_CHANNEL if kind == "unknown channel" else CHANNEL)
+    if kind == "no channel":
+        recipient = module(sim, "outbox").Recipient("flights")
+    elif kind == "403":
+        sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+    elif kind == "500":
+        sim.discord.fail("send", 500, channel=CHANNEL)
+    elif kind in ("rate limit", "network"):
+        break_send(sim, discord.RateLimited(1800) if kind == "rate limit" else OSError("down"))
+    result = announce(sim, recipient)
+    assert (result.uncertain, result.unknown_channel) == (uncertain, kind == "unknown channel")
+    assert (result.reason is None) is (kind == "ok")
+    if kind == "no channel":
+        assert result.reason == "not a text channel"
+
+
+@pytest.mark.parametrize("kind", ["ok", "nothing", "held", "no channel", "rate limit", "network"])
+def test_only_an_unknown_channel_is_reported_as_one(sim: Sim, kind: str) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    expected: tuple[int, int, str | None] = (1, 0, None)
+    if kind == "no channel":
+        recipient, expected = module(sim, "outbox").Recipient("flights"), (0, 1, "not a text channel")
+    if kind == "nothing":
+        expected = (0, 0, None)
+    else:
+        offer(sim, recipient, [old_deal(sim, 1400001) if kind == "held" else make_deal(sim, 1400001)])
+    limit = None
+    if kind == "held":
+        sim.run_for(hours=1)
+        limit, expected = age_limit(sim, hold=True), (0, 1, "older deals wait for the group page")
+    elif kind == "rate limit":
+        limited = discord.RateLimited(1800)
+        break_send(sim, limited)
+        expected = (0, 1, f"RateLimited: {limited}")
+    elif kind == "network":
+        break_send(sim, OSError("down"))
+        expected = (0, 1, "OSError: down")
+    result = flush(sim, recipient, limit=limit)
+    assert (result.sent, result.waiting, result.reason) == expected
+    assert result.unknown_channel is False
+
+
+@pytest.mark.parametrize("error", [discord.RateLimited(1800), OSError("down")])
+def test_a_failed_lookup_is_not_an_unknown_channel(sim: Sim, error: Exception) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    sim.discord.fail("send", 503, channel=CHANNEL)
+    flush(sim, recipient)
+
+    def logs_from(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    sim.monkeypatch.setattr(sim.bot.http, "logs_from", logs_from)
+    result = flush(sim, recipient)
+    assert (result.reason, result.unknown_channel) == (f"{type(error).__name__}: {error}", False)
+
+
+def test_an_empty_history_of_a_person_is_a_readable_one(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001), make_deal(sim, 1400002)])
+    sim.discord.fail("send", 503, user=USER)
+    mark = len(sim.logs)
+    reason = flush(sim, recipient).reason
+    sim.discord.heal()
+    flush(sim, recipient)
+    [message] = sim.discord.sent(user=USER)
+    assert log_lines(sim, mark) == [
+        f"user:{USER}: outcome is unknown for deal(s) 1400001, 1400002: {reason}",
+        f"user:{USER}: deal(s) 1400001, 1400002 not found in the history, sending again",
+        f"Sent 2 deal(s) to user:{USER} in message {message.id}: [1400001, 1400002]",
+    ]
+
+
+def test_two_uncertain_batches_are_found_in_their_own_messages(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    deals = [make_deal(sim, 1400001), make_deal(sim, 1400002)]
+    offer(sim, recipient, deals)
+
+    async def post_each(bot: Any) -> None:
+        for deal in deals:
+            await bot.get_channel(CHANNEL).send(embed=render_links([deal]))
+
+    sim.call(post_each)
+    mark_sending(sim)
+    mark = len(sim.logs)
+    result = flush(sim, recipient)
+    ids = [message.id for message in sim.discord.sent(channel=CHANNEL)]
+    assert (result.sent, len(ids)) == (2, 2), f"{result}, messages {ids}"
+    assert [row[4] for row in rows(sim, "flights")] == ids
+    assert log_lines(sim, mark) == [
+        f"Deal(s) {deal.thread_id} of flights arrived in message {message_id}"
+        for deal, message_id in zip(deals, ids, strict=True)
+    ]
+
+
+@pytest.mark.parametrize("broken", ["open", "history", "no channel"])
+def test_old_deals_expire_while_the_person_cannot_be_reached(sim: Sim, broken: str) -> None:
+    sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
+    posted = datetime.datetime(2027, 1, 11, 9, 30, tzinfo=datetime.timezone.utc)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001, posted_at=posted)])
+    sim.discord.fail("send", 503, user=USER)
+    reason = flush(sim, recipient).reason
+    offer(sim, recipient, [make_deal(sim, 1400002, posted_at=posted)])
+    sim.discord.heal()
+    sim.run_for(hours=1)
+
+    async def create_dm(user: Any) -> Any:
+        if broken == "open":
+            raise OSError("down")
+        return None
+
+    if broken == "history":
+        sim.discord.fail("history", 503)
+    else:
+        sim.monkeypatch.setattr(sim.bot, "create_dm", create_dm)
+    mark = len(sim.logs)
+    result = flush(sim, recipient)
+    why = {"open": "OSError: down", "history": reason, "no channel": "not a text channel"}[broken]
+    assert (result.sent, result.reason, result.unknown_channel) == (0, why, False)
+    start = f"expired for user:{USER}: not delivered within 24 hours of posting,"
+    assert log_lines(sim, mark) == [
+        f"deal 1400002 {start} never tried",
+        f"deal 1400001 {start} {reason}, it is unknown whether the message arrived",
+    ]
+    assert [row[1] for row in rows(sim, f"user:{USER}")] == ["expired", "expired"]
+
+
+def test_the_log_names_what_waits_and_what_is_dropped(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001), make_deal(sim, 1400002)])
+    sim.discord.fail("send", 403, 50007, "Cannot send messages to this user", user=USER)
+    mark = len(sim.logs)
+    flush(sim, recipient)
+    flush(sim, recipient, wanted=lambda deal: deal.thread_id != 1400001)
+    dismiss(sim, recipient, [make_deal(sim, 1400002)])
+    reason = rows(sim, f"user:{USER}")[0][5]
+    assert log_lines(sim, mark) == [
+        f"user:{USER}: 2 deal(s) waiting: {CLOSED_DM_REASON}",
+        f"deal 1400001 dropped for user:{USER}: nobody asks for it any more",
+        f"deal 1400002 dropped for user:{USER}: {reason}",
+    ]
+
+
+def uncertain_send(sim: Sim, recipient: Any, deals: list[Any]) -> Any:
+    """Discord takes the message, the bot does not learn it."""
+    offer(sim, recipient, deals)
+    broken = answer_503(sim)
+    flush(sim, recipient)
+    broken[0] = False
+    [message] = sim.discord.sent(channel=CHANNEL)
+    return message
+
+
+@pytest.mark.parametrize("other", ["somebody", "reply", "webhook", "pin notice"])
+def test_the_own_message_is_found_behind_another(sim: Sim, other: str) -> None:
+    sim.boot(f"{DAY} 10:00")
+    before = sim.discord.gateway_message_payload(USER, "hej", admin=False, channel_id=CHANNEL)
+    if other != "somebody":
+        assert sim.bot.user is not None
+        before["author"] = {**before["author"], "id": str(sim.bot.user.id), "bot": True}
+        source = {"message_id": before["id"], "channel_id": str(CHANNEL)}
+        extra: dict[str, dict[str, Any]] = {
+            "reply": {"message_reference": source},
+            "webhook": {"webhook_id": "77"},
+            "pin notice": {"type": 6},
+        }
+        before |= extra[other]
+    recipient = digest(sim, "flights", CHANNEL)
+    message = uncertain_send(sim, recipient, [make_deal(sim, 1400001)])
+    # past the time in which Discord itself drops a repeated nonce
+    sim.run_for(minutes=10)
+    result = flush(sim, recipient)
+    assert (result.sent, rows(sim, "flights")[0][4]) == (1, message.id)
+    assert len(sim.discord.sent(channel=CHANNEL)) == 1, "the deal was sent twice"
+
+
+def test_the_own_message_is_found_before_many_others(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    message = uncertain_send(sim, recipient, [make_deal(sim, 1400001)])
+    sim.run_for(minutes=1)
+    for _ in range(600):
+        sim.discord.gateway_message_payload(USER, "hej", admin=False, channel_id=CHANNEL)
+    sim.run_for(minutes=10)
+    result = flush(sim, recipient)
+    assert (result.sent, rows(sim, "flights")[0][4]) == (1, message.id)
+    assert len(sim.discord.sent(channel=CHANNEL)) == 1, "the deal was sent twice"
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_a_closed_history_keeps_the_time_of_the_first_attempt(sim: Sim, status: int) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    uncertain_send(sim, recipient, [make_deal(sim, 1400001)])
+    first = rows(sim, "flights")[0][3]
+    sim.discord.fail("history", status, 0, "refused")
+    sim.run_for(minutes=1)
+    mark = len(sim.logs)
+    assert flush(sim, recipient).sent == 1
+    assert rows(sim, "flights")[0][3] == first, "the first attempt was forgotten"
+    assert log_lines(sim, mark)[0] == (
+        f"History of flights cannot be read: HTTP {status} (0): refused; "
+        "deal(s) 1400001 are sent again and may be shown twice"
+    )
+
+
+def test_a_batch_missing_from_the_history_does_not_hide_the_next(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    deals = [make_deal(sim, 1400001), make_deal(sim, 1400002)]
+    offer(sim, recipient, deals)
+
+    async def post_first(bot: Any) -> None:
+        await bot.get_channel(CHANNEL).send(embed=render_links(deals[1:]))
+
+    sim.call(post_first)
+    mark_sending(sim)
+    assert flush(sim, recipient).sent == 2
+    check_once(sim, [1400001, 1400002], channel=CHANNEL)
+
+
+def test_an_interrupted_send_that_expires_says_so(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
+    posted = datetime.datetime(2027, 1, 11, 8, 30, tzinfo=datetime.timezone.utc)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001, posted_at=posted)])
+
+    mark_sending(sim)
+    sim.discord.fail("history", 503)
+    mark = len(sim.logs)
+    flush(sim, recipient)
+    assert log_lines(sim, mark) == [
+        f"deal 1400001 expired for user:{USER}: not delivered within 24 hours of posting, "
+        "interrupted, it is unknown whether the message arrived"
+    ]
+
+
+def test_a_sent_deal_has_its_time_and_a_known_channel_is_not_fetched(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    calls: list[tuple[str, str]] = []
+    record_bodies(sim, calls)
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    flush(sim, recipient)
+    assert [method for method, _ in calls] == ["POST"], f"requests were {calls}"
+    [(finished,)] = sim.sql("SELECT finished_at FROM deliveries")
+    assert finished == pytest.approx(sim.now.timestamp(), abs=5)
+
+
+def test_the_error_about_an_unreadable_deal_is_exact(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+
+    async def corrupt(bot: Any) -> None:
+        async with bot.db.transaction() as conn:
+            await conn.execute("UPDATE deliveries SET deal = '{'")
+
+    sim.call(corrupt)
+    mark = len(sim.logs)
+    flush(sim, recipient)
+    assert log_lines(sim, mark) == ["flights: deal 1400001 expired: unreadable stored deal"]
+
+
+def test_a_readable_history_counts_when_the_own_member_is_unknown(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    message = uncertain_send(sim, recipient, [make_deal(sim, 1400001)])
+    sim.monkeypatch.setattr(discord.Guild, "me", property(lambda guild: None))
+    sim.run_for(minutes=10)
+    result = flush(sim, recipient)
+    assert (result.sent, rows(sim, "flights")[0][4]) == (1, message.id)
+    assert len(sim.discord.sent(channel=CHANNEL)) == 1, "the deal was sent twice"

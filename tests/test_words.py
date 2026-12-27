@@ -138,5 +138,33 @@ def test_words_for_reports_unreadable_stored_words(
         assert words_for(slug, "-laptop") == STARTING_WORDS.get(slug)
     [record] = caplog.records
     assert record.levelno == logging.ERROR, f"logged at {record.levelname}"
-    assert slug in record.getMessage(), f"{record.getMessage()!r} does not name the slug"
-    assert NOTHING in record.getMessage(), f"{record.getMessage()!r} does not give the reason"
+    assert record.getMessage() == f"Stored words of {slug} cannot be read: {NOTHING}"
+
+
+@pytest.mark.parametrize(
+    ("slug", "title", "expected"),
+    [
+        (PARTS, "Procesor AMD", True),
+        (PARTS, "AMD Ryzen 7 9800X3D", True),
+        (PARTS, "Intel Core Ultra 7 265K", True),
+        (PARTS, "MSI GeForce 5070", True),
+        (PARTS, "ASUS RTX 5070", True),
+        (PARTS, "Sapphire Radeon 9070", True),
+        (PARTS, "Kingston Fury DDR4 16GB", True),
+        (PARTS, "Kingston Fury DDR5 32GB", True),
+        (PARTS, "Samsung 990 SSD 2TB", True),
+        (PARTS, "Lexar NM790 NVMe 2TB", True),
+        (PARTS, "Dysk Toshiba HDD 8TB", True),
+        (PARTS, "Zasilacz 650W", True),
+        (PARTS, "Notebook Dell SSD 1TB", False),
+        (PARTS, "MacBook Air SSD 512GB", False),
+        (PARTS, "ThinkPad E14 SSD 512GB", False),
+        (FLIGHTS, "Malta, wylot z Katowic", True),
+        (FLIGHTS, "Ryanair wyprzedaż", True),
+        (FLIGHTS, "Wizz Air wyprzedaż", True),
+        (FLIGHTS, "Samolotem do Oslo", True),
+    ],
+)
+def test_each_starting_word_counts(slug: str, title: str, expected: bool) -> None:
+    category = "Podróże" if slug == FLIGHTS else None
+    assert STARTING_WORDS[slug].matches(make_deal(title, category)) is expected

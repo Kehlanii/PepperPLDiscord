@@ -79,7 +79,6 @@ class DealPaginator(discord.ui.View):
 
         embed.set_footer(
             text=f"Okazja {self.page + 1} z {self.total} • Pepper.pl",
-            icon_url="https://static.pepper.pl/assets/img/favicons/favicon-32x32.png",
         )
         return embed
 

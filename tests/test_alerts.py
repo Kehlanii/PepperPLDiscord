@@ -813,6 +813,14 @@ def test_judge_splits_phrases_into_accepted_and_refused() -> None:
     assert got == expected, f"judge gave {got}, expected {expected}"
 
 
+def test_judge_goes_on_after_a_phrase_that_does_not_match() -> None:
+    alerts: list[dict[str, Any]] = [
+        {"query": "laptop", "max_price": None},
+        {"query": "ryzen", "max_price": None},
+    ]
+    assert judge(alerts, stored_deal()) == Judged(("ryzen",), ())
+
+
 def test_judge_of_an_unmatched_deal_is_empty() -> None:
     got = judge([{"query": "ryzen", "max_price": None}], stored_deal("Kask rowerowy"))
     assert got == Judged((), ()), f"judge gave {got}, expected two empty tuples"
@@ -824,6 +832,9 @@ def test_judge_of_an_unmatched_deal_is_empty() -> None:
         (1, "🚨 1 nowa okazja"),
         (2, "🚨 2 nowe okazje"),
         (4, "🚨 4 nowe okazje"),
+        (3, "🚨 3 nowe okazje"),
+        (13, "🚨 13 nowych okazji"),
+        (112, "🚨 112 nowych okazji"),
         (5, "🚨 5 nowych okazji"),
         (12, "🚨 12 nowych okazji"),
         (14, "🚨 14 nowych okazji"),

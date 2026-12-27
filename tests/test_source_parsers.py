@@ -555,3 +555,277 @@ def test_feed_preamble_of_a_megabyte_of_comments_is_fast() -> None:
 def test_feed_leading_bot_check_tag_is_a_bot_check(text: str) -> None:
     with pytest.raises(BotCheck):
         parse_feed(text)
+
+
+FURNITURE = (
+    "TagsCarousel", "MixedAdSlot", "AdsNativeSlot", "BannerAdInListingEmbed",
+    "ThreadListPaginationStickyBar",
+)
+
+
+@pytest.mark.parametrize("name", FURNITURE)
+def test_page_with_one_known_component_is_empty(name: str) -> None:
+    assert parse_page(page(vue_payload(name))) == Parsed([], [])
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("<article></article>", "new layout: article without deals"),
+        ("<div data-vue3='{'></div>", "new layout: broken component"),
+        ("<div data-vue3='[]'></div>", "new layout: broken component"),
+        (
+            "".join(vue_payload(f"New{number}") for number in range(6)),
+            "new layout: New0, New1, New2, New3, New4",
+        ),
+    ],
+)
+def test_page_without_deals_says_what_is_new(body: str, message: str) -> None:
+    assert unreadable_message(parse_page, page(TAGS, body)) == message
+
+
+BROKEN_JSON = _vue_raw('{"name": "ThreadMainListItemNormalizer", ')
+NO_NAME = _vue_raw('{"title": "ThreadMainListItemNormalizer"}')
+NO_THREAD = vue_payload(DEAL, {})
+
+
+@pytest.mark.parametrize("bad", [BROKEN_JSON, NO_NAME, NO_THREAD])
+def test_every_unusable_component_counts_once(bad: str) -> None:
+    good = [deal_component(thread(str(1400001 + number))) for number in range(2)]
+    parsed = parse_page(page(good[0], bad, good[1]))
+    assert len(parsed.deals) == 2, f"the deals around the bad component: {parsed!r}"
+    assert parsed.skipped == ["no thread data"]
+    message = unreadable_message(parse_page, page(good[0], bad, bad))
+    assert message == "2 of 3 items unusable: no thread data (2)"
+
+
+@pytest.mark.parametrize("odd", ["<div data-vue3='{'></div>", "<div data-vue3='[]'></div>"])
+def test_page_deals_after_a_broken_component_are_read(odd: str) -> None:
+    assert only_deal(parse_page(page(odd, deal_component(thread())))).thread_id == 1400001
+
+
+def test_deals_after_a_repeated_one_are_read() -> None:
+    ids = ["1400001", "1400001", "1400002"]
+    feed = parse_feed(rss(*[feed_item(number) for number in ids]))
+    page_result = parse_page(deals_page(*[thread(number) for number in ids]))
+    for parsed in (feed, page_result):
+        assert [deal.thread_id for deal in parsed.deals] == [1400001, 1400002]
+
+
+def test_unusable_items_are_counted_by_reason() -> None:
+    items = [
+        feed_item(None),
+        *[feed_item(str(1400010 + number), title=None) for number in range(4)],
+        *[feed_item(str(1400020 + number), link=None) for number in range(3)],
+        *[feed_item(str(1400030 + number), pub_date=None) for number in range(2)],
+    ]
+    message = unreadable_message(parse_feed, rss(*items))
+    assert message == (
+        "10 of 10 items unusable: no title (4); no link (3); no posting time (2)"
+    )
+
+
+@pytest.mark.parametrize("field", list(FEED_MISSING))
+def test_feed_reason_is_exact(field: str) -> None:
+    parsed = parse_feed(rss(feed_item("1400001"), FEED_MISSING[field]()))
+    who = "" if field == "thread id" else "1400002: "
+    assert parsed.skipped == [f"{who}no {field}"]
+
+
+@pytest.mark.parametrize("field", list(PAGE_KEYS))
+def test_page_reason_is_exact(field: str) -> None:
+    parsed = parse_page(deals_page(thread("1400001"), page_missing(field)))
+    who = "" if field == "thread id" else "1400002: "
+    assert parsed.skipped == [f"{who}no {field}"]
+
+
+def test_page_blank_title_is_no_title() -> None:
+    parsed = parse_page(deals_page(thread("1400001"), thread("1400002", title=" \n")))
+    assert parsed.skipped == ["1400002: no title"]
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (" \n\t", "feed does not start with rss"),
+        ("X<rss><channel><item/></channel></rss>", "feed does not start with rss"),
+        ("<rss><channel></channel></rss>", "feed has no items"),
+        ("<!-- a", "unfinished comment"),
+        ('<?xml version="1.0"', "unfinished xml declaration"),
+        ("<?pepper", "unfinished processing instruction"),
+    ],
+)
+def test_unreadable_feed_message_is_exact(text: str, message: str) -> None:
+    assert unreadable_message(parse_feed, text) == message
+
+
+def test_invalid_feed_names_the_error_of_the_parser() -> None:
+    message = unreadable_message(parse_feed, "<rss><item></rss>")
+    assert message.startswith("feed is not valid XML: "), message
+    assert message.removeprefix("feed is not valid XML: ")
+
+
+@pytest.mark.parametrize("prefix", ["<!---->", "<?xml?>", "<??>"])
+def test_feed_shortest_preamble_is_skipped(prefix: str) -> None:
+    text = rss(feed_item()).removeprefix('<?xml version="1.0" encoding="UTF-8"?>')
+    assert only_deal(parse_feed(prefix + text)).thread_id == 1400001
+
+
+@pytest.mark.parametrize("after", ["\t", "\r", "\n", "/>", " >", ">"])
+def test_feed_bot_check_tag_may_end_in_any_way(after: str) -> None:
+    with pytest.raises(BotCheck):
+        parse_feed(f"<html{after}")
+
+
+@pytest.mark.parametrize(
+    ("raw", "title"),
+    [("Xbox Series X", "Xbox Series X"), ("Kubek\tduży", "Kubek duży"), ("Ku\x0ebek", "Kubek")],
+)
+def test_feed_title_keeps_its_letters(raw: str, title: str) -> None:
+    assert only_deal(parse_feed(rss(feed_item(title=raw)))).title == title
+
+
+def test_feed_title_with_an_element_inside() -> None:
+    text = rss(feed_item()).replace("<![CDATA[Kubek]]>", "Kubek <b>duży</b>")
+    assert only_deal(parse_feed(text)).title == "Kubek duży"
+
+
+def test_feed_id_of_the_guid_wins() -> None:
+    item = feed_item("1400001", link="https://www.pepper.pl/promocje/deal-1400002")
+    assert only_deal(parse_feed(rss(item))).thread_id == 1400001
+
+
+@pytest.mark.parametrize(
+    ("link", "reason"),
+    [
+        ("https://www.pepper.pl/promocje/deal-1400002X", "no thread id"),
+        ("https://www.pepper.pl/promocje/duży kubek-1400002", "1400002: no link"),
+        ("ftp://www.pepper.pl/promocje/deal-1400002", "1400002: no link"),
+        ("/promocje/deal-1400002", "1400002: no link"),
+    ],
+)
+def test_feed_unusable_link_is_skipped(link: str, reason: str) -> None:
+    parsed = parse_feed(rss(feed_item("1400001"), feed_item(None, link=link)))
+    assert (len(parsed.deals), parsed.skipped) == (1, [reason])
+
+
+def test_feed_plain_http_link_is_kept() -> None:
+    link = "http://www.pepper.pl/promocje/deal-1400001"
+    assert only_deal(parse_feed(rss(feed_item(link=link)))).link == link
+
+
+def test_feed_item_without_extras() -> None:
+    deal = only_deal(parse_feed(rss(feed_item(category=None))))
+    extras = (deal.price, deal.merchant, deal.picture, deal.category, deal.description)
+    assert extras == (None, None, None, None, "")
+
+
+def test_feed_price_without_a_merchant_name() -> None:
+    deal = only_deal(parse_feed(rss(feed_item(price="5zł"))))
+    assert (deal.price, deal.merchant) == (5.0, None)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://static.pepper.pl/a.jpg?v=2", "https://static.pepper.pl/a.jpg?v=2"),
+        ("https://www.pepper.pl/voucher.svg", None),
+        ("https://www.pepper.pl/voucher.SVG", None),
+    ],
+)
+def test_feed_picture(raw: str, expected: str | None) -> None:
+    assert only_deal(parse_feed(rss(feed_item(picture=raw)))).picture == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('<strong>39zł - x-kom</strong><br /><img src="a"/><br />Opis', "Opis"),
+        ('<STRONG>39zł -\nx-kom</STRONG><BR/><IMG src="a"/><BR/>Opis', "Opis"),
+        ("<p>Dobra</p><p>cena</p>", "Dobra cena"),
+        ("a" * 1500, "a" * 1000),
+    ],
+)
+def test_feed_description(raw: str, expected: str) -> None:
+    assert only_deal(parse_feed(rss(feed_item(description=raw)))).description == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"), [(None, ""), ("<p>Opis</p>", "Opis"), ("a" * 1500, "a" * 1000)]
+)
+def test_page_description(raw: str | None, expected: str) -> None:
+    deal = only_deal(parse_page(deals_page(thread(listCardDescription=raw))))
+    assert deal.description == expected
+
+
+@pytest.mark.parametrize(
+    ("change", "expired"),
+    [
+        ({}, False),
+        ({"isExpired": True}, True),
+        ({"isArchived": True}, True),
+        ({"status": "Expired"}, True),
+        ({"status": "archived"}, True),
+        ({"status": "deleted"}, True),
+        ({"status": None}, False),
+    ],
+)
+def test_page_expired(change: dict[str, Any], expired: bool) -> None:
+    assert only_deal(parse_page(deals_page(thread(**change)))).expired is expired
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [(0, False), (1, True), (2**63 - 1, True), (2**63, False), (-1, False), (True, False)],
+)
+def test_page_thread_id_fits_the_database(value: Any, kept: bool) -> None:
+    parsed = parse_page(deals_page(thread("1400001"), thread(value)))
+    assert (len(parsed.deals) == 2) is kept, f"thread id {value} gave {parsed!r}"
+
+
+@pytest.mark.parametrize("value", [0, -5, "", "0"])
+def test_page_time_before_the_epoch_is_no_time(value: Any) -> None:
+    parsed = parse_page(deals_page(thread("1400001"), thread("1400002", publishedAt=value)))
+    assert parsed.skipped == ["1400002: no posting time"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2026-12-25T15:40:24+01:00", "2026-12-25T14:40:24", "2026-12-25T14:40:24z",
+        " 2026-12-25T14:40:24Z ",
+    ],
+)
+def test_page_time_with_any_offset(text: str) -> None:
+    deal = only_deal(parse_page(deals_page(thread(publishedAt=text))))
+    assert deal.posted_at == datetime.datetime(2026, 12, 25, 14, 40, 24, tzinfo=UTC)
+
+
+def test_page_numbers_may_be_text() -> None:
+    deal = only_deal(parse_page(deals_page(thread(temperature=" 230.5 ", price="49.99"))))
+    assert (deal.temperature, deal.price) == (230.5, 49.99)
+    parsed = parse_page(deals_page(thread("1400001"), thread("1400002", temperature=" ")))
+    assert parsed.skipped == ["1400002: no temperature"]
+
+
+def test_page_shareable_link_keeps_its_query() -> None:
+    link = "https://www.pepper.pl/share-deal/1400001?a=b"
+    data = thread(titleSlug=None, shareableLink=link)
+    assert only_deal(parse_page(deals_page(data))).link == link
+
+
+@pytest.mark.parametrize(
+    ("image", "ending"),
+    [
+        ({"path": "raw", "name": "n", "ext": "png"}, "raw/n/re/600x600/qt/80/n.png"),
+        ({"path": "raw", "name": "n", "ext": " "}, "raw/n/re/600x600/qt/80/n.jpg"),
+        ({"path": "raw", "name": "n"}, "raw/n/re/600x600/qt/80/n.jpg"),
+        ({"path": None, "name": "n"}, None),
+        ({"path": " ", "name": "n"}, None),
+        ({"path": "raw", "name": None}, None),
+        ({"path": "raw", "name": " "}, None),
+    ],
+)
+def test_page_picture(image: dict[str, Any], ending: str | None) -> None:
+    deal = only_deal(parse_page(deals_page(thread(mainImage=image))))
+    assert deal.picture == (ending and f"https://static.pepper.pl/{ending}")
