@@ -1802,3 +1802,211 @@ def test_an_announcement_waits_for_a_running_flush(sim: Sim) -> None:
 
     assert sim.call(run) is False, "the announcement did not wait for the lock"
     assert len(sim.discord.sent(channel=CHANNEL)) == 1
+
+
+def answer_after_sending(
+    sim: Sim, answers: list[tuple[int, int, str]]
+) -> list[int]:
+    """Lets Discord accept each POST, then answers the first attempts from the list."""
+    original = sim.discord._send_request
+    calls: list[int] = []
+
+    async def send_request(
+        channel_id: int, body: Any, kind: str, user_id: int | None
+    ) -> tuple[int, Any]:
+        calls.append(1)
+        status, payload = await original(channel_id, body, kind, user_id)
+        index = len(calls) - 1
+        if index < len(answers):
+            status, code, message = answers[index]
+            return status, {"code": code, "message": message}
+        return status, payload
+
+    sim.monkeypatch.setattr(sim.discord, "_send_request", send_request)
+    return calls
+
+
+def test_a_repeat_refused_after_a_server_error_is_found_in_the_history(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    calls = answer_after_sending(
+        sim,
+        [(500, 0, "Internal Server Error"), (403, 50013, "Missing Permissions")],
+    )
+    first = flush(sim, recipient)
+    assert len(calls) == 2, f"discord.py made {len(calls)} attempts, expected 2"
+    assert first.sent == 0, f"Flushed.sent was {first.sent}, expected 0"
+    assert first.waiting == 1, f"Flushed.waiting was {first.waiting}, expected 1"
+    stored = rows(sim, f"user:{USER}")
+    assert stored[0][1] == "sending", f"row state was {stored[0][1]!r}, expected 'sending'"
+    assert len(sim.discord.sent(user=USER)) == 1, (
+        f"the accepted send created {len(sim.discord.sent(user=USER))} messages, expected 1"
+    )
+
+    sim.run_for(minutes=1)
+    second = flush(sim, recipient)
+    assert second.sent == 1, f"Flushed.sent was {second.sent}, expected 1"
+    assert second.waiting == 0, f"Flushed.waiting was {second.waiting}, expected 0"
+    sent = sim.discord.sent(user=USER)
+    assert len(sent) == 1, f"the deal arrived in {len(sent)} messages, expected 1"
+    stored = rows(sim, f"user:{USER}")
+    assert stored[0][1] == "sent", f"row state was {stored[0][1]!r}, expected 'sent'"
+    assert stored[0][4] == sent[0].id, (
+        f"row message_id was {stored[0][4]}, expected {sent[0].id}"
+    )
+
+
+def test_a_repeat_refused_with_bad_request_keeps_the_whole_batch(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    stop_alert_checks(sim)
+    recipient = person(sim, USER)
+    deals = [make_deal(sim, 1400001 + index) for index in range(3)]
+    offer(sim, recipient, deals)
+    calls = answer_after_sending(
+        sim,
+        [(500, 0, "Internal Server Error"), (400, 0, "Bad Request")],
+    )
+    first = flush(sim, recipient)
+    assert len(calls) == 2, f"discord.py made {len(calls)} attempts, expected 2"
+    assert first.sent == 0, f"Flushed.sent was {first.sent}, expected 0"
+    stored = rows(sim, f"user:{USER}")
+    assert [row[1] for row in stored] == ["sending", "sending", "sending"], (
+        f"states after the refused repeat were {[row[1] for row in stored]}"
+    )
+    assert len(sim.discord.sent(user=USER)) == 1, (
+        f"the accepted send created {len(sim.discord.sent(user=USER))} messages, expected 1"
+    )
+
+    sim.run_for(minutes=1)
+    second = flush(sim, recipient)
+    assert second.sent == 3, f"Flushed.sent was {second.sent}, expected 3"
+    assert second.waiting == 0, f"Flushed.waiting was {second.waiting}, expected 0"
+    sent = sim.discord.sent(user=USER)
+    assert len(sent) == 1, f"the deals arrived in {len(sent)} messages, expected 1"
+    for deal in deals:
+        matching = delivered_messages(sim, deal.thread_id, user=USER)
+        assert len(matching) == 1, (
+            f"deal {deal.thread_id} appears in {len(matching)} messages, expected 1"
+        )
+    stored = rows(sim, f"user:{USER}")
+    assert all(row[4] == sent[0].id for row in stored), (
+        f"message ids were {[row[4] for row in stored]}, expected {sent[0].id}"
+    )
+
+
+def test_a_quick_refusal_is_released_without_a_history_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    calls: list[tuple[str, str]] = []
+    record_bodies(sim, calls)
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", user=USER)
+    recipient = person(sim, USER)
+    offer(sim, recipient, [make_deal(sim, 1400001)])
+    result = flush(sim, recipient)
+    assert result.sent == 0, f"Flushed.sent was {result.sent}, expected 0"
+    stored = rows(sim, f"user:{USER}")
+    assert stored[0][1] == "waiting", f"row state was {stored[0][1]!r}, expected 'waiting'"
+    assert stored[0][2] is None, f"nonce was {stored[0][2]!r}, expected released"
+    history = [
+        call for call in calls if call[0] == "GET" and call[1].endswith("/messages")
+    ]
+    assert history == [], f"history was requested after a quick refusal: {history}"
+
+    sim.discord.heal()
+    healed = flush(sim, recipient)
+    assert healed.sent == 1, f"after heal Flushed.sent was {healed.sent}, expected 1"
+    assert len(delivered_messages(sim, 1400001, user=USER)) == 1, (
+        "after heal the deal was not delivered exactly once"
+    )
+    history = [
+        call for call in calls if call[0] == "GET" and call[1].endswith("/messages")
+    ]
+    assert history == [], f"history was requested after the refusal: {history}"
+
+
+def test_an_announcement_refused_after_a_server_error_is_uncertain(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    calls = answer_after_sending(
+        sim,
+        [(500, 0, "Internal Server Error"), (403, 50013, "Missing Permissions")],
+    )
+    result = announce(sim, recipient)
+    assert len(calls) == 2, f"discord.py made {len(calls)} attempts, expected 2"
+    assert result.uncertain is True, f"Flushed.uncertain was {result.uncertain}"
+    assert result.reason == "HTTP 403 (50013): Missing Permissions", (
+        f"Flushed.reason was {result.reason!r}"
+    )
+    assert len(sim.discord.sent(channel=CHANNEL)) == 1, (
+        f"the accepted announcement created {len(sim.discord.sent(channel=CHANNEL))} messages"
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "effect"),
+    [
+        (20016, "stop"),
+        (20028, "stop"),
+        (20029, "stop"),
+        (40004, "stop"),
+        (40058, "stop"),
+        (50083, "stop"),
+        (160005, "stop"),
+        (20009, "split"),
+    ],
+)
+def test_each_new_code_stops_the_recipient_or_splits_the_batch(
+    sim: Sim, code: int, effect: str
+) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    deals = [make_deal(sim, 1400001 + index) for index in range(12)]
+    offer(sim, recipient, deals)
+    if effect == "stop":
+        sim.discord.fail("send", 400, code, "Cannot send here", channel=CHANNEL)
+        bodies = record_bodies(sim)
+        for number in (1, 2):
+            result = flush(sim, recipient)
+            assert len(bodies) == number, (
+                f"code {code}: {len(bodies)} POSTs after {number} flush(es), expected {number}"
+            )
+            assert (result.sent, result.waiting) == (0, 12), (
+                f"code {code} was expected to stop the recipient, Flushed was {result}"
+            )
+        stored = rows(sim, "flights")
+        assert all(row[1] == "waiting" for row in stored), (
+            f"code {code} left states {[row[1] for row in stored]}, expected all waiting"
+        )
+    else:
+        fail_posts_showing(sim, BAD_DEAL, 400, code)
+        result = flush(sim, recipient)
+        assert (result.sent, result.waiting) == (11, 1), (
+            f"code {code} was expected to split the batch, Flushed was {result}"
+        )
+        check_once(sim, [deal.thread_id for deal in deals if deal.thread_id != BAD_DEAL],
+                   channel=CHANNEL)
+        assert not delivered_messages(sim, BAD_DEAL, channel=CHANNEL), (
+            f"code {code} sent the refused deal"
+        )
+
+
+def test_a_bad_deal_leaves_its_batch_when_every_answer_is_slow(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    recipient = digest(sim, "flights", CHANNEL)
+    deals = [make_deal(sim, 1400001 + index) for index in range(4)]
+    offer(sim, recipient, deals)
+    fail_posts_showing(sim, BAD_DEAL, 400, 240000)
+    quick = sim.discord.dispatch
+
+    async def slow(method: str, url: Any, body: Any) -> tuple[int, Any]:
+        await asyncio.sleep(1.5)
+        return await quick(method, url, body)
+
+    sim.monkeypatch.setattr(sim.discord, "dispatch", slow)
+    for _ in range(10):
+        flush(sim, recipient)
+    check_once(
+        sim, [deal.thread_id for deal in deals if deal.thread_id != BAD_DEAL], channel=CHANNEL
+    )
+    assert not delivered_messages(sim, BAD_DEAL, channel=CHANNEL), "the refused deal was sent"
