@@ -289,7 +289,8 @@ class _Try:
 
 def _page_reason(note: str) -> str:
     text = noted_outage(note)
-    state = "down" if " down since " in text else "blocked"
+    head, _, _ = text.partition(" since ")
+    state = head.removeprefix("Group pages ")
     return f"page {state}: {text[0].lower()}{text[1:]}"
 
 

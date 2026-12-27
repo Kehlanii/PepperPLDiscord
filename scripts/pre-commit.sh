@@ -10,4 +10,4 @@ if [ ! -x "$py" ]; then
     exit 1
 fi
 
-"$py" -m ruff check . && "$py" -m mypy && "$py" -m pytest -q -W error -n 2
+"$py" -m ruff check . && "$py" -m mypy && "$py" -m pytest -q -W error -n 6

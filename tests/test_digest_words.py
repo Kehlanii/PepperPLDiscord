@@ -13,7 +13,13 @@ from discord.ext import commands
 from support.clock import WARSAW, local, real_connect
 from support.pepper import Deal, group_page
 from support.sim import Sim, require
-from support.steps import add_schedule, newcomers, says_blocked_since, words_option
+from support.steps import (
+    add_schedule,
+    newcomers,
+    says_blocked_since,
+    says_unreadable_since,
+    words_option,
+)
 
 SLUG = "podzespoly-komputerowe"
 MONITORS = "monitory"
@@ -263,7 +269,8 @@ def test_digest_without_words_says_once_that_the_pages_are_blocked(sim: Sim, fau
         if request.path_qs.startswith("/grupa/") and request.at >= local(f"{DAY} 08:50")
     )
     [message] = sim.discord.sent(channel=CHANNEL)
-    assert says_blocked_since(message.text, first), f"the message says {message.text!r}"
+    says = says_blocked_since if fault == "blocked" else says_unreadable_since
+    assert says(message.text, first), f"the message says {message.text!r}"
     assert "nothing to show" in message.text
     sim.boot(f"{DAY} 09:21")
     sim.run_until(f"{DAY} 12:00")
@@ -676,7 +683,7 @@ def test_unreadable_page_is_asked_once(sim: Sim) -> None:
     assert len(asked) == 1, f"the page was asked at {asked}"
     [message] = sim.discord.sent(channel=CHANNEL)
     assert message.shows(target)
-    assert says_blocked_since(message.text, asked[0]), f"the digest says {message.text!r}"
+    assert says_unreadable_since(message.text, asked[0]), f"the digest says {message.text!r}"
 
 
 def test_late_digest_waits_for_the_first_read_of_the_feed(sim: Sim) -> None:

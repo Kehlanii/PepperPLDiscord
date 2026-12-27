@@ -14,6 +14,8 @@ from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule
 
+from utils.digests import _page_reason
+
 SLUG = "podzespoly-komputerowe"
 OTHER = "lampy"
 MONITORS = "monitory"
@@ -315,6 +317,33 @@ def test_unreadable_progress_counts_as_none(sim: Sim, text: str) -> None:
     assert len(digest_times(sim)) == 1, f"digests left at {digest_times(sim)}"
     logged = warnings(sim, "unreadable progress")
     assert len(logged) == 1, f"warnings were {logged}"
+
+
+@pytest.mark.parametrize(
+    ("note", "expected"),
+    [
+        pytest.param(
+            "⚠️ Group pages blocked since 2027-01-12 09:00: "
+            "new deals come from the news feed, without temperature.",
+            "page blocked: group pages blocked since 2027-01-12 09:00",
+            id="blocked",
+        ),
+        pytest.param(
+            "⚠️ Group pages unreadable since 2027-01-12 09:00: "
+            "new deals come from the news feed, without temperature.",
+            "page unreadable: group pages unreadable since 2027-01-12 09:00",
+            id="unreadable",
+        ),
+        pytest.param(
+            "⚠️ Group pages down since 2027-01-12 09:00: "
+            "their deals follow when they answer.",
+            "page down: group pages down since 2027-01-12 09:00",
+            id="down",
+        ),
+    ],
+)
+def test_page_reason_reads_the_state_from_the_note(note: str, expected: str) -> None:
+    assert _page_reason(note) == expected
 
 
 @pytest.mark.parametrize("restarts", [False, True], ids=["running", "restarts"])

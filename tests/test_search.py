@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 from support.clock import WARSAW
 from support.discord_api import Message
-from support.pepper import Deal
+from support.pepper import Deal, group_page
 from support.sim import Sim
 
 DAY = "2027-01-20"
@@ -190,6 +190,33 @@ def test_blocked_pages_answer_exactly(sim: Sim) -> None:
         assert answers(sim, message_mark) == [expected], (
             f"{command!r} answered {answers(sim, message_mark)!r}, expected {[expected]!r}"
         )
+
+
+def test_unreadable_pages_answer_exactly(sim: Sim) -> None:
+    sim.boot(f"{DAY} 12:00")
+    sim.run_until(f"{DAY} 12:01")
+    new_layout = group_page().replace("ThreadMainListItemNormalizer", "ThreadCardNext")
+    sim.site.replace(new_layout, "/", exclude="/rss")
+    mark = len(sim.discord.messages)
+    sim.say(MEMBER, "p hot")
+    [page] = [request for request in sim.site.requests if request.path_qs == "/"]
+    since = page.at.astimezone(WARSAW).strftime("%Y-%m-%d %H:%M")
+    english = (
+        f"⚠️ Group pages unreadable since {since}: the bot cannot read them. "
+        "`p <words>` still searches the news feed."
+    )
+    polish = (
+        f"⚠️ Strony Peppera są nieczytelne od {since}: "
+        "bot nie może ich odczytać. `/pepper` nadal szuka w kanale RSS."
+    )
+    assert answers(sim, mark) == [english], (
+        f"p hot answered {answers(sim, mark)!r}, expected {[english]!r}"
+    )
+    mark = len(sim.discord.messages)
+    sim.slash(MEMBER, "pepperhot")
+    assert answers(sim, mark) == [polish], (
+        f"/pepperhot answered {answers(sim, mark)!r}, expected {[polish]!r}"
+    )
 
 
 def test_group_shows_a_cold_old_deal(sim: Sim) -> None:

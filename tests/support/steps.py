@@ -11,10 +11,18 @@ from .sim import Sim, require
 DEFAULT_USER = 2
 
 
-def says_blocked_since(text: str, moment: datetime.datetime) -> bool:
+def says_outage_since(text: str, moment: datetime.datetime, state: str) -> bool:
     at = moment.astimezone(WARSAW)
     day = rf"(?:{at:%Y-%m-%d}|{at.day} {at:%B})"
-    return re.search(rf"blocked since[^\n]*\b{day}\b[^\n]*\b{at:%H:%M}\b", text, re.I) is not None
+    return re.search(rf"{state} since[^\n]*\b{day}\b[^\n]*\b{at:%H:%M}\b", text, re.I) is not None
+
+
+def says_blocked_since(text: str, moment: datetime.datetime) -> bool:
+    return says_outage_since(text, moment, "blocked")
+
+
+def says_unreadable_since(text: str, moment: datetime.datetime) -> bool:
+    return says_outage_since(text, moment, "unreadable")
 
 
 def newcomers(count: int, start: str, *, spacing: float = 1.0) -> list[Deal]:

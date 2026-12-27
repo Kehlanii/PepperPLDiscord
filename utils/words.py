@@ -80,11 +80,13 @@ STARTING_WORDS: dict[str, DigestWords] = {
             "zasilacz",
             "obudow",
             "chłodzeni",
+            "wentylator pwm",
+            "wentylator arctic",
         ),
         exclude=("laptop", "notebook", "macbook", "thinkpad"),
     ),
     "bilety-lotnicze": DigestWords(
-        include=("lot", "wylot", "ryanair", "wizz", "samolot"),
+        include=("lot", "wylot", "ryanair", "wizz", "samolot", "bagaż rejestrowan"),
         category="Podróże",
     ),
 }

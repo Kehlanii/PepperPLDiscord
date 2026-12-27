@@ -75,8 +75,7 @@ def since_text(exc: SourceUnavailable) -> str:
 
 
 def outage(exc: SourceUnavailable) -> str:
-    state = "down" if exc.problem == "down" else "blocked"
-    return f"Group pages {state} since {since_text(exc)}"
+    return f"Group pages {exc.problem} since {since_text(exc)}"
 
 
 def page_note(exc: SourceUnavailable, *, feed: bool = True) -> str:

@@ -130,8 +130,9 @@ class SearchCog(commands.Cog):
                 f"⚠️ {outage(exc)}: no answer. Try again later."
             )
         else:
+            state = "zablokowane" if exc.problem == "blocked" else "nieczytelne"
             text = (
-                "⚠️ Strony Peppera są zablokowane od "
+                f"⚠️ Strony Peppera są {state} od "
                 f"{since}: bot nie może ich odczytać. `/pepper` nadal szuka w kanale RSS."
                 if polish else
                 f"⚠️ {outage(exc)}: the bot cannot read them. "

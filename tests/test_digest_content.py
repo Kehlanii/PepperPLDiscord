@@ -222,7 +222,7 @@ def test_embed_shortens_a_long_link(kind: str) -> None:
         ),
         (
             "unreadable",
-            "⚠️ Group pages blocked since 2027-01-12 09:00: new deals come from the news "
+            "⚠️ Group pages unreadable since 2027-01-12 09:00: new deals come from the news "
             "feed, without temperature.",
         ),
         (
@@ -235,8 +235,7 @@ def test_page_note(problem: str, expected: str) -> None:
     exc = SourceUnavailable("group pages", problem, EIGHT)  # type: ignore[arg-type]
     note = page_note(exc)
     assert note == expected
-    state = "down" if problem == "down" else "blocked"
-    assert noted_outage(note) == f"Group pages {state} since 2027-01-12 09:00"
+    assert noted_outage(note) == f"Group pages {problem} since 2027-01-12 09:00"
 
 
 @pytest.mark.parametrize("problem", ["blocked", "unreadable", "down"])
@@ -247,9 +246,10 @@ def test_page_note_without_the_feed(problem: str) -> None:
         assert note == page_note(exc)
     else:
         assert note == (
-            "⚠️ Group pages blocked since 2027-01-12 09:00: new deals of this group cannot be read."
+            f"⚠️ Group pages {problem} since 2027-01-12 09:00: "
+            "new deals of this group cannot be read."
         )
-        assert noted_outage(note) == "Group pages blocked since 2027-01-12 09:00"
+        assert noted_outage(note) == f"Group pages {problem} since 2027-01-12 09:00"
 
 
 def test_nothing_embed_names_the_outage_and_the_way_out() -> None:
