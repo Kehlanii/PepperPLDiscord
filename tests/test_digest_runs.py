@@ -16,7 +16,9 @@ from support.steps import add_schedule
 
 SLUG = "podzespoly-komputerowe"
 OTHER = "lampy"
+MONITORS = "monitory"
 CHANNEL = 1001
+MONITOR_CHANNEL = 1002
 DAY = "2027-01-12"
 NEXT_DAY = "2027-01-13"
 NINE = f"{DAY} 09:00"
@@ -533,3 +535,70 @@ def test_done_run_sums_the_deals_of_its_tries(sim: Sim) -> None:
     require(len(digest_times(sim)) == 2, f"messages left at {digest_times(sim)}")
     done = [r.getMessage() for r in sim.logged(logging.INFO) if "done," in r.getMessage()]
     assert done == [f"category:1: run of {NINE} done, 12 deals sent"], f"logged {done}"
+
+
+def test_hanging_channels_do_not_starve_a_digest_waiting_for_its_page(sim: Sim) -> None:
+    sim.env["FLIGHT_SCHEDULE_HOUR"] = "23"
+    boot(sim)
+    screen = Deal(1400300, "Monitor Dell", published=f"{DAY} 07:00", groups=(MONITORS,))
+    sim.site.add(screen)
+    add_schedule(sim, f"{MONITORS} daily 08:30 <#{MONITOR_CHANNEL}>")
+    for number, slug in enumerate(("meble", OTHER, "gadzety")):
+        sim.site.add(
+            Deal(
+                1400400 + number, f"Okazja numer {number}", published=f"{DAY} 07:00",
+                groups=(slug,)
+            )
+        )
+        add_schedule(sim, f"{slug} daily 08:30 <#{CHANNEL}>")
+    sim.site.fail(503, f"/grupa/{MONITORS}")
+    original = sim.discord.dispatch
+    hung: list[datetime.datetime] = []
+
+    async def dispatch(method: str, url: Any, body: Any) -> tuple[int, Any]:
+        if (
+            method == "POST"
+            and url.path.endswith(f"/{CHANNEL}/messages")
+            and isinstance(body, dict)
+            and "nonce" in body
+        ):
+            hung.append(sim.now)
+            await asyncio.sleep(300)
+            raise asyncio.TimeoutError()
+        return await original(method, url, body)
+
+    sim.monkeypatch.setattr(sim.discord, "dispatch", dispatch)
+    sim.run_until(f"{DAY} 08:44")
+    sim.site.heal()
+    sim.run_until(f"{DAY} 09:30")
+    require(hung, "no send hanged")
+    got = sim.discord.delivered(screen, channel=MONITOR_CHANNEL)
+    assert len(got) == 1, f"the monitory digest came {len(got)} times"
+    assert got[0].at < local(NINE), f"the monitory digest left at {got[0].at}"
+
+
+def test_a_due_digest_goes_before_the_retry_of_another_one(sim: Sim) -> None:
+    sim.env["FLIGHT_SCHEDULE_HOUR"] = "23"
+    boot(sim, f"{DAY} 07:30")
+    screen = Deal(1400500, "Monitor Dell", published=f"{DAY} 07:00", groups=(MONITORS,))
+    lamp = Deal(1400501, "Lampa biurkowa", published=f"{DAY} 07:00", groups=(OTHER,))
+    sim.site.add(screen, lamp)
+    add_schedule(sim, f"{MONITORS} daily 08:00 <#{MONITOR_CHANNEL}>")
+    add_schedule(sim, f"{OTHER} daily 09:00 <#{CHANNEL}>")
+    sim.site.fail(503, f"/grupa/{MONITORS}")
+    run_due = sim.bot.digests.run_due
+
+    async def busy_around_nine() -> None:
+        # both the retry and the new run are waiting when the bot goes on
+        if not local(f"{DAY} 08:50") <= sim.now < local(f"{DAY} 09:05"):
+            await run_due()
+
+    sim.monkeypatch.setattr(sim.bot.digests, "run_due", busy_around_nine)
+    sim.run_until(f"{DAY} 09:06")
+    asked = [
+        request.path_qs
+        for request in sim.site.requests
+        if request.path_qs.startswith("/grupa/") and request.at >= local(f"{DAY} 08:50")
+    ]
+    assert asked == [f"/grupa/{OTHER}", f"/grupa/{MONITORS}"], f"the pages were {asked}"
+    assert len(sim.discord.delivered(lamp, channel=CHANNEL)) == 1

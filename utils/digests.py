@@ -133,6 +133,10 @@ class Digest(ABC):
         """How far back a run looks when nothing better is known."""
         return max(_STALE_AFTER, self.period + _DAY)
 
+    @property
+    def stale_after(self) -> datetime.timedelta:
+        return max(_STALE_AFTER, 2 * self.period + _DAY)
+
     def feed_start(
         self, planned: datetime.datetime, covered: datetime.datetime | None
     ) -> datetime.datetime:
@@ -214,6 +218,14 @@ class Preview:
     problem: str | None = None  # why there is no group page
 
 
+def _channel_id(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"missing_channel: {value!r}")
+    return value
+
+
 @dataclass
 class _Try:
     planned: datetime.datetime
@@ -223,7 +235,7 @@ class _Try:
     note: str | None = None
     sent: int = 0
     announced: bool = False
-    no_channel: bool = False  # said once a run
+    missing_channel: int | None = None  # the channel already reported in this run
     reason: str | None = None
     next_try: datetime.datetime | None = None  # not stored: a restart may send at once
 
@@ -240,7 +252,7 @@ class _Try:
                 note=None if data["note"] is None else str(data["note"]),
                 sent=int(data["sent"]),
                 announced=bool(data.get("announced")),
-                no_channel=bool(data.get("no_channel")),
+                missing_channel=_channel_id(data.get("missing_channel")),
                 reason=data["reason"],
             )
         except (
@@ -258,7 +270,7 @@ class _Try:
                 "note": self.note,
                 "sent": self.sent,
                 "announced": self.announced,
-                "no_channel": self.no_channel,
+                "missing_channel": self.missing_channel,
                 "reason": self.reason,
             }
         )
@@ -441,14 +453,19 @@ class Digests:
         tries: dict[str, _Try],
         now: datetime.datetime,
     ) -> Run | None:
-        ranked: list[tuple[tuple[bool, bool, float], Run]] = []
+        ranked: list[tuple[tuple[bool, float, float], Run]] = []
         for run in runs:
             attempt = tries[run.name]
-            if attempt.next_try is None or attempt.next_try <= now:
+            if attempt.next_try is None:
                 # what is only left to send need not wait for the page of another digest
                 collects = attempt.collects(digests[run.name], now)
-                rank = (attempt.next_try is not None, collects, -run.planned.timestamp())
-                ranked.append((rank, run))
+                rank = (False, float(collects), -run.planned.timestamp())
+            elif attempt.next_try <= now:
+                # the longest waiting one first, so retries cannot starve each other
+                rank = (True, attempt.next_try.timestamp(), 0.0)
+            else:
+                continue
+            ranked.append((rank, run))
         if not ranked:
             return None
         return min(ranked, key=lambda item: item[0])[1]
@@ -666,7 +683,7 @@ class Digests:
 
     async def _flush(self, run: Run, item: Digest, attempt: _Try) -> Flushed:
         limit = AgeLimit(
-            posted_before=attempt.planned - _STALE_AFTER,
+            posted_before=attempt.planned - item.stale_after,
             offered_before=attempt.planned,
             hold=not attempt.page_done,
         )
@@ -707,7 +724,7 @@ class Digests:
         return outcome.reason
 
     async def _channel_missing(self, item: Digest, attempt: _Try) -> None:
-        if not attempt.no_channel:
-            attempt.no_channel = True
+        if attempt.missing_channel != item.channel_id:
+            attempt.missing_channel = item.channel_id
             logger.warning(item.channel_problem)
         await item.disable(self.db)

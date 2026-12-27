@@ -4,14 +4,18 @@ import datetime
 import logging
 import os
 import re
+import shutil
+import subprocess
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 from support.clock import WARSAW, real_connect
 from support.pepper import Deal
 from support.sim import Sim, require
-from support.steps import add_schedule, says_blocked_since
+from support.steps import add_schedule, newcomers, says_blocked_since
 
 FLIGHTS = "bilety-lotnicze"
 MONITORS = "monitory"
@@ -142,13 +146,34 @@ def test_hour_changed_before_the_first_run(sim: Sim) -> None:
     assert times(sim) == ["01-12 09:00"]
 
 
+def test_hour_changed_over_an_open_run_sends_the_deal_next_day(sim: Sim) -> None:
+    boot(sim, f"{DAY} 07:30", hour=8)
+    target = flight()
+    sim.site.add(target)
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=FLIGHT_CHANNEL)
+    sim.run_until(f"{DAY} 08:30")
+    require("send" in sim.discord.fault_hits, "the planned send fault was never hit")
+    boot(sim, f"{DAY} 10:00", hour=9)
+    sim.discord.heal()
+    sim.run_until(f"{NEXT_DAY} 09:10")
+    changed = messages_of(sim, logging.WARNING, "schedule changed")
+    assert changed == [
+        f"flights: the schedule changed, the open run of {DAY} 08:00 is dropped "
+        "and its deals wait for the next one"
+    ]
+    assert times(sim) == ["01-13 09:00"]
+    assert counts(sim, target) == [1]
+
+
 @pytest.mark.parametrize(
     ("name", "text", "usable"),
     [
         ("FLIGHT_CHANNEL_ID", "abc", False),
         ("FLIGHT_CHANNEL_ID", "", True),
+        ("FLIGHT_CHANNEL_ID", "0", False),
         ("FLIGHT_SCHEDULE_HOUR", "abc", False),
         ("FLIGHT_SCHEDULE_HOUR", "", True),
+        ("FLIGHT_SCHEDULE_HOUR", "24", False),
         ("FLIGHT_SCHEDULE_HOUR", "25", False),
         ("FLIGHT_SCHEDULE_HOUR", "-1", False),
     ],
@@ -227,6 +252,23 @@ def test_unknown_flight_channel_for_a_day(sim: Sim) -> None:
     assert next_runs(sim)["flights"] == "2027-01-14 08:00"
 
 
+def test_second_unknown_flight_channel_is_reported_once(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "5555"
+    sim.env["FLIGHT_SCHEDULE_HOUR"] = "8"
+    sim.discord.fail("fetch_channel", 404, 10003, "Unknown Channel")
+    sim.boot(f"{DAY} 07:30")
+    target = flight()
+    sim.site.add(target)
+    sim.run_until(f"{DAY} 09:50")
+    sim.env["FLIGHT_CHANNEL_ID"] = "6666"
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:30")
+    assert messages_of(sim, logging.WARNING, "Flight channel") == [
+        "Flight channel 5555 not found",
+        "Flight channel 6666 not found",
+    ]
+
+
 def test_title_has_the_polish_date(sim: Sim) -> None:
     boot(sim, f"{DAY} 23:00", hour=0)
     sim.site.add(flight())
@@ -284,6 +326,63 @@ def test_category_digest_of_the_same_group_is_another_digest(sim: Sim) -> None:
     assert counts(sim, page, feed, channel=CHANNEL) == [1, 1]
     assert times(sim) == ["01-12 08:00"]
     assert times(sim, CHANNEL) == ["01-12 09:00"]
+
+
+def test_flight_digest_runs_beside_a_paused_category_of_the_same_slug(sim: Sim) -> None:
+    boot(sim)
+    target = flight()
+    sim.site.add(target)
+    add_schedule(sim, f"{FLIGHTS} daily 08:00 <#{CHANNEL}>")
+    sim.say(2, f"p cat pause:{FLIGHTS}", admin=True)
+    sim.run_until(f"{DAY} 09:00")
+    assert times(sim) == ["01-12 08:00"]
+    assert times(sim, CHANNEL) == []
+    assert counts(sim, target) == [1]
+
+
+def test_ten_refused_flight_days_leave_the_last_seven(sim: Sim) -> None:
+    boot(sim)
+    deals = [
+        flight(day - 11, f"2027-01-{day} 07:10", groups=(), category="Podróże")
+        for day in range(12, 22)
+    ]
+    sim.site.add(*deals)
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=FLIGHT_CHANNEL)
+    for day in range(12, 22):
+        if day > 12:
+            sim.skip_to(f"2027-01-{day} 07:50")
+        sim.run_until(f"2027-01-{day} 08:05")
+    require("send" in sim.discord.fault_hits, "the planned send fault was never hit")
+    require(not sim.discord.sent(channel=FLIGHT_CHANNEL), "a refused digest was sent")
+    sim.discord.heal()
+    sim.run_until("2027-01-21 08:25")
+    assert counts(sim, *deals) == [0] * 3 + [1] * 7
+    expired = [
+        len(messages_of(sim, logging.INFO, f"deal {deal.id} expired for flights"))
+        for deal in deals
+    ]
+    assert expired == [1] * 3 + [0] * 7
+
+
+def test_covered_is_stored_for_flights_and_a_feed_deal_survives_a_long_break(sim: Sim) -> None:
+    boot(sim, f"{DAY} 07:00")
+    target = flight(1, f"{DAY} 10:00", groups=(), category="Podróże")
+    sim.site.add(target)
+    sim.run_until(f"{DAY} 08:10")
+    [(stamp,)] = sim.sql("SELECT covered FROM digest_runs WHERE digest = 'flights'")
+    assert stamp is not None, "a finished flight run stored no covered time"
+    at = datetime.datetime.fromtimestamp(stamp, tz=WARSAW).strftime("%Y-%m-%d %H:%M")
+    assert at == f"{DAY} 08:00"
+    sim.run_until(f"{DAY} 10:40")
+    require(
+        sim.sql("SELECT 1 FROM feed_deals WHERE thread_id = ?", target.id),
+        "the feed was not read before the break",
+    )
+    now = sim.now.astimezone(WARSAW).strftime("%Y-%m-%d %H:%M")
+    sim.site.add(*newcomers(30, now))
+    sim.skip_to("2027-01-24 12:00")
+    sim.run_for(minutes=30)
+    assert counts(sim, target) == [1]
 
 
 # Commands
@@ -360,3 +459,31 @@ def test_text_command_says_that_the_channel_is_unknown(sim: Sim) -> None:
     sim.discord.heal()
     ask(sim, "text")
     assert counts(sim, flight()) == [1], "a channel missing from the cache was not looked up"
+
+
+def test_fly_command_asks_a_down_flight_page_once_and_answers(sim: Sim) -> None:
+    boot(sim, f"{DAY} 10:00")
+    sim.site.fail(503, f"/grupa/{FLIGHTS}")
+    answer = ask(sim, "text")
+    assert len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}"
+    assert "🤷 Brak okazji lotniczych." in answer, f"the bot answered {answer!r}"
+    assert "❌ Błąd: Group pages down since" in answer, f"the bot answered {answer!r}"
+
+
+def test_config_import_reads_no_env_file(tmp_path: Path) -> None:
+    folder = tmp_path / "app"
+    folder.mkdir()
+    shutil.copytree(Path(__file__).resolve().parents[1] / "utils", folder / "utils")
+    (folder / ".env").write_text("FLIGHT_SCHEDULE_HOUR=17\n", encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("FLIGHT_")}
+    env["PYTHONPATH"] = str(folder)
+    code = "import utils.config; print(utils.config.Config.FLIGHT_SCHEDULE_HOUR)"
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        cwd=folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "8", f"the import printed {result.stdout.strip()!r}"

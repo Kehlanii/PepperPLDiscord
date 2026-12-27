@@ -24,6 +24,8 @@ _DAY_LIMIT = 100
 MISSED_LIMIT = 1000
 # the old bot sent up to 2 minutes early
 _EARLY = datetime.timedelta(minutes=3)
+# no schedule plans a run further ahead than this
+_FAR = datetime.timedelta(days=70)
 _UTC = datetime.timezone.utc
 
 
@@ -67,6 +69,10 @@ class Schedule:
 
 def _local_day(moment: datetime.datetime) -> datetime.date:
     return moment.astimezone(Config.TIMEZONE).date()
+
+
+def _local(moment: datetime.datetime) -> str:
+    return moment.astimezone(Config.TIMEZONE).strftime("%Y-%m-%d %H:%M")
 
 
 def _runs_on(schedule: Schedule, day: datetime.date) -> bool:
@@ -190,16 +196,33 @@ class Timetable:
         for entry in entries:
             row = stored.get(entry.name)
             if row is None or row.schedule != entry.schedule.text:
+                if row is not None and row.next_run <= now:
+                    logger.warning(
+                        "%s: the schedule changed, the open run of %s is dropped and its "
+                        "deals wait for the next one",
+                        entry.name, _local(row.next_run),
+                    )
                 await self.plan(entry, now)
                 continue
             first = row.next_run
+            if first > now + _FAR:
+                logger.error(
+                    "%s: unusable planned run, planned again: %s",
+                    entry.name, f"{first:%Y-%m-%d %H:%M} UTC is too far ahead",
+                )
+                await self.plan(entry, now)
+                continue
             if first > now:
                 continue
-            planned = _latest_run(_anchored(entry.schedule, first), now)
+            try:
+                planned = _latest_run(_anchored(entry.schedule, first), now)
+            except RuntimeError as exc:
+                logger.error("%s: unusable planned run, planned again: %s", entry.name, exc)
+                await self.plan(entry, now)
+                continue
             schedule = _anchored(entry.schedule, planned)
-            runs.append(
-                Run(entry.name, schedule, planned, first, row.progress, row.covered)
-            )
+            covered = None if row.covered is not None and row.covered > now else row.covered
+            runs.append(Run(entry.name, schedule, planned, first, row.progress, covered))
         return runs
 
     async def done(self, run: Run) -> None:
@@ -232,7 +255,12 @@ class Timetable:
             return
         if row.next_run > now:
             return
-        planned = next_run(_anchored(entry.schedule, row.next_run), now)
+        try:
+            planned = next_run(_anchored(entry.schedule, row.next_run), now)
+        except RuntimeError as exc:
+            logger.error("%s: unusable planned run, planned again: %s", entry.name, exc)
+            await self.plan(entry, now)
+            return
         await self._store(entry.name, entry.schedule.text, planned)
 
     async def set_covered(self, name: str, covered: datetime.datetime) -> None:

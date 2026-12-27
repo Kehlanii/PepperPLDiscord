@@ -305,3 +305,84 @@ def test_damaged_row_costs_no_digest(sim: Sim, column: str, value: Any) -> None:
     assert len(errors) == 1, f"errors were {errors}"
     assert errors[0].startswith("category:1: unreadable planned run dropped: ")
     assert covered(sim) == f"{DAY} 09:00"
+
+
+@pytest.mark.parametrize("case", ["paused", "off"])
+def test_weekly_digest_keeps_a_deal_through_a_refused_and_a_skipped_run(
+    sim: Sim, case: str
+) -> None:
+    boot(sim, "2027-01-05 08:00")
+    add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday {WORDS}")
+    target = feed_deal(1, "2027-01-07 12:00")
+    sim.skip_to("2027-01-07 12:05")
+    show_in_feed(sim, target)
+    sim.skip_to(f"{DAY} 08:50")
+    sim.discord.fail("send", 403, 50013, "Missing Permissions", channel=CHANNEL)
+    sim.run_until(f"{DAY} 09:05")
+    require(not sim.discord.delivered(target, channel=CHANNEL), "the deal left while refused")
+    if case == "paused":
+        sim.say(2, f"p cat pause:{SLUG}", admin=True)
+        sim.discord.heal()
+        sim.run_until(f"{DAY} 10:00")
+        sim.say(2, f"p cat resume:{SLUG}", admin=True)
+    else:
+        sim.kill()
+        sim.discord.heal()
+        sim.skip_to("2027-01-19 12:00")
+    sim.run_until("2027-01-19 12:30")
+    assert counts(sim, target) == [1], f"digests left at {digest_times(sim)}"
+
+
+def test_row_without_a_matching_weekday_costs_no_digest(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:00")
+    add_schedule(sim, f"{SLUG} biweekly 09:00 <#{CHANNEL}> tuesday {WORDS}")
+    add_schedule(sim, f"{MONITORS} daily 09:00 <#{CHANNEL}>")
+    sim.kill()
+    offline_sql(sim, "UPDATE digest_runs SET next_run = 0.0 WHERE digest = 'category:1'")
+    sim.boot(f"{DAY} 08:50")
+    sim.run_until(f"{DAY} 09:05")
+    assert digest_times(sim) == [f"{DAY} 09:00"] * 2, f"digests left at {digest_times(sim)}"
+    errors = [r.getMessage() for r in sim.logged(logging.ERROR)]
+    assert len(errors) == 1, f"errors were {errors}"
+    assert errors[0].startswith("category:1: unusable planned run, planned again: ")
+    sim.site.add(feed_deal(1, "2027-01-26 07:00"))
+    sim.skip_to("2027-01-26 08:50")
+    sim.run_until("2027-01-26 09:10")
+    expected = [f"{DAY} 09:00"] * 2 + ["2027-01-26 09:00"]
+    assert digest_times(sim) == expected, f"digests left at {digest_times(sim)}"
+
+
+@pytest.mark.parametrize("year", [2030, 9999])
+def test_far_next_run_is_planned_again(sim: Sim, year: int) -> None:
+    boot(sim, f"{DAY} 08:00")
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    sim.kill()
+    offline_sql(
+        sim,
+        "UPDATE digest_runs SET next_run = ? WHERE digest = 'category:1'",
+        datetime.datetime(year, 12, 31, 23, 30, tzinfo=datetime.timezone.utc).timestamp(),
+    )
+    sim.boot(f"{DAY} 08:50")
+    sim.run_until(f"{DAY} 09:05")
+    assert digest_times(sim) == [f"{DAY} 09:00"], f"digests left at {digest_times(sim)}"
+    errors = [r.getMessage() for r in sim.logged(logging.ERROR)]
+    assert len(errors) == 1, f"errors were {errors}"
+    assert errors[0].startswith("category:1: unusable planned run, planned again: ")
+
+
+def test_covered_in_2030_reaches_back_over_the_feed(sim: Sim) -> None:
+    boot(sim, "2027-01-10 07:00")
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
+    target = feed_deal(1, "2027-01-10 07:30")
+    show_in_feed(sim, target)
+    sim.kill()
+    offline_sql(
+        sim,
+        "UPDATE digest_runs SET covered = ? WHERE digest = 'category:1'",
+        datetime.datetime(2030, 1, 1, tzinfo=datetime.timezone.utc).timestamp(),
+    )
+    sim.boot(f"{DAY} 08:50")
+    sim.run_until(f"{DAY} 09:30")
+    errors = [r.getMessage() for r in sim.logged(logging.ERROR)]
+    assert not errors, f"errors were {errors}"
+    assert counts(sim, target) == [1], f"digests left at {digest_times(sim)}"
