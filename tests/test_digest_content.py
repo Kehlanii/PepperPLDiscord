@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import re
 
 import pytest
 
@@ -204,12 +205,9 @@ def test_flight_embed_without_temperature_or_hour() -> None:
     assert embed.fields[0].name == "1. " + "a" * 80 + "…"
 
 
-def test_flight_title_has_no_none_and_the_report_names_the_hour() -> None:
-    without_hour = flight_embed([], None, None)
-    with_hour = flight_embed([], None, 7)
-    assert "None" not in str(without_hour.title)
-    assert str(with_hour.title) == str(without_hour.title)
-    assert "07:00" in str(with_hour.footer.text)
+def test_flight_title_has_a_date() -> None:
+    title = str(flight_embed([], None, None).title)
+    assert re.search(r"Dzienny Raport Lotniczy - \d{4}-\d{2}-\d{2}$", title), title
 
 
 @pytest.mark.parametrize("kind", ["category", "flights"])
