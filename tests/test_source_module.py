@@ -1235,10 +1235,18 @@ def test_group_command_does_not_retry_a_server_error(sim: Sim) -> None:
     sim.run_until(f"{DAY} 10:01")
     sim.site.fail(503, "/grupa")
     mark = len(sim.site.requests)
-    result = sim.call(lambda bot: bot.scraper.get_group_deals(SLUG))
+    messages = len(sim.discord.messages)
+    sim.say(3, f"p group:{SLUG}")
     asked = page_requests(sim, mark)
-    assert (result["success"], len(asked)) == (False, 1), (
-        f"a group command returned success {result['success']!r} after {len(asked)} requests"
+    replies = [
+        message for message in sim.discord.messages[messages:] if message.kind == "reply"
+    ]
+    assert len(asked) == 1, (
+        f"a group command made {len(asked)} page requests: "
+        f"{[(request.path_qs, request.status) for request in asked]}"
+    )
+    assert any("down since" in message.text for message in replies), (
+        f"no reply says down since: {[message.text[:120] for message in replies]}"
     )
 
 

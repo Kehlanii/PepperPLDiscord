@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 from support.clock import WARSAW, as_local
-from support.marks import failing
 from support.pepper import Deal, Request
 from support.sim import Sim, require
 from support.steps import add_schedule, newcomers, says_blocked_since, watch
@@ -601,7 +600,6 @@ def test_blocked_page_commands_do_not_ask_again(sim: Sim, command: str) -> None:
     )
 
 
-@failing("design: the search command still asks /search")
 def test_search_command_uses_the_kept_feed_deals(sim: Sim) -> None:
     boot(sim, f"{DAY} 10:00")
     deal = Deal(

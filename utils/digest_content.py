@@ -10,7 +10,7 @@ import discord
 from .category_manager import format_schedule, get_category_emoji
 from .config import Config
 from .deal import Deal
-from .embeds import temperature_icon
+from .embeds import short_link, temperature_icon
 from .phrases import rejection
 from .pricing import price_label
 from .source import SourceUnavailable
@@ -70,10 +70,13 @@ def choose(
     return choice
 
 
+def since_text(exc: SourceUnavailable) -> str:
+    return exc.since.astimezone(Config.TIMEZONE).strftime("%Y-%m-%d %H:%M")
+
+
 def outage(exc: SourceUnavailable) -> str:
     state = "down" if exc.problem == "down" else "blocked"
-    since = exc.since.astimezone(Config.TIMEZONE).strftime("%Y-%m-%d %H:%M")
-    return f"Group pages {state} since {since}"
+    return f"Group pages {state} since {since_text(exc)}"
 
 
 def page_note(exc: SourceUnavailable, *, feed: bool = True) -> str:
@@ -107,12 +110,6 @@ def _summary(deals: list[Deal]) -> str:
     return text
 
 
-def _short_link(deal: Deal) -> str:
-    if len(deal.link) <= _LINK_LIMIT:
-        return deal.link
-    return f"{Config.BASE_URL}/share-deal/{deal.thread_id}"
-
-
 def _add_deal(embed: discord.Embed, number: int, deal: Deal, *, shop: str, view: str) -> None:
     title = deal.title
     if len(title) > _TITLE_CUT:
@@ -125,7 +122,7 @@ def _add_deal(embed: discord.Embed, number: int, deal: Deal, *, shop: str, view:
         parts.append(f"{shop} {deal.merchant[:_MERCHANT_CUT]}")
     embed.add_field(
         name=f"{number}. {title}",
-        value=f"{' | '.join(parts)}\n[🔗 {view}]({_short_link(deal)})",
+        value=f"{' | '.join(parts)}\n[🔗 {view}]({short_link(deal, _LINK_LIMIT)})",
         inline=False,
     )
 

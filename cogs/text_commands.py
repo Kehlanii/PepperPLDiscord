@@ -1,11 +1,18 @@
 import logging
+from typing import TYPE_CHECKING, cast
 
 import discord
 from discord.ext import commands
 
-from utils.config import Config
-from utils.embeds import safe_delete
+from utils.embeds import PURGEABLE, safe_delete
 from utils.permissions import is_admin
+
+if TYPE_CHECKING:
+    from bot import PepperBot
+    from cogs.alerts import AlertsCog
+    from cogs.categories import CategoriesCog
+    from cogs.flights import FlightsCog
+    from cogs.search import SearchCog
 
 logger = logging.getLogger("PepperBot.TextCommands")
 
@@ -13,7 +20,7 @@ logger = logging.getLogger("PepperBot.TextCommands")
 class TextCommandsCog(commands.Cog):
     """Routes 'p ' prefix text commands to domain cogs."""
 
-    def __init__(self, bot: commands.Bot):
+    def __init__(self, bot: "PepperBot") -> None:
         self.bot = bot
 
     @commands.Cog.listener()
@@ -32,7 +39,7 @@ class TextCommandsCog(commands.Cog):
                 return
 
             # Alerts
-            alerts = self.bot.get_cog("AlertsCog")
+            alerts = cast("AlertsCog | None", self.bot.get_cog("AlertsCog"))
             if alerts:
                 if content.startswith("watch:"):
                     await alerts.handle_watch(message, content)
@@ -45,40 +52,28 @@ class TextCommandsCog(commands.Cog):
                     return
 
             # Flights
-            flights = self.bot.get_cog("FlightsCog")
+            flights = cast("FlightsCog | None", self.bot.get_cog("FlightsCog"))
             if content == "fly" and flights:
                 await flights.handle_fly(message)
                 return
 
             # Categories
-            categories = self.bot.get_cog("CategoriesCog")
+            categories = cast("CategoriesCog | None", self.bot.get_cog("CategoriesCog"))
             if content.startswith("cat ") and categories:
                 await categories.handle_cat_command(message, content)
                 return
 
             # Search variants (hot, group, preview, fallback)
-            search = self.bot.get_cog("SearchCog")
+            search = cast("SearchCog | None", self.bot.get_cog("SearchCog"))
             if search:
                 if content == "hot":
-                    await search.search_and_paginate(
-                        message,
-                        self.bot.scraper.get_hot_deals,
-                        (Config.DEFAULT_SEARCH_LIMIT,),
-                        "**🔥 Top {count} hot deals!**",
-                        "🤷 No hot deals found.",
-                    )
+                    await search.reply(message, await search.hot(polish=False))
                     return
 
                 if content.startswith("group:"):
                     slug = content[6:].strip().lower().replace(" ", "-")
                     if slug:
-                        await search.search_and_paginate(
-                            message,
-                            self.bot.scraper.get_group_deals,
-                            (slug, Config.DEFAULT_SEARCH_LIMIT),
-                            f"**📂 Top {{count}} deals from: {slug}**",
-                            f"🤷 No deals in: **{slug}**",
-                        )
+                        await search.reply(message, await search.group(slug, polish=False))
                         return
 
                 if content.startswith("preview:"):
@@ -88,13 +83,7 @@ class TextCommandsCog(commands.Cog):
                         return
 
                 # Fallback: treat as search query
-                await search.search_and_paginate(
-                    message,
-                    self.bot.scraper.search_deals,
-                    (content, Config.DEFAULT_SEARCH_LIMIT),
-                    f"**🌶️ Found {{count}} deals for: {content}**",
-                    f"🤷 No deals for: **{content}**",
-                )
+                await search.reply(message, await search.search(content, polish=False))
 
         except Exception as e:
             logger.error("Text command error: %s", e, exc_info=True)
@@ -108,23 +97,33 @@ class TextCommandsCog(commands.Cog):
     ) -> None:
         if not message.guild:
             return
+        channel = message.channel
+        if not isinstance(channel, PURGEABLE):
+            return
         if not is_admin(message.author):
             await message.reply("❌ Admin only.", delete_after=10)
             return
-        if not message.channel.permissions_for(message.guild.me).manage_messages:
+        if not channel.permissions_for(message.guild.me).manage_messages:
             await message.reply(
                 "❌ Missing 'Manage Messages' permission.", delete_after=10,
             )
             return
         parts = content.split()
-        limit = int(parts[1]) if len(parts) > 1 else 20
-        deleted = await message.channel.purge(
+        limit = 20
+        if len(parts) > 1:
+            try:
+                limit = int(parts[1])
+            except ValueError:
+                limit = 0
+        if limit <= 0:
+            await message.reply("❌ Usage: `p clean [N]`", delete_after=10)
+            return
+        deleted = await channel.purge(
             limit=limit, check=lambda m: m.author == self.bot.user,
         )
         await message.reply(f"🗑️ Deleted {len(deleted)} messages", delete_after=5)
         await safe_delete(message)
 
 
-
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: "PepperBot") -> None:
     await bot.add_cog(TextCommandsCog(bot))
