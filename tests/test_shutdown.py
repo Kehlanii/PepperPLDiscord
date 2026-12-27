@@ -12,6 +12,7 @@ from typing import Any, cast
 
 import aiosqlite
 import pytest
+from support.discord_api import OWNER_USER_ID
 from support.pepper import Deal
 from support.sim import Sim
 from support.steps import add_schedule, watch
@@ -46,6 +47,25 @@ def slow_send(sim: Sim, entered: asyncio.Event, delay: float | None) -> None:
         return await original(channel_id, body, kind, user_id)
 
     sim.monkeypatch.setattr(sim.discord, "_send_request", send_request)
+
+
+def slow_accept(sim: Sim, entered: asyncio.Event, delay: float) -> None:
+    original = sim.discord._send_request
+
+    async def send_request(
+        channel_id: int, body: Any, kind: str, user_id: int | None
+    ) -> tuple[int, Any]:
+        result: tuple[int, Any] = await original(channel_id, body, kind, user_id)
+        entered.set()
+        await asyncio.sleep(delay)
+        return result
+
+    sim.monkeypatch.setattr(sim.discord, "_send_request", send_request)
+
+
+def drop_title(item: dict[str, Any]) -> dict[str, Any]:
+    item.pop("title", None)
+    return item
 
 
 def count_sqlite_stop_wait(sim: Sim) -> None:
@@ -224,6 +244,30 @@ def test_close_during_a_digest_send_marks_the_row_sent(sim: Sim) -> None:
     assert len(sent) == 1, f"the digest arrived in {len(sent)} messages, expected 1"
     assert stored[0][2] == sent[0].id, (
         f"row message_id was {stored[0][2]}, expected {sent[0].id}"
+    )
+
+
+def test_close_while_a_notice_is_accepted_does_not_repeat_it(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.site.feed_filters.append(drop_title)
+    sim.boot(f"{DAY} 10:00")
+    entered = asyncio.Event()
+    slow_accept(sim, entered, 1.5)
+    elapsed = close_after_send_begins(sim, entered)
+    assert elapsed >= 1.5, (
+        f"close returned after {elapsed:.2f}s, before the notice was accepted"
+    )
+    sent = sim.discord.sent(user=OWNER_USER_ID)
+    assert len(sent) == 1, (
+        f"the owner received {len(sent)} messages before close, expected the start only"
+    )
+    sim.kill()
+    sim.boot(f"{DAY} 10:30")
+    sim.run_for(minutes=5)
+    after = sim.discord.sent(user=OWNER_USER_ID)
+    assert len(after) == 1, (
+        f"after the next boot the owner had {len(after)} start messages:"
+        f" {[message.text[:80] for message in after]}"
     )
 
 

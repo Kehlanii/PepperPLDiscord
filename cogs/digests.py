@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from discord.ext import commands, tasks
 
 from utils.digests import Digests
-from utils.shutdown import LET_END, finish
+from utils.shutdown import end_loop
 
 if TYPE_CHECKING:
     from bot import PepperBot
@@ -22,15 +22,7 @@ class DigestsCog(commands.Cog):
         self.digest_task.start()
 
     async def cog_unload(self) -> None:
-        task = self.digest_task.get_task()
-        if task is None or task.done():
-            return
-        if self._working:
-            self.digest_task.stop()
-            await finish([task], LET_END)
-        else:
-            self.digest_task.cancel()
-            await finish([task], 0.0)
+        await end_loop(self.digest_task, self._working)
 
     @property
     def digests(self) -> Digests:
