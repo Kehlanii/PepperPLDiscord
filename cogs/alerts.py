@@ -27,6 +27,7 @@ _CURRENCY = re.compile(r"(?:zł|zl|pln)\s*$", re.IGNORECASE)
 _THOUSANDS = re.compile(r"[1-9][0-9]{0,2}(?:[.,][0-9]{3})+")
 _AMOUNT = re.compile(r"(?:[0-9]+|[1-9][0-9]{0,2}(?:\s[0-9]{3})+)(?:[.,][0-9]{1,2})?")
 _BAD_PRICE = "❌ Cannot read the price. Example: `p watch:ryzen < 100`"
+_BAD_PRICE_PL = "❌ Nieprawidłowa cena. Podaj liczbę od 0 wzwyż."
 _TITLE_CUT = 70
 _DESCRIPTION_CUT = 2000
 _PHRASES_CUT = 300
@@ -319,6 +320,9 @@ class AlertsCog(commands.Cog):
         max_price: float | None = None,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
+        if max_price is not None and not (math.isfinite(max_price) and max_price >= 0):
+            await interaction.followup.send(_BAD_PRICE_PL, ephemeral=True)
+            return
         _, msg = await self.alerts_manager.add_alert(
             interaction.user.id, query, max_price, polish=True,
         )

@@ -988,3 +988,79 @@ def test_alert_list_shows_a_cap_of_zero(sim: Sim) -> None:
     text = "\n".join(replies_to(sim, "p alerts"))
     assert "< 0.0 zł" in text, f"alert list was {text!r}, expected the cap of 0"
     assert "Any price" not in text, f"alert list was {text!r}, expected no 'Any price'"
+
+
+BAD_SLASH_PRICE = "❌ Nieprawidłowa cena. Podaj liczbę od 0 wzwyż."
+
+
+@pytest.mark.parametrize(
+    "price",
+    [
+        pytest.param(-1, id="negative"),
+        pytest.param(-0.01, id="small_negative"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param(float("-inf"), id="negative_inf"),
+    ],
+)
+def test_unusable_slash_price_is_refused(sim: Sim, price: float) -> None:
+    sim.boot("2027-01-12 08:00")
+    mark = len(sim.discord.messages)
+    sim.slash(2, "pepperwatch add", query="ryzen", max_price=price)
+    replies = [message.text for message in sim.discord.messages[mark:]]
+    assert replies == [BAD_SLASH_PRICE], f"replies were {replies}, expected {BAD_SLASH_PRICE!r}"
+    stored = sim.sql("SELECT user_id, query, max_price FROM alerts")
+    assert not stored, f"stored {stored}, expected nothing"
+
+
+def test_bad_slash_price_wins_over_an_empty_phrase(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    mark = len(sim.discord.messages)
+    sim.slash(2, "pepperwatch add", query="", max_price=-1)
+    replies = [message.text for message in sim.discord.messages[mark:]]
+    assert replies == [BAD_SLASH_PRICE], f"replies were {replies}, expected {BAD_SLASH_PRICE!r}"
+    stored = sim.sql("SELECT query FROM alerts")
+    assert not stored, f"stored {stored}, expected nothing"
+
+
+def test_unusable_slash_price_keeps_the_stored_alert(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    watch(sim, "ryzen < 100")
+    mark = len(sim.discord.messages)
+    sim.slash(2, "pepperwatch add", query="ryzen", max_price=-1)
+    replies = [message.text for message in sim.discord.messages[mark:]]
+    assert replies == [BAD_SLASH_PRICE], f"replies were {replies}, expected {BAD_SLASH_PRICE!r}"
+    stored = sim.sql("SELECT query, max_price FROM alerts")
+    assert stored == [("ryzen", 100.0)], f"stored {stored}, expected ryzen with cap 100"
+
+
+@pytest.mark.parametrize(
+    ("price", "expected"),
+    [
+        pytest.param(0.0, 0.0, id="zero"),
+        pytest.param(99.99, 99.99, id="ordinary"),
+        pytest.param(None, None, id="no_price"),
+    ],
+)
+def test_slash_price_limit_is_stored_as_given(
+    sim: Sim, price: float | None, expected: float | None
+) -> None:
+    sim.boot("2027-01-12 08:00")
+    sim.slash(2, "pepperwatch add", query="ryzen", max_price=price)
+    stored = sim.sql("SELECT query, max_price FROM alerts")
+    assert stored == [("ryzen", expected)], f"stored {stored}, expected ryzen with cap {expected}"
+
+
+def test_slash_price_cap_filters_deals(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    require(sim.slash(2, "pepperwatch add", query="ryzen", max_price=100), "add was refused")
+    too_expensive = make_deal(1400001, price=101)
+    cheap = make_deal(1400002, price=99)
+    sim.site.add(too_expensive, cheap)
+    sim.run_until("2027-01-12 10:00")
+    require(
+        not sim.discord.delivered(too_expensive, user=2),
+        f"deal {too_expensive.id} over the cap was delivered",
+    )
+    got = sim.discord.delivered(cheap, user=2)
+    assert len(got) == 1, f"deal {cheap.id} delivered {len(got)} times, expected 1"
