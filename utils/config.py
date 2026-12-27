@@ -26,7 +26,7 @@ class Config:
     COLOR_WARNING = 0xFFA500
     COLOR_NEUTRAL = 0x808080
 
-    DEFAULT_SEARCH_LIMIT = 7
+    PAGE_LIMIT = 7
 
     USER_AGENT = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

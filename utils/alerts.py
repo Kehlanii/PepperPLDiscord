@@ -1,4 +1,3 @@
-import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -6,17 +5,15 @@ from typing import Any
 from .db import Database
 from .deal import Deal
 from .embeds import cut
-from .phrases import matches, phrase_problem, rejection
-
-logger = logging.getLogger("PepperBot.Alerts")
+from .phrases import MAX_PHRASE, matches, phrase_problem, rejection
 
 MAX_ALERTS_PER_USER = 10
 
 # (English, Polish)
 PHRASE_PROBLEMS = {
     "too_long": (
-        "❌ Phrase too long: max 100 characters.",
-        "❌ Fraza jest za długa: najwyżej 100 znaków.",
+        f"❌ Phrase too long: max {MAX_PHRASE} characters.",
+        f"❌ Fraza jest za długa: najwyżej {MAX_PHRASE} znaków.",
     ),
     "no_words": (
         "❌ The phrase needs at least one letter or digit.",
@@ -84,13 +81,16 @@ class AlertsManager:
         msg += "\n🔔 Checking every 15 minutes"
         return True, msg
 
-    async def remove_alert(self, user_id: int, query: str) -> tuple[bool, str]:
+    async def remove_alert(
+        self, user_id: int, query: str, *, list_command: str = "p alerts",
+    ) -> tuple[bool, str]:
         """Remove alert. Returns (success, user-facing message)."""
         removed = await self.db.remove_alert(user_id, query)
         if removed:
             return True, f"🗑️ Stopped watching: **{query}**"
         return False, (
-            f"⚠️ Alert **{cut(query, 100)}** not found.\nUse `p alerts` to see your list."
+            f"⚠️ Alert **{cut(query, MAX_PHRASE)}** not found.\n"
+            f"Use `{list_command}` to see your list."
         )
 
     async def get_alerts(self, user_id: int) -> list[dict[str, Any]]:

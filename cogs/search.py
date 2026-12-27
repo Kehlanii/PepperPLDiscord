@@ -92,7 +92,7 @@ class SearchCog(commands.Cog):
         return self._page_answer(deals, slug, polish)
 
     def _page_answer(self, deals: list[Deal], slug: str | None, polish: bool) -> Answer:
-        shown = [deal for deal in deals if not deal.expired][: Config.DEFAULT_SEARCH_LIMIT]
+        shown = [deal for deal in deals if not deal.expired][: Config.PAGE_LIMIT]
         if shown:
             if slug is not None:
                 text = (

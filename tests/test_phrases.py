@@ -151,6 +151,6 @@ def test_only_a_suffix_of_the_word_is_kept(phrase: str, title: str, expected: bo
     assert got is expected, f"matches({phrase!r}, {title!r}) gave {got}, expected {expected}"
 
 
-def test_rejection_names_the_owner_of_the_cap() -> None:
-    got = rejection(100, None, "Procesor", owner="the digest")
+def test_rejection_names_the_holder_of_the_cap() -> None:
+    got = rejection(100, None, "Procesor", holder="the digest")
     assert got == "no price given and the digest has a cap of 100 zł", f"got {got!r}"

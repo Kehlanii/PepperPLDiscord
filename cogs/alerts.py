@@ -365,9 +365,8 @@ class AlertsCog(commands.Cog):
         self, interaction: discord.Interaction, query: str,
     ) -> None:
         _, msg = await self.alerts_manager.remove_alert(
-            interaction.user.id, query,
+            interaction.user.id, query, list_command="/pepperwatch list",
         )
-        msg = msg.replace("p alerts", "/pepperwatch list")
         await interaction.response.send_message(msg, ephemeral=True)
 
 

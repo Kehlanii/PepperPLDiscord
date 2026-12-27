@@ -1,4 +1,3 @@
-import logging
 import re
 from typing import Any
 
@@ -7,8 +6,6 @@ import discord
 from .source import PepperSource, UnknownGroup
 from .timetable import WEEKDAYS
 from .words import STARTING_WORDS, words_for
-
-logger = logging.getLogger("PepperBot.CategoryManager")
 
 _EMOJI_MAP = {
     "bilety-lotnicze": "✈️",
@@ -42,11 +39,10 @@ def get_category_emoji(slug: str) -> str:
 
 
 def format_schedule(cat: dict[str, Any]) -> str:
-    # Handles both DB rows (schedule_type) and temp dicts (type)
-    stype = cat.get("schedule_type") or cat.get("type", "")
-    time = cat.get("schedule_time") or cat.get("time", "??:??")
-    day = cat.get("schedule_day") or cat.get("day")
-    date = cat.get("schedule_date") or cat.get("date")
+    stype = cat.get("schedule_type", "")
+    time = cat.get("schedule_time", "??:??")
+    day = cat.get("schedule_day")
+    date = cat.get("schedule_date")
 
     if stype == "daily":
         return f"Daily at {time}"
