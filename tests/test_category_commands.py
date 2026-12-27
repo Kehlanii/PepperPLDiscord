@@ -291,7 +291,6 @@ def test_text_add_takes_the_channel_only_from_the_guild(sim: Sim) -> None:
     ("part", "example"),
     [
         pytest.param("min:abc", "min:100", id="min_letters"),
-        pytest.param("max:1,299", "max:500", id="max_comma"),
         pytest.param("min:-5", "min:100", id="min_negative"),
         pytest.param("max:-5", "max:500", id="max_negative"),
         pytest.param("min:nan", "min:100", id="min_nan"),
@@ -310,6 +309,99 @@ def test_text_add_refuses_unreadable_limits(sim: Sim, part: str, example: str) -
     expected = f"❌ Cannot read `{cut(part, 30)}`. Example: `{example}`"
     assert answer == expected, f"the bot answered {answer!r}"
     assert configs(sim) == [], f"a category was created: {configs(sim)}"
+
+
+@pytest.mark.parametrize(
+    ("written", "cap"),
+    [
+        pytest.param("max:1.299", 1299.0, id="dot_thousands"),
+        pytest.param("max:1,299", 1299.0, id="comma_thousands"),
+        pytest.param("max:99,99", 99.99, id="comma_decimal"),
+        pytest.param("max:99.99", 99.99, id="dot_decimal"),
+        pytest.param("max:500zł", 500.0, id="currency"),
+    ],
+)
+def test_text_add_reads_max_like_the_alert_command(sim: Sim, written: str, cap: float) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    answer = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> {written}")
+    assert "✅ Added:" in answer, f"the bot answered {answer!r}"
+    stored = sim.sql("SELECT max_price FROM category_configs")
+    assert stored == [(cap,)], f"stored {stored}, expected max_price {cap}"
+    expected = f"💰 Max: {int(cap) if cap.is_integer() else cap} zł"
+    assert expected in answer, f"the bot answered {answer!r}, expected {expected!r}"
+
+
+@pytest.mark.parametrize(
+    ("frequency", "extra", "refused"),
+    [
+        pytest.param("daily", "max:1 299", "299", id="split_amount"),
+        pytest.param("daily", "299", "299", id="day_on_daily"),
+        pytest.param("monthly", "32", "32", id="day_over_month"),
+        pytest.param("daily", "extra", "extra", id="word"),
+        pytest.param("daily", "x" * 40, "x" * 29 + "…", id="long"),
+    ],
+)
+def test_text_add_refuses_a_part_it_does_not_know(
+    sim: Sim, frequency: str, extra: str, refused: str
+) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    if frequency == "monthly":
+        answer = said(sim, ADMIN, f"p cat add:{SLUG} monthly 09:00 15 {extra} <#{CHANNEL}>")
+    else:
+        answer = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> {extra}")
+    expected = (
+        f"❌ Cannot read `{refused}`. "
+        "Example: `p cat add:slug daily 09:00 #channel min:100 max:500`"
+    )
+    assert answer == expected, f"the bot answered {answer!r}"
+    assert configs(sim) == [], f"a category was created: {configs(sim)}"
+
+
+def test_text_add_accepts_a_monthly_day_and_a_late_channel(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    answer = said(sim, ADMIN, f"p cat add:{SLUG} monthly 09:00 max:500 15 <#{CHANNEL}>")
+    assert "✅ Added:" in answer, f"the bot answered {answer!r}"
+    stored = sim.sql("SELECT schedule_type, schedule_date, max_price FROM category_configs")
+    assert stored == [("monthly", 15, 500.0)], f"stored {stored}"
+    assert "🌡️ Min" not in answer, f"the bot answered {answer!r}, expected no minimum"
+    assert "💰 Max: 500 zł" in answer, f"the bot answered {answer!r}"
+
+
+def test_text_add_answer_shows_the_limits(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(
+        group_deal(1),
+        Deal(
+            id=1400002,
+            title="Okazja numer 2",
+            published=f"{DAY} 07:00",
+            temperature=300,
+            price=99.99,
+            groups=("monitory",),
+        ),
+    )
+    answer = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> min:100 max:500")
+    assert "🌡️ Min: 100° | 💰 Max: 500 zł" in answer, f"the bot answered {answer!r}"
+    without = said(sim, ADMIN, f"p cat add:monitory daily 10:00 <#{CHANNEL}>")
+    assert "✅ Added:" in without, f"the bot answered {without!r}"
+    assert "Min:" not in without, f"the bot answered {without!r}, expected no limits"
+    assert "Max:" not in without, f"the bot answered {without!r}, expected no limits"
+
+
+def test_a_max_price_of_zero_is_no_limit(sim: Sim) -> None:
+    boot(sim)
+    deal = group_deal(1, price=99.99)
+    sim.site.add(deal)
+    added = said(sim, ADMIN, f"p cat add:{SLUG} daily 10:00 <#{CHANNEL}> max:0")
+    assert "✅ Added:" in added, f"the bot answered {added!r}"
+    assert "Max" not in added, f"the bot answered {added!r}"
+    listed = said(sim, ADMIN, "p cat list")
+    assert "No filters" in listed, f"the list was {listed!r}"
+    sim.run_until(f"{DAY} 10:10")
+    assert sim.discord.delivered(deal, channel=CHANNEL), "the digest used 0 as a price cap"
 
 
 def test_text_add_keeps_zero_and_decimal_limits(sim: Sim) -> None:

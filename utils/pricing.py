@@ -1,8 +1,24 @@
 import logging
+import math
+import re
 
 logger = logging.getLogger("PepperBot.Pricing")
 
 _FREE_KEYWORDS = ("darm", "free", "bezpłatn")
+_CURRENCY = re.compile(r"(?:zł|zl|pln)\s*$", re.IGNORECASE)
+# three digits after a separator are thousands: "1.299" is not 1 zł
+_THOUSANDS = re.compile(r"[1-9][0-9]{0,2}(?:[.,][0-9]{3})+")
+_AMOUNT = re.compile(r"(?:[0-9]+|[1-9][0-9]{0,2}(?:\s[0-9]{3})+)(?:[.,][0-9]{1,2})?")
+
+
+def parse_cap(text: str) -> float | None:
+    amount = _CURRENCY.sub("", text).strip()
+    if _THOUSANDS.fullmatch(amount):
+        amount = re.sub("[.,]", "", amount)
+    elif _AMOUNT.fullmatch(amount) is None:
+        return None
+    value = float("".join(amount.split()).replace(",", "."))
+    return value if math.isfinite(value) else None
 
 
 def price_text(value: float | None) -> str | None:
