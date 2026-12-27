@@ -281,6 +281,7 @@ def test_closing_the_simulated_bot_lets_the_fixture_clean_up(sim: Sim) -> None:
 
 SIGTERM_SCRIPT = """
 import asyncio
+import time
 
 import discord
 
@@ -305,6 +306,8 @@ async def close(self):
 
 bot_module.PepperBot.close = close
 bot_module.main()
+print("returned", flush=True)
+time.sleep(0.5)
 """
 
 
@@ -326,42 +329,74 @@ def read_until(stream: Any, needle: str, deadline: float, seen: list[str]) -> st
     pytest.fail(f"no {needle!r} within the timeout; output was {''.join(seen)!r}")
 
 
-def test_sigterm_twice_closes_the_bot_and_exits_zero(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[1]
-    env = os.environ.copy()
-    env["DISCORD_BOT_TOKEN"] = "x"  # noqa: S105
-    env["PYTHONPATH"] = str(root)
-    deadline = time.monotonic() + 20.0
-    proc = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-c", SIGTERM_SCRIPT],
-        cwd=tmp_path,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    seen: list[str] = []
-    stream = proc.stdout
-    if stream is None:
-        pytest.fail("the subprocess has no output pipe")
-    try:
-        read_until(stream, "started", deadline, seen)
-        proc.send_signal(signal.SIGTERM)
-        time.sleep(0.1)
-        proc.send_signal(signal.SIGTERM)
+class ScriptRun:
+    def __init__(self, tmp_path: Path, script: str) -> None:
+        root = Path(__file__).resolve().parents[1]
+        env = os.environ.copy()
+        env["DISCORD_BOT_TOKEN"] = "x"  # noqa: S105
+        env["PYTHONPATH"] = str(root)
+        self.deadline = time.monotonic() + 20.0
+        self.seen: list[str] = []
+        self.proc = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        if self.proc.stdout is None:
+            pytest.fail("the subprocess has no output pipe")
+        self.stream: Any = self.proc.stdout
+
+    def expect(self, needle: str) -> str:
+        return read_until(self.stream, needle, self.deadline, self.seen)
+
+    def sigterm(self) -> None:
+        self.proc.send_signal(signal.SIGTERM)
+
+    def exit_code(self) -> int:
         try:
-            proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            self.proc.wait(timeout=max(0.1, self.deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            pytest.fail(f"the process did not exit; output was {''.join(seen)!r}")
-        seen.append(stream.read().decode("utf-8", "replace"))
+            pytest.fail(f"the process did not exit; output was {''.join(self.seen)!r}")
+        self.seen.append(self.stream.read().decode("utf-8", "replace"))
+        return self.proc.returncode
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        if not self.stream.closed:
+            self.stream.close()
+
+    def output(self) -> str:
+        return "".join(self.seen)
+
+
+def test_sigterm_twice_closes_the_bot_and_exits_zero(tmp_path: Path) -> None:
+    run = ScriptRun(tmp_path, SIGTERM_SCRIPT)
+    try:
+        run.expect("started")
+        run.sigterm()
+        time.sleep(0.1)
+        run.sigterm()
+        code = run.exit_code()
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        stream.close()
-    output = "".join(seen)
+        run.close()
+    output = run.output()
     assert "closed" in output, f"the bot did not print closed; output was {output!r}"
-    assert proc.returncode == 0, (
-        f"the process exited with {proc.returncode}; output was {output!r}"
-    )
+    assert code == 0, f"the process exited with {code}; output was {output!r}"
+
+
+def test_sigterm_after_main_returns_exits_zero(tmp_path: Path) -> None:
+    run = ScriptRun(tmp_path, SIGTERM_SCRIPT)
+    try:
+        run.expect("started")
+        run.sigterm()
+        run.expect("returned")
+        run.sigterm()
+        code = run.exit_code()
+    finally:
+        run.close()
+    output = run.output()
+    assert code == 0, f"the process exited with {code}; output was {output!r}"

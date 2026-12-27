@@ -3,6 +3,7 @@ import logging
 import os
 import signal
 from contextlib import suppress
+from types import FrameType
 from typing import Any
 
 import aiohttp
@@ -58,17 +59,17 @@ class PepperBot(commands.Bot):
 
     async def start(self, token: str, *, reconnect: bool = True) -> None:
         task = asyncio.current_task()
-        stopping = False
+        loop = asyncio.get_running_loop()
 
-        def stop() -> None:
-            nonlocal stopping
-            # uv and systemd may both send the signal, a second cancel would break off close()
-            if not stopping and task is not None:
-                stopping = True
-                task.cancel()
+        def stop(_signum: int, _frame: FrameType | None) -> None:
+            # uv and systemd may both send the signal
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            with suppress(RuntimeError):
+                if task is not None:
+                    loop.call_soon_threadsafe(task.cancel)
 
-        with suppress(NotImplementedError):
-            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop)
+        with suppress(ValueError):
+            signal.signal(signal.SIGTERM, stop)
         await super().start(token, reconnect=reconnect)
 
     async def setup_hook(self) -> None:
