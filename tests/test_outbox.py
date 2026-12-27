@@ -1610,7 +1610,7 @@ def test_the_rest_of_a_partly_stale_batch_is_sent(sim: Sim, hold: bool) -> None:
     assert not delivered_messages(sim, 1400001, channel=CHANNEL), "the stale deal was sent"
 
 
-def test_offer_counts_the_deals_that_were_unknown(sim: Sim) -> None:
+def test_offer_adds_only_unknown_deals(sim: Sim) -> None:
     sim.boot(f"{DAY} 10:00")
     recipient = digest(sim, "category:1", CHANNEL)
     deals = [make_deal(sim, 1400001 + index) for index in range(3)]
