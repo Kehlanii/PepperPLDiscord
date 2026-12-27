@@ -307,6 +307,7 @@ def test_flight_run_writes_nothing_about_categories(sim: Sim) -> None:
     sim.site.add(target)
     sim.run_until(f"{DAY} 09:00")
     assert counts(sim, target) == [1]
+    assert sim.sql("SELECT * FROM category_stats") == []
     assert messages_of(sim, logging.WARNING) == []
 
 

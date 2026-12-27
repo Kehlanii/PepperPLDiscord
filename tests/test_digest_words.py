@@ -366,15 +366,15 @@ def test_crash_after_a_digest_is_not_followed_by_nothing_to_show(sim: Sim) -> No
     sim.site.add(target)
     refuse_first_day(sim)
     sim.site.fail(403, "/grupa")
-    original = sim.bot.db.update_category_last_run
+    original = sim.bot.digests.timetable.done
 
-    async def crash(category_id: int) -> None:
+    async def crash(run: Any) -> None:
         if sim.discord.sent(channel=CHANNEL):
             sim.crash()
             await asyncio.get_running_loop().create_future()
-        await original(category_id)
+        await original(run)
 
-    sim.monkeypatch.setattr(sim.bot.db, "update_category_last_run", crash)
+    sim.monkeypatch.setattr(sim.bot.digests.timetable, "done", crash)
     sim.run_until(f"{NEXT_DAY} 09:10")
     require(not sim.alive, "the planned crash did not happen")
     sim.boot(f"{NEXT_DAY} 09:12")

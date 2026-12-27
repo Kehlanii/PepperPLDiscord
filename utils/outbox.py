@@ -286,10 +286,10 @@ class Outbox:
 
     async def offer(
         self, recipient: Recipient, deals: Sequence[Deal], *, listed: Collection[int] = ()
-    ) -> int:
-        """Returns how many of the deals were unknown before; listed ones may have expired."""
+    ) -> None:
+        """Listed deals may be ones that expired before."""
         if not deals:
-            return 0
+            return
         now = time.time()
         records = [
             (recipient.key, deal.thread_id, _encode(deal), now)
@@ -311,13 +311,12 @@ class Outbox:
                     if deal.thread_id in listed
                 ],
             )
-            cur = await conn.executemany(
+            await conn.executemany(
                 "INSERT INTO deliveries (recipient, thread_id, state, deal, offered_at) "
                 "VALUES (?, ?, 'waiting', ?, ?) "
                 "ON CONFLICT(recipient, thread_id) DO NOTHING",
                 records,
             )
-        return cur.rowcount
 
     async def dismiss(self, recipient: Recipient, deals: Sequence[Deal], reason: str) -> None:
         """Remember deals that must not be sent; offer() revives them only when listed."""

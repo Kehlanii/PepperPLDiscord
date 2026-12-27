@@ -58,11 +58,19 @@ def render_links(deals: list[Any]) -> discord.Embed:
     return embed
 
 
-def offer(sim: Sim, recipient: Any, deals: list[Any], listed: tuple[int, ...] = ()) -> Any:
-    async def run(bot: Any) -> Any:
-        return await bot.outbox.offer(recipient, deals, listed=listed)
+def offer(sim: Sim, recipient: Any, deals: list[Any], listed: tuple[int, ...] = ()) -> int:
+    """Returns how many deliveries the offer added."""
 
-    return sim.call(run)
+    def rows() -> int:
+        query = "SELECT COUNT(*) FROM deliveries WHERE recipient = ?"
+        return int(sim.sql(query, recipient.key)[0][0])
+
+    async def run(bot: Any) -> None:
+        await bot.outbox.offer(recipient, deals, listed=listed)
+
+    before = rows()
+    sim.call(run)
+    return rows() - before
 
 
 def flush(
