@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+from typing import cast
+
+import discord
 import pytest
-from support.marks import failing
+from discord import app_commands
 from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule
+
+from utils.permissions import answer_command_error
 
 CHANNEL = 1001
 FLIGHT_CHANNEL = 1002
@@ -12,10 +19,6 @@ SLUG = "podzespoly-komputerowe"
 FLIGHT_SLUG = "bilety-lotnicze"
 ADMIN = 2
 MEMBER = 3
-
-F9 = "F9: any member can trigger /flynow"
-X7 = "X7: any member can delete the bot's messages with /pepperclean"
-X8 = "X8: any member can delete the bot's messages with p clean"
 
 
 def category_deal(deal_id: int = 1400001) -> Deal:
@@ -65,7 +68,7 @@ def kept_digests(sim: Sim, deal: Deal) -> int:
     ("user", "admin", "expected"),
     [
         pytest.param(ADMIN, True, 1, id="control"),
-        pytest.param(MEMBER, False, 0, marks=failing(F9), id="member"),
+        pytest.param(MEMBER, False, 0, id="member"),
     ],
 )
 def test_flynow_only_for_admin(sim: Sim, user: int, admin: bool, expected: int) -> None:
@@ -85,7 +88,7 @@ def test_flynow_only_for_admin(sim: Sim, user: int, admin: bool, expected: int) 
     ("user", "admin", "expected"),
     [
         pytest.param(ADMIN, True, 0, id="control"),
-        pytest.param(MEMBER, False, 1, marks=failing(X7), id="member"),
+        pytest.param(MEMBER, False, 1, id="member"),
     ],
 )
 def test_pepperclean_only_for_admin(sim: Sim, user: int, admin: bool, expected: int) -> None:
@@ -104,7 +107,7 @@ def test_pepperclean_only_for_admin(sim: Sim, user: int, admin: bool, expected: 
     ("user", "admin", "expected"),
     [
         pytest.param(ADMIN, True, 0, id="control"),
-        pytest.param(MEMBER, False, 1, marks=failing(X8), id="member"),
+        pytest.param(MEMBER, False, 1, id="member"),
     ],
 )
 def test_p_clean_only_for_admin(sim: Sim, user: int, admin: bool, expected: int) -> None:
@@ -154,4 +157,97 @@ def test_category_trigger_only_for_admin(sim: Sim, user: int, admin: bool, expec
     got = sim.discord.delivered(deal, channel=CHANNEL)
     assert len(got) == expected, (
         f"user {user} produced {len(got)} category digests in channel {CHANNEL}, expected {expected}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "command", "answer"),
+    [
+        pytest.param("slash", "flynow", "❌ Tylko dla administratora.", id="flynow"),
+        pytest.param("slash", "pepperclean", "❌ Tylko dla administratora.", id="pepperclean"),
+        pytest.param("text", "clean 20", "❌ Admin only.", id="p_clean"),
+    ],
+)
+def test_member_is_refused_with_an_answer(
+    sim: Sim, kind: str, command: str, answer: str
+) -> None:
+    boot_sim(sim)
+    mark = len(sim.logs)
+    messages = len(sim.discord.messages)
+    if kind == "slash":
+        sim.slash(MEMBER, command, admin=False, channel=CHANNEL)
+    else:
+        sim.say(MEMBER, f"p {command}", admin=False, channel=CHANNEL)
+    answers = [message.text for message in sim.discord.messages[messages:]]
+    assert any(answer in text for text in answers), f"the member got {answers}"
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR, since=mark)]
+    assert not errors, f"the bot logged errors: {errors}"
+
+
+def test_admin_p_clean_still_deletes(sim: Sim) -> None:
+    boot_sim(sim)
+    deal = scheduled_digest(sim)
+    sim.say(ADMIN, "p clean 20", admin=True, channel=CHANNEL)
+    kept = kept_digests(sim, deal)
+    assert kept == 0, f"p clean left {kept} digest messages in channel {CHANNEL}"
+
+
+def test_p_cleaner_robot_is_only_a_search(sim: Sim) -> None:
+    boot_sim(sim)
+    deal = scheduled_digest(sim)
+    before = {message.id for message in sim.discord.messages if message.deleted}
+    sim.say(ADMIN, "p cleaner robot", admin=True, channel=CHANNEL)
+    assert kept_digests(sim, deal) == 1, "p cleaner robot deleted the digest"
+    deleted = [
+        message.text
+        for message in sim.discord.messages
+        if message.deleted and message.id not in before
+    ]
+    assert not deleted, f"p cleaner robot deleted messages: {deleted}"
+
+
+class _FakeCommand:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeResponse:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, bool]] = []
+
+    def is_done(self) -> bool:
+        return False
+
+    async def send_message(self, content: str, *, ephemeral: bool = False) -> None:
+        self.sent.append((content, ephemeral))
+
+
+class _FakeFollowup:
+    async def send(self, content: str, *, ephemeral: bool = False) -> None:
+        raise AssertionError("followup was used before the response")
+
+
+class _FakeInteraction:
+    def __init__(self, command: str) -> None:
+        self.command = _FakeCommand(command)
+        self.response = _FakeResponse()
+        self.followup = _FakeFollowup()
+
+
+def test_unexpected_command_error_is_logged_and_reported(sim: Sim) -> None:
+    interaction = _FakeInteraction("flynow")
+    mark = len(sim.logs)
+    logger = logging.getLogger("PepperBot.PermissionsTest")
+    error = app_commands.AppCommandError("boom")
+    asyncio.run(
+        answer_command_error(cast(discord.Interaction, interaction), error, logger)
+    )
+    records = sim.logged(logging.ERROR, since=mark)
+    assert len(records) == 1, f"logged records were {[r.getMessage() for r in records]}"
+    assert "flynow" in records[0].getMessage(), (
+        f"the error does not name the command: {records[0].getMessage()}"
+    )
+    assert records[0].exc_info is not None, "the error was logged without a traceback"
+    assert interaction.response.sent == [("⚠️ Nieoczekiwany błąd.", True)], (
+        f"the person got {interaction.response.sent}"
     )

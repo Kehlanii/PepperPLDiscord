@@ -8,6 +8,7 @@ from discord.ext import commands
 from utils.config import Config
 from utils.digest_content import flight_embed
 from utils.embeds import safe_delete
+from utils.permissions import answer_command_error, is_admin
 
 if TYPE_CHECKING:
     from bot import PepperBot
@@ -55,8 +56,7 @@ class FlightsCog(commands.Cog):
         return True, "✅ Wysłano raport lotniczy."
 
     async def handle_fly(self, message: discord.Message) -> None:
-        author = message.author
-        if not isinstance(author, discord.Member) or not author.guild_permissions.administrator:
+        if not is_admin(message.author):
             await message.reply("❌ Admin only.", delete_after=10)
             return
         await message.reply("⚡ Triggering flight deals...", delete_after=5)
@@ -71,6 +71,8 @@ class FlightsCog(commands.Cog):
         name="flynow",
         description="[Admin] Ręczne wywołanie raportu lotniczego",
     )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
     async def fly_now(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         channel = interaction.channel
@@ -78,6 +80,12 @@ class FlightsCog(commands.Cog):
             channel if isinstance(channel, discord.abc.Messageable) else None
         )
         await interaction.followup.send(text, ephemeral=True)
+
+    @fly_now.error
+    async def fly_now_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError,
+    ) -> None:
+        await answer_command_error(interaction, error, logger)
 
 
 async def setup(bot: "PepperBot") -> None:

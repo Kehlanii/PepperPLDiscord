@@ -5,6 +5,7 @@ from discord.ext import commands
 
 from utils.config import Config
 from utils.embeds import safe_delete
+from utils.permissions import is_admin
 
 logger = logging.getLogger("PepperBot.TextCommands")
 
@@ -26,7 +27,7 @@ class TextCommandsCog(commands.Cog):
 
         try:
             # Clean (admin util)
-            if content.startswith("clean"):
+            if content.split(maxsplit=1)[0] == "clean":
                 await self._handle_clean(message, content)
                 return
 
@@ -106,6 +107,9 @@ class TextCommandsCog(commands.Cog):
         self, message: discord.Message, content: str,
     ) -> None:
         if not message.guild:
+            return
+        if not is_admin(message.author):
+            await message.reply("❌ Admin only.", delete_after=10)
             return
         if not message.channel.permissions_for(message.guild.me).manage_messages:
             await message.reply(

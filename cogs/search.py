@@ -7,6 +7,7 @@ from discord.ext import commands
 from utils.config import Config
 from utils.deal_filter import DealFilter
 from utils.embeds import safe_delete
+from utils.permissions import answer_command_error
 from utils.views import DealPaginator
 
 logger = logging.getLogger("PepperBot.Search")
@@ -149,6 +150,7 @@ class SearchCog(commands.Cog):
     )
     @app_commands.describe(limit="Ile wiadomości sprawdzić? (domyślnie 20)")
     @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
     async def clean_pepper(
         self, interaction: discord.Interaction, limit: int = 20,
     ) -> None:
@@ -167,6 +169,12 @@ class SearchCog(commands.Cog):
             )
         except Exception as e:
             await interaction.followup.send(f"⚠️ Błąd: {e}", ephemeral=True)
+
+    @clean_pepper.error
+    async def clean_pepper_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError,
+    ) -> None:
+        await answer_command_error(interaction, error, logger)
 
 
 async def setup(bot: commands.Bot) -> None:
