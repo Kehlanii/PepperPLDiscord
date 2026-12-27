@@ -231,35 +231,6 @@ def test_digest_paused_between_offer_and_send(sim: Sim) -> None:
     assert next_run(sim) == NINE, f"the run moved to {next_run(sim)}"
 
 
-def test_broken_statistics_do_not_stop_a_delivery(sim: Sim) -> None:
-    target = start(sim)
-    lamp = deal(2, slug=OTHER)
-    sim.site.add(lamp)
-    add_schedule(sim, f"{OTHER} daily 09:00 <#{CHANNEL}>")
-    sim.kill()
-    offline_sql(
-        sim,
-        "CREATE TRIGGER no_stats BEFORE INSERT ON category_stats "
-        "BEGIN SELECT RAISE(ABORT, 'no statistics'); END",
-    )
-    sim.boot(f"{DAY} 08:50")
-    sim.run_until(f"{DAY} 09:02")
-    for item in (target, lamp):
-        got = sim.discord.delivered(item, channel=CHANNEL)
-        assert len(got) == 1, f"deal {item.id} delivered {len(got)} times, expected 1"
-    late = deal(3, published=f"{NEXT_DAY} 07:00")
-    sim.site.add(late)
-    sim.discord.crash_on_send(accepted=False)
-    sim.run_until(f"{NEXT_DAY} 09:05")
-    require(not sim.alive, "the planned crash did not happen")
-    sim.boot(f"{NEXT_DAY} 10:00")
-    got = sim.discord.delivered(late, channel=CHANNEL)
-    assert len(got) == 1, f"the leftover was delivered {len(got)} times after the boot"
-    errors = [record.getMessage() for record in sim.logged(logging.ERROR)]
-    assert not errors, f"errors were {errors}"
-    assert warnings(sim, "no statistics"), "the failed statistics were not logged"
-
-
 @pytest.mark.parametrize("accepted", [True, False])
 def test_crash_during_the_send_leaves_one_digest(sim: Sim, accepted: bool) -> None:
     target = start(sim)
@@ -535,13 +506,11 @@ def test_failed_command_sync_does_not_stop_the_bot(
     assert digest_times(sim)[0] in (NINE, f"{DAY} 09:01"), f"it left at {digest_times(sim)}"
 
 
-def test_done_run_is_counted_and_dated(sim: Sim) -> None:
+def test_done_run_is_dated(sim: Sim) -> None:
     start(sim)
     sim.site.add(deal(2))
     sim.run_until(f"{DAY} 09:05")
     require(len(digest_times(sim)) == 1, f"digests left at {digest_times(sim)}")
-    found = sim.sql("SELECT deals_found FROM category_stats WHERE category_id = 1")
-    assert found == [(2,)], f"deals found were {found}"
     [(last_run,)] = sim.sql("SELECT last_run FROM category_configs WHERE id = 1")
     assert (last_run or "").startswith(f"{DAY} 08:0"), f"last_run in UTC is {last_run}"
 

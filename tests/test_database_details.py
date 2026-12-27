@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 from typing import Any
 
@@ -64,8 +65,8 @@ def digests(sim: Sim) -> list[Any]:
         pytest.param(13, id="thirteen"),
     ],
 )
-def test_stats_count_only_shown_deals(sim: Sim, extra: int) -> None:
-    """C15: the recorded number of sent deals matches the digest."""
+def test_logged_sent_deals_match_the_digest(sim: Sim, extra: int) -> None:
+    """C15: the number of sent deals in the log matches the digest."""
     old = boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     deals = [
@@ -79,10 +80,11 @@ def test_stats_count_only_shown_deals(sim: Sim, extra: int) -> None:
     shown = [
         deal.id for deal in [old, *deals] if any(message.shows(deal.id) for message in messages)
     ]
-    rows = sim.sql("SELECT SUM(deals_sent) FROM category_stats")
-    recorded = rows[0][0]
+    done = [r.getMessage() for r in sim.logged(logging.INFO) if "done," in r.getMessage()]
+    require(len(done) == 1, f"logged {done}")
+    recorded = int(done[0].split(" done, ", 1)[1].split(" ", 1)[0])
     assert recorded == len(shown), (
-        f"statistics reported {recorded} sent deals, digest showed {len(shown)}"
+        f"the log reported {recorded} sent deals, digest showed {len(shown)}"
     )
 
 
@@ -91,11 +93,20 @@ def drop_temperature(thread: dict[str, Any]) -> dict[str, Any]:
     return thread
 
 
-def test_unreadable_page_counts_as_a_scrape_error(sim: Sim) -> None:
+def test_unreadable_page_is_logged_as_a_scrape_error(sim: Sim) -> None:
     boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     sim.site.thread_filters.append(drop_temperature)
     sim.run_until("2027-01-12 09:10")
-    rows = sim.sql("SELECT COALESCE(SUM(scrape_errors), 0) FROM category_stats")
-    value = rows[0][0]
-    assert value >= 1, f"scrape_errors summed to {value}, expected at least 1"
+    errors = [r.getMessage() for r in sim.logged(logging.ERROR)]
+    logged = [text for text in errors if text.startswith(f"Scrape failed for {SLUG}")]
+    assert logged, f"no scrape error was logged, errors were {errors}"
+
+
+def test_scheduled_digest_leaves_statistics_empty(sim: Sim) -> None:
+    boot_sim(sim)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.site.add(make_deal(published="2027-01-12 08:20"))
+    visit(sim, "2027-01-12")
+    require(digests(sim), "no digest was sent")
+    assert sim.sql("SELECT * FROM category_stats") == []

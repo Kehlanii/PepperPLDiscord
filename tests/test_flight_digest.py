@@ -307,7 +307,6 @@ def test_flight_run_writes_nothing_about_categories(sim: Sim) -> None:
     sim.site.add(target)
     sim.run_until(f"{DAY} 09:00")
     assert counts(sim, target) == [1]
-    assert sim.sql("SELECT * FROM category_stats") == []
     assert messages_of(sim, logging.WARNING) == []
 
 
@@ -318,7 +317,6 @@ def test_category_digest_of_the_same_group_is_another_digest(sim: Sim) -> None:
     add_schedule(sim, f"{FLIGHTS} daily 09:00 <#{CHANNEL}>")
     sim.run_until(f"{DAY} 08:50")
     assert counts(sim, page, feed) == [1, 1]
-    assert sim.sql("SELECT * FROM category_stats") == []
     assert sim.sql("SELECT last_run FROM category_configs") == [(None,)]
     sim.run_until(f"{DAY} 09:20")
     sim.skip_to(f"{NEXT_DAY} 07:50")

@@ -366,13 +366,15 @@ def test_crash_after_a_digest_is_not_followed_by_nothing_to_show(sim: Sim) -> No
     sim.site.add(target)
     refuse_first_day(sim)
     sim.site.fail(403, "/grupa")
+    original = sim.bot.db.update_category_last_run
 
-    async def crash(category_id: int, found: int, sent: int, errors: int = 0) -> None:
-        if sent:
+    async def crash(category_id: int) -> None:
+        if sim.discord.sent(channel=CHANNEL):
             sim.crash()
             await asyncio.get_running_loop().create_future()
+        await original(category_id)
 
-    sim.monkeypatch.setattr(sim.bot.db, "update_category_stats", crash)
+    sim.monkeypatch.setattr(sim.bot.db, "update_category_last_run", crash)
     sim.run_until(f"{NEXT_DAY} 09:10")
     require(not sim.alive, "the planned crash did not happen")
     sim.boot(f"{NEXT_DAY} 09:12")
@@ -938,7 +940,7 @@ def test_unknown_slug_is_refused_with_words_too(sim: Sim, slug: str, answer: str
 
 
 def snapshot(sim: Sim) -> list[list[tuple[Any, ...]]]:
-    tables = ("deliveries", "digest_runs", "category_stats", "category_configs")
+    tables = ("deliveries", "digest_runs", "category_configs")
     return [sim.sql(f"SELECT * FROM {table}") for table in tables]  # noqa: S608
 
 
