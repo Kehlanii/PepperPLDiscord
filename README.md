@@ -42,10 +42,10 @@ FLIGHT_SCHEDULE_HOUR=8
 | `/pepper <query>` | Search the deals the bot has kept from the feed in the last 14 days: no request to Pepper, newest first, at most 20, temperature unknown |
 | `/pepperhot` | Top deals from Pepper's front page |
 | `/pepper_group <slug>` | Top deals from a group page (e.g. `elektronika`, `gry`) |
-| `/pepperclean [limit]` | Delete the bot's last N messages (default 20, admin only) |
+| `/pepperclean [limit]` | Delete the bot's messages among the last N of the channel (default 20, admin only) |
 | `/flynow` | Send a preview of the flight digest to the current channel (admin only) |
 
-`/pepperhot`, `p hot`, `/pepper_group` and `p group:` read Pepper's pages. While Pepper refuses them, the answer says since when.
+`/pepperhot`, `p hot`, `/pepper_group` and `p group:` read Pepper's pages. For these commands a page is read at most once in 5 minutes. While Pepper refuses them, the answer says since when.
 
 #### PepperWatch (alert system)
 
@@ -60,7 +60,7 @@ FLIGHT_SCHEDULE_HOUR=8
 | Command | What it does |
 |---------|-------------|
 | `/category add <slug> <freq> <time> <channel> [day] [date] [min_temp] [max_price] [words]` | Add a scheduled digest (admin only) |
-| `/category list` | Show all active categories |
+| `/category list` | Show all categories |
 | `/category words <slug> <words>` | Change the words used for the feed (admin only) |
 | `/category remove <slug>` | Remove a category (admin only) |
 | `/category trigger <slug>` | Send a preview of the digest to its channel; the scheduled one still comes (admin only) |
@@ -83,7 +83,7 @@ All text commands use the `p ` prefix (with a space).
 | `p unwatch:<query>` | Stop watching a phrase |
 | `p alerts` or `p list` | Show your alerts |
 | `p fly` | Send a preview of the flight digest to the flight channel (admin only) |
-| `p clean [N]` | Delete the bot's last N messages (default 20, admin only) |
+| `p clean [N]` | Delete the bot's messages among the last N of the channel (default 20, admin only) |
 | `p cat list` | List categories (admin only) |
 | `p cat add:<slug> <freq> <time> <#channel> [day] [date] [min:N] [max:N] [words:a, b]` | Add a digest (admin only) |
 | `p cat words:<slug> a, b, -c` | Change the words used for the feed (admin only) |
@@ -264,10 +264,10 @@ FLIGHT_SCHEDULE_HOUR=8
 | `/pepper <zapytanie>` | Szuka okazji zachowanych przez bota z kanału RSS z ostatnich 14 dni: bez zapytania do Peppera, najnowsze najpierw, najwyżej 20, temperatura nieznana |
 | `/pepperhot` | Najgorętsze okazje ze strony głównej Peppera |
 | `/pepper_group <slug>` | Okazje ze strony grupy (np. `elektronika`, `gry`) |
-| `/pepperclean [limit]` | Usuń ostatnie wiadomości bota (domyślnie 20, tylko admin) |
+| `/pepperclean [limit]` | Usuń wiadomości bota spośród ostatnich N na kanale (domyślnie 20, tylko admin) |
 | `/flynow` | Wyślij podgląd podsumowania lotów na bieżący kanał (tylko admin) |
 
-`/pepperhot`, `p hot`, `/pepper_group` i `p group:` czytają strony Peppera. Gdy Pepper odmawia, odpowiedź podaje od kiedy.
+`/pepperhot`, `p hot`, `/pepper_group` i `p group:` czytają strony Peppera. Dla tych komend strona jest czytana najwyżej raz na 5 minut. Gdy Pepper odmawia, odpowiedź podaje od kiedy.
 
 #### PepperWatch (system alertów)
 
@@ -282,7 +282,7 @@ FLIGHT_SCHEDULE_HOUR=8
 | Komenda | Opis |
 |---------|------|
 | `/category add <slug> <częstotliwość> <czas> <kanał> [dzień] [data] [min_temp] [max_price] [words]` | Dodaj zaplanowane podsumowanie (tylko admin) |
-| `/category list` | Pokaż aktywne kategorie |
+| `/category list` | Pokaż wszystkie kategorie |
 | `/category words <slug> <słowa>` | Zmień słowa używane dla kanału RSS (tylko admin) |
 | `/category remove <slug>` | Usuń kategorię (tylko admin) |
 | `/category trigger <slug>` | Wyślij podgląd podsumowania na jego kanał; zaplanowane i tak przyjdzie (tylko admin) |
@@ -305,7 +305,7 @@ Wszystkie komendy tekstowe używają prefixu `p ` (ze spacją).
 | `p unwatch:<fraza>` | Przestań obserwować frazę |
 | `p alerts` lub `p list` | Pokaż alerty |
 | `p fly` | Wyślij podgląd podsumowania lotów na kanał lotów (tylko admin) |
-| `p clean [N]` | Usuń ostatnie wiadomości bota (domyślnie 20, tylko admin) |
+| `p clean [N]` | Usuń wiadomości bota spośród ostatnich N na kanale (domyślnie 20, tylko admin) |
 | `p cat list` | Lista kategorii (tylko admin) |
 | `p cat add:<slug> <freq> <czas> <#kanał> [dzień] [data] [min:N] [max:N] [words:a, b]` | Dodaj podsumowanie (tylko admin) |
 | `p cat words:<slug> a, b, -c` | Zmień słowa używane dla kanału RSS (tylko admin) |

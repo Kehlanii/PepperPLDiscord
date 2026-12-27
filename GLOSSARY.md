@@ -71,7 +71,7 @@ The person of an **Alert** or the **Digest** a **Deal** is meant for.
 _Avoid_: User, channel, target
 
 **Delivery**:
-One **Deal** for one **Recipient**. It happens at most once, whatever the number of matching **Phrases**.
+One **Deal** for one **Recipient**. There is one, whatever the number of matching **Phrases**.
 _Avoid_: Notification, sent deal
 
 **Uncertain delivery**:
@@ -79,7 +79,7 @@ A **Delivery** that was being sent when the bot stopped, so nobody knows whether
 _Avoid_: Failed delivery
 
 **Expired delivery**:
-A **Delivery** given up because its **Deal** grew too old before it could be sent.
+A **Delivery** given up before it was sent: its **Deal** grew too old, ended on Pepper or can no longer be read.
 _Avoid_: Dropped, skipped
 
 ### The owner

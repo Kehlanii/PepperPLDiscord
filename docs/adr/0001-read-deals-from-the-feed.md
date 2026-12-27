@@ -1,6 +1,6 @@
 # Read deals from the feed, with group pages as an optional extra
 
-Since 15 December 2026 Pepper answers the production host with 403 on every HTML page, and its robots.txt disallows `/search`, which alerts depended on. The RSS feed is allowed and answered that host, so every deal is discovered there; a group page is read only when a digest is due and Pepper allows it, to add temperature and deals the words miss.
+Since 15 December 2026 Pepper answers the production host with 403 on every HTML page, and its robots.txt disallows `/search`, which alerts depended on. The RSS feed is allowed and answered that host, so every deal is discovered there; a group page is read only when a digest is due or a command asks for it, and Pepper allows it, to add temperature and deals the words miss.
 
 ## Considered Options
 

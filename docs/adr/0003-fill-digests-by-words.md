@@ -1,6 +1,6 @@
 # Fill digests by words, because the feed has no groups
 
-The feed names one broad category per deal, such as "Elektronika", and nothing that maps to a group such as computer components. Each digest therefore has its own words, optionally limited to a feed category, and always uses them; the group page adds to the result when it can be read.
+The feed names one broad category per deal, such as "Elektronika", and nothing that maps to a group such as computer components. A digest therefore picks deals from the feed by words of its own; the group page adds to the result when it can be read. Two groups have starting words, one of them limited to a feed category; a digest without words has only the group page.
 
 ## Considered Options
 

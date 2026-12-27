@@ -16,7 +16,6 @@ dev = [
     "ruff>=0.5.0",
     "mypy>=1.10.0",
     "pytest>=8.0.0",
-    "pytest-asyncio>=0.23.0",
 ]
 
 # Not named "dev": uv installs that group by default, also on the production host
