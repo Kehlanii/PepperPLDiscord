@@ -495,6 +495,21 @@ def test_repeated_unreadable_group_commands_tell_the_owner_nothing(sim: Sim) -> 
     )
 
 
+def test_adding_a_digest_for_an_unreadable_group_tells_the_owner_nothing(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.site.add(
+        Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 09:00", groups=(MONITORS,))
+    )
+    sim.site.thread_filters.append(drop_temperature)
+    for _ in range(3):
+        sim.say(2, f"p cat add:{MONITORS} daily 23:00 <#{CHANNEL}>", admin=True)
+    asked = [r for r in sim.site.requests if r.path_qs == f"/grupa/{MONITORS}"]
+    assert len(asked) == 1, f"three tries to add one group made {len(asked)} requests"
+    sim.run_for(minutes=2)
+    assert not notices(sim), f"owner notices: {notice_titles(sim)}"
+    assert sim.sql("SELECT slug FROM category_configs") == [], "a digest was added unchecked"
+
+
 def test_two_unreadable_groups_by_command_tell_the_owner_once(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.site.add(

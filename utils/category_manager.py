@@ -69,7 +69,7 @@ async def validate_slug(source: PepperSource, slug: str) -> str | None:
     if not _SLUG_RE.match(slug) or len(slug) > 50:
         return "Invalid slug. Lowercase letters, numbers, hyphens only (max 50)."
     try:
-        deals = await source.group(slug, for_digest=True)
+        deals = await source.group(slug, ask_blocked=True)
     except UnknownGroup:
         deals = []
     if deals:

@@ -82,7 +82,7 @@ All text commands use the `p ` prefix (with a space).
 | `p watch:<query> < 500` | Watch with a price limit |
 | `p unwatch:<query>` | Stop watching a phrase |
 | `p alerts` or `p list` | Show your alerts |
-| `p fly` | Send a preview of the flight digest to the flight channel (admin only) |
+| `p fly` | Send a preview of the flight digest to the flight channel (admin only, from that channel's server) |
 | `p clean [N]` | Delete the bot's messages among the last N of the channel (default 20, admin only) |
 | `p cat list` | List categories (admin only) |
 | `p cat add:<slug> <freq> <time> <#channel> [day] [date] [min:N] [max:N] [words:a, b]` | Add a digest (admin only) |
@@ -131,7 +131,7 @@ Digests run in Polish time (Europe/Warsaw), summer and winter. They can be daily
 
 The flight digest is one of them: daily, at `FLIGHT_SCHEDULE_HOUR` in `FLIGHT_CHANNEL_ID` from `.env`.
 
-A digest with words reads the group page and the feed. A digest without words reads only the group page. A temperature limit refuses deals from the feed, because the feed gives no temperature. A price limit works like an alert's. Words filter the feed; deals from the group page are taken as they are.
+A digest with words reads the group page and the feed. A digest without words reads only the group page. A temperature limit refuses deals from the feed, because the feed gives no temperature. A price limit works like an alert's, but 0 means no limit. Words filter the feed; deals from the group page are taken as they are.
 
 Words are given as `words:a, b, -c`. Every entry is matched like a phrase (every word begins a title word, case and Polish letters do not matter, at most 100 characters). An entry with `-` excludes deals whose title matches it. There must be at least one entry to look for. The whole list has at most 1000 characters. `podzespoly-komputerowe` and `bilety-lotnicze` have starting lists; `p cat words:<slug> ...` and `/category words` change the words.
 
@@ -142,7 +142,7 @@ Words are given as `words:a, b, -c`. Every entry is matched like a phrase (every
 
 When Pepper refuses requests, the bot asks again rarely: the feed after 1 hour, then every 6 hours; group pages after 1 and 6 hours, then once a day. It does not get around the block.
 
-The owner of the Discord application gets one private message when a refusal starts and one when it is over. Start titles: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` or `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; the state can also be `unreadable` or `down`. End titles: `✅ Pepper: feed works again` or `✅ Pepper: group pages work again`. The bot writes after it is sure it is not a short glitch: two refused or unreadable answers in a row, or three hours without an answer.
+The owner of the Discord application gets one private message when a refusal starts and one when it is over. Start titles: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` or `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; the state can also be `unreadable` or `down`. End titles: `✅ Pepper: feed works again` or `✅ Pepper: group pages work again`. The bot writes after it is sure it is not a short glitch: two refused or unreadable answers in a row (the same unreadable group page asked for again by a command counts once), or three hours without an answer.
 
 Digests with words go on from the feed; their embed says `⚠️ Group pages blocked since YYYY-MM-DD HH:MM: new deals come from the news feed, without temperature.` A digest without words has nothing to show and says so.
 
@@ -304,7 +304,7 @@ Wszystkie komendy tekstowe używają prefixu `p ` (ze spacją).
 | `p watch:<fraza> < 500` | Obserwuj z limitem ceny |
 | `p unwatch:<fraza>` | Przestań obserwować frazę |
 | `p alerts` lub `p list` | Pokaż alerty |
-| `p fly` | Wyślij podgląd podsumowania lotów na kanał lotów (tylko admin) |
+| `p fly` | Wyślij podgląd podsumowania lotów na kanał lotów (tylko admin, z serwera tego kanału) |
 | `p clean [N]` | Usuń wiadomości bota spośród ostatnich N na kanale (domyślnie 20, tylko admin) |
 | `p cat list` | Lista kategorii (tylko admin) |
 | `p cat add:<slug> <freq> <czas> <#kanał> [dzień] [data] [min:N] [max:N] [words:a, b]` | Dodaj podsumowanie (tylko admin) |
@@ -353,7 +353,7 @@ Podsumowania działają w czasie polskim (Europe/Warsaw), zimą i latem. Mogą b
 
 Podsumowanie lotów jest jednym z nich: codziennie, o `FLIGHT_SCHEDULE_HOUR` na `FLIGHT_CHANNEL_ID` z `.env`.
 
-Podsumowanie ze słowami czyta stronę grupy i kanał RSS. Podsumowanie bez słów czyta tylko stronę grupy. Limit temperatury odrzuca okazje z kanału RSS, bo kanał nie podaje temperatury. Limit ceny działa jak w alercie. Słowa filtrują kanał RSS; okazje ze strony grupy są brane bez zmian.
+Podsumowanie ze słowami czyta stronę grupy i kanał RSS. Podsumowanie bez słów czyta tylko stronę grupy. Limit temperatury odrzuca okazje z kanału RSS, bo kanał nie podaje temperatury. Limit ceny działa jak w alercie, ale 0 oznacza brak limitu. Słowa filtrują kanał RSS; okazje ze strony grupy są brane bez zmian.
 
 Słowa podaje się jako `words:a, b, -c`. Każdy wpis pasuje jak fraza (każde słowo zaczyna słowo tytułu, wielkość liter i polskie znaki nie mają znaczenia, najwyżej 100 znaków). Wpis z `-` wyklucza okazje, których tytuł do niego pasuje. Musi być co najmniej jeden wpis do szukania. Cała lista ma najwyżej 1000 znaków. `podzespoly-komputerowe` i `bilety-lotnicze` mają listy początkowe; `p cat words:<slug> ...` i `/category words` zmieniają słowa.
 
@@ -364,7 +364,7 @@ Słowa podaje się jako `words:a, b, -c`. Każdy wpis pasuje jak fraza (każde s
 
 Gdy Pepper odrzuca zapytania, bot pyta ponownie rzadko: kanał RSS po 1 godzinie, potem co 6 godzin; strony grup po 1 i 6 godzinach, potem raz na dobę. Nie próbuje obejść blokady.
 
-Właściciel aplikacji Discord dostaje jedną wiadomość prywatną, gdy odmowa się zaczyna, i jedną, gdy się kończy. Tytuły początkowe: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` lub `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; stan może być też `unreadable` lub `down`. Tytuły końcowe: `✅ Pepper: feed works again` lub `✅ Pepper: group pages work again`. Bot pisze, gdy ma pewność, że to nie krótka awaria: dwie odmowy lub nieczytelne odpowiedzi z rzędu albo trzy godziny bez odpowiedzi.
+Właściciel aplikacji Discord dostaje jedną wiadomość prywatną, gdy odmowa się zaczyna, i jedną, gdy się kończy. Tytuły początkowe: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` lub `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; stan może być też `unreadable` lub `down`. Tytuły końcowe: `✅ Pepper: feed works again` lub `✅ Pepper: group pages work again`. Bot pisze, gdy ma pewność, że to nie krótka awaria: dwie odmowy lub nieczytelne odpowiedzi z rzędu (ta sama nieczytelna strona grupy, o którą znów pyta komenda, liczy się raz) albo trzy godziny bez odpowiedzi.
 
 Podsumowania ze słowami idą dalej z kanału RSS; ich embed mówi `⚠️ Group pages blocked since YYYY-MM-DD HH:MM: new deals come from the news feed, without temperature.` Podsumowanie bez słów nie ma nic do pokazania i mówi o tym.
 

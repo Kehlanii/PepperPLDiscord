@@ -270,7 +270,9 @@ class PepperSource:
         finally:
             self.first_poll.set()
 
-    async def group(self, slug: str, *, for_digest: bool = False) -> list[Deal]:
+    async def group(
+        self, slug: str, *, for_digest: bool = False, ask_blocked: bool = False
+    ) -> list[Deal]:
         if _GROUP_SLUG.fullmatch(slug) is None:
             raise UnknownGroup(slug)
         parsed = await self._ask(
@@ -278,12 +280,15 @@ class PepperSource:
             Config.GROUP_URL_TEMPLATE.format(slug),
             parse_page,
             for_command=not for_digest,
+            ask_blocked=for_digest or ask_blocked,
             group_page=True,
         )
         return list(parsed.deals)
 
     async def front_page(self) -> list[Deal]:
-        parsed = await self._ask(_PAGES, Config.BASE_URL, parse_page, for_command=True)
+        parsed = await self._ask(
+            _PAGES, Config.BASE_URL, parse_page, for_command=True, ask_blocked=False
+        )
         return list(parsed.deals)
 
     async def kept_deals(
@@ -331,6 +336,7 @@ class PepperSource:
         store: _Store | None = None,
         *,
         for_command: bool = False,
+        ask_blocked: bool = True,
         group_page: bool = False,
     ) -> Parsed:
         kept = self._kept_page(url) if for_command else None
@@ -338,14 +344,14 @@ class PepperSource:
             return kept
         # before the lock too: a command must not queue behind a waiting digest
         await self._wait_or_refuse(
-            source, await self._read_row(source.key), ask_blocked=not for_command
+            source, await self._read_row(source.key), ask_blocked=ask_blocked
         )
         async with self._locks[source.key]:
             kept = self._kept_page(url) if for_command else None
             if kept is not None:
                 return kept
             old = await self._read_row(source.key)
-            await self._wait_or_refuse(source, old, ask_blocked=not for_command)
+            await self._wait_or_refuse(source, old, ask_blocked=ask_blocked)
             try:
                 answer = await self._fetch(url, parse, group_page=group_page)
             except UnknownGroup as exc:
@@ -400,7 +406,7 @@ class PepperSource:
         self._pages[url] = (now, kept)
 
     async def _wait_or_refuse(
-        self, source: _Source, row: _Row | None, *, ask_blocked: bool = True
+        self, source: _Source, row: _Row | None, *, ask_blocked: bool
     ) -> None:
         if row is None or row.state != "blocked" or row.next_attempt is None:
             return
