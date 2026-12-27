@@ -140,7 +140,7 @@ Words are given as `words:a, b, -c`. Every entry is matched like a phrase (every
 
 ## When Pepper refuses the bot
 
-When Pepper refuses requests, the bot asks again rarely: the feed after 1 hour, then every 6 hours; group pages after 1 and 6 hours, then once a day. It does not get around the block.
+When Pepper refuses requests, the bot asks again rarely: the feed once an hour; group pages after 1 and 6 hours, then once a day. It does not get around the block.
 
 The owner of the Discord application gets one private message when a refusal starts and one when it is over. Start titles: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` or `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; the state can also be `unreadable` or `down`. End titles: `✅ Pepper: feed works again` or `✅ Pepper: group pages work again`. The bot writes after it is sure it is not a short glitch: two refused or unreadable answers in a row (the same unreadable group page asked for again by a command counts once), or three hours without an answer.
 
@@ -362,7 +362,7 @@ Słowa podaje się jako `words:a, b, -c`. Każdy wpis pasuje jak fraza (każde s
 
 ## Gdy Pepper odmawia botowi
 
-Gdy Pepper odrzuca zapytania, bot pyta ponownie rzadko: kanał RSS po 1 godzinie, potem co 6 godzin; strony grup po 1 i 6 godzinach, potem raz na dobę. Nie próbuje obejść blokady.
+Gdy Pepper odrzuca zapytania, bot pyta ponownie rzadko: kanał RSS co godzinę; strony grup po 1 i 6 godzinach, potem raz na dobę. Nie próbuje obejść blokady.
 
 Właściciel aplikacji Discord dostaje jedną wiadomość prywatną, gdy odmowa się zaczyna, i jedną, gdy się kończy. Tytuły początkowe: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` lub `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; stan może być też `unreadable` lub `down`. Tytuły końcowe: `✅ Pepper: feed works again` lub `✅ Pepper: group pages work again`. Bot pisze, gdy ma pewność, że to nie krótka awaria: dwie odmowy lub nieczytelne odpowiedzi z rzędu (ta sama nieczytelna strona grupy, o którą znów pyta komenda, liczy się raz) albo trzy godziny bez odpowiedzi.
 

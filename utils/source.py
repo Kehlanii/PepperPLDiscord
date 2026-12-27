@@ -116,7 +116,7 @@ class _Source:
     pacing: tuple[float, ...]
 
 
-_FEED = _Source(key="feed", name="feed", pacing=(3600.0, 6 * 3600.0))
+_FEED = _Source(key="feed", name="feed", pacing=(3600.0,))
 _PAGES = _Source(
     key="pages", name="group pages", pacing=(3600.0, 6 * 3600.0, 24 * 3600.0)
 )
