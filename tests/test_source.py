@@ -273,7 +273,7 @@ def test_requests_are_three_seconds_apart(sim: Sim) -> None:
         pytest.param("bot_check", id="bot_check"),
     ],
 )
-def test_blocked_feed_is_asked_ever_more_rarely(sim: Sim, case: str) -> None:
+def test_blocked_feed_is_asked_once_an_hour(sim: Sim, case: str) -> None:
     boot(sim, f"{DAY} 10:00")
     sim.run_until(f"{DAY} 10:05")
     outage = sim.now
@@ -283,17 +283,27 @@ def test_blocked_feed_is_asked_ever_more_rarely(sim: Sim, case: str) -> None:
         sim.site.fail(int(case), "/rss")
     sim.run_until(f"{NEXT_DAY} 08:05")
     feed = feed_requests(sim, since=outage)
-    assert len(feed) == 5, f"{len(feed)} feed requests during the outage: {stamps(feed)}"
+    assert len(feed) == 22, f"{len(feed)} feed requests during the outage: {stamps(feed)}"
     deltas = gaps(feed)
-    first = deltas[0]
-    assert datetime.timedelta(hours=1) <= first <= datetime.timedelta(hours=1, minutes=16), (
-        f"first gap after the feed was refused was {minutes(first)} min: {stamps(feed)}"
-    )
-    later = deltas[1:]
     assert all(
-        datetime.timedelta(hours=6) <= gap <= datetime.timedelta(hours=6, minutes=16)
-        for gap in later
-    ), f"gaps after the first were {[minutes(gap) for gap in later]} min: {stamps(feed)}"
+        datetime.timedelta(hours=1) <= gap <= datetime.timedelta(hours=1, minutes=16)
+        for gap in deltas
+    ), f"gaps while the feed was refused were {[minutes(gap) for gap in deltas]} min"
+
+
+def test_refusal_just_over_an_hour_costs_no_deal_of_the_feed(sim: Sim) -> None:
+    boot(sim, f"{DAY} 10:00")
+    watch(sim, "ryzen")
+    sim.run_until(f"{DAY} 10:05")
+    sim.site.fail(403, "/rss")
+    target = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 10:30")
+    sim.site.add(target)
+    sim.run_until(f"{DAY} 11:20")
+    require(len(feed_requests(sim, since=f"{DAY} 10:05")) == 2, "the feed was not refused twice")
+    sim.site.heal()
+    sim.run_until(f"{DAY} 12:20")
+    got = sim.discord.delivered(target, user=2)
+    assert len(got) == 1, f"the deal was delivered {len(got)} times by 12:20, expected 1"
 
 
 @pytest.mark.parametrize(
@@ -353,12 +363,12 @@ def test_restart_does_not_ask_a_blocked_feed_again(sim: Sim) -> None:
     sim.run_until(f"{DAY} 12:00")
     sim.kill()
     sim.boot(f"{DAY} 12:01")
-    sim.run_until(f"{DAY} 17:00")
+    sim.run_until(f"{DAY} 12:14")
     early = len(feed_requests(sim, since=f"{DAY} 12:01"))
-    sim.run_until(f"{DAY} 17:35")
+    sim.run_until(f"{DAY} 12:35")
     after = feed_requests(sim, since=f"{DAY} 12:01")
     assert (early, len(after)) == (0, 1), (
-        f"{early} feed requests from 12:01 to 17:00 and {len(after)} from 12:01 to 17:35, "
+        f"{early} feed requests from 12:01 to 12:14 and {len(after)} from 12:01 to 12:35, "
         f"expected 0 and 1: {stamps(after)}"
     )
 
