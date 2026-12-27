@@ -56,17 +56,22 @@ class PepperBot(commands.Bot):
         )
         self.session: aiohttp.ClientSession | None = None
         self.db = Database()
+        self._close_started = False
 
     async def start(self, token: str, *, reconnect: bool = True) -> None:
         task = asyncio.current_task()
         loop = asyncio.get_running_loop()
 
+        def cancel_task() -> None:
+            # breaking off close() would leave the database open and the process hanging
+            if task is not None and not self._close_started:
+                task.cancel()
+
         def stop(_signum: int, _frame: FrameType | None) -> None:
             # uv and systemd may both send the signal
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             with suppress(RuntimeError):
-                if task is not None:
-                    loop.call_soon_threadsafe(task.cancel)
+                loop.call_soon_threadsafe(cancel_task)
 
         with suppress(ValueError):
             signal.signal(signal.SIGTERM, stop)
@@ -110,6 +115,7 @@ class PepperBot(commands.Bot):
             )
 
     async def close(self) -> None:
+        self._close_started = True
         # unloads the cogs, which let running deliveries end
         await super().close()
         if self.session:

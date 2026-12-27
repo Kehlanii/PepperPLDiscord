@@ -281,7 +281,7 @@ def test_closing_the_simulated_bot_lets_the_fixture_clean_up(sim: Sim) -> None:
 
 SIGTERM_SCRIPT = """
 import asyncio
-import time
+import sys
 
 import discord
 
@@ -307,7 +307,43 @@ async def close(self):
 bot_module.PepperBot.close = close
 bot_module.main()
 print("returned", flush=True)
-time.sleep(0.5)
+sys.stdin.read()
+"""
+
+FATAL_CLOSE_SCRIPT = """
+import asyncio
+
+import discord
+from discord.ext import commands
+
+import bot as bot_module
+
+
+class SlowUnload(commands.Cog):
+    async def cog_unload(self):
+        print("unloading", flush=True)
+        await asyncio.sleep(0.6)
+        print("unloaded", flush=True)
+
+
+async def start(self, token, *, reconnect=True):
+    await self.db.init()
+    await self.add_cog(SlowUnload())
+    raise RuntimeError("fatal")
+
+
+discord.Client.start = start
+
+original_close = bot_module.PepperBot.close
+
+
+async def close(self):
+    await original_close(self)
+    print("db closed", flush=True)
+
+
+bot_module.PepperBot.close = close
+bot_module.main()
 """
 
 
@@ -341,6 +377,7 @@ class ScriptRun:
             [sys.executable, "-c", script],
             cwd=tmp_path,
             env=env,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
@@ -354,6 +391,10 @@ class ScriptRun:
     def sigterm(self) -> None:
         self.proc.send_signal(signal.SIGTERM)
 
+    def close_stdin(self) -> None:
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+
     def exit_code(self) -> int:
         try:
             self.proc.wait(timeout=max(0.1, self.deadline - time.monotonic()))
@@ -366,6 +407,7 @@ class ScriptRun:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait()
+        self.close_stdin()
         if not self.stream.closed:
             self.stream.close()
 
@@ -380,6 +422,7 @@ def test_sigterm_twice_closes_the_bot_and_exits_zero(tmp_path: Path) -> None:
         run.sigterm()
         time.sleep(0.1)
         run.sigterm()
+        run.close_stdin()
         code = run.exit_code()
     finally:
         run.close()
@@ -395,8 +438,24 @@ def test_sigterm_after_main_returns_exits_zero(tmp_path: Path) -> None:
         run.sigterm()
         run.expect("returned")
         run.sigterm()
+        run.close_stdin()
         code = run.exit_code()
     finally:
         run.close()
     output = run.output()
+    assert code == 0, f"the process exited with {code}; output was {output!r}"
+
+
+def test_sigterm_during_a_fatal_close_lets_it_finish(tmp_path: Path) -> None:
+    run = ScriptRun(tmp_path, FATAL_CLOSE_SCRIPT)
+    try:
+        run.expect("unloading")
+        run.sigterm()
+        run.close_stdin()
+        code = run.exit_code()
+    finally:
+        run.close()
+    output = run.output()
+    assert "unloaded" in output, f"the cog unload was cut off; output was {output!r}"
+    assert "db closed" in output, f"the database stayed open; output was {output!r}"
     assert code == 0, f"the process exited with {code}; output was {output!r}"
