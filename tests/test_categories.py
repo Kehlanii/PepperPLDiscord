@@ -812,6 +812,7 @@ def test_manual_run_touches_no_schedule_state(sim: Sim) -> None:
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     target = make_deal(published="2027-01-12 07:00")
     sim.site.add(target)
+    sim.run_for(minutes=6)
     queries = (
         "SELECT last_run FROM category_configs WHERE slug = ?",
         "SELECT COUNT(*) FROM category_stats",

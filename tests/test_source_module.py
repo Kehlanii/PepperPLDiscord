@@ -1311,3 +1311,121 @@ def test_first_poll_is_set_after_any_answer_of_the_feed(sim: Sim, problem: str) 
 
     expected = {"none": "", "blocked": "SourceUnavailable", "broken": "RuntimeError"}
     assert sim.call(run) == (False, True, expected[problem])
+
+
+def test_ten_hot_commands_share_one_page_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:55", groups=(SLUG,))
+    sim.site.add(deal)
+    mark_requests = len(sim.site.requests)
+    mark_messages = len(sim.discord.messages)
+    for _ in range(10):
+        payload = sim.discord.gateway_message_payload(
+            3, "p hot", admin=False, channel_id=CHANNEL
+        )
+        sim.bot._connection.parse_message_create(payload)
+    sim.run_for(minutes=1)
+    asked = page_requests(sim, mark_requests)
+    assert len(asked) == 1, (
+        f"ten p hot commands made {len(asked)} page requests:"
+        f" {[(request.path_qs, request.status) for request in asked]}"
+    )
+    replies = [
+        message
+        for message in sim.discord.messages[mark_messages:]
+        if message.kind == "reply"
+    ]
+    shown = [message for message in replies if message.shows(deal)]
+    assert len(shown) == 10, (
+        f"{len(shown)} of the {len(replies)} replies showed deal {deal.id},"
+        f" expected 10: {[message.text[:80] for message in replies]}"
+    )
+    mark_requests = len(sim.site.requests)
+    mark_messages = len(sim.discord.messages)
+    sim.say(3, "p hot")
+    asked = page_requests(sim, mark_requests)
+    assert not asked, (
+        "p hot a minute later asked again:"
+        f" {[(request.path_qs, request.status) for request in asked]}"
+    )
+    shown = [
+        message
+        for message in sim.discord.messages[mark_messages:]
+        if message.kind == "reply" and message.shows(deal)
+    ]
+    assert shown, (
+        f"p hot a minute later did not show deal {deal.id}:"
+        f" {[message.text[:80] for message in sim.discord.messages[mark_messages:]]}"
+    )
+    sim.run_for(minutes=6)
+    mark_requests = len(sim.site.requests)
+    mark_messages = len(sim.discord.messages)
+    sim.say(3, "p hot")
+    asked = page_requests(sim, mark_requests)
+    assert len(asked) == 1, (
+        f"p hot after six minutes made {len(asked)} page requests, expected one:"
+        f" {[(request.path_qs, request.status) for request in asked]}"
+    )
+    assert any(
+        message.kind == "reply" and message.shows(deal)
+        for message in sim.discord.messages[mark_messages:]
+    ), "p hot after six minutes did not show the deal"
+
+
+def test_group_returns_a_copy_of_kept_deals(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:55", groups=(SLUG,))
+    sim.site.add(deal)
+    deals = sim.call(lambda bot: bot.source.group(SLUG))
+    deals.clear()
+    mark = len(sim.site.requests)
+    again = sim.call(lambda bot: bot.source.group(SLUG))
+    assert [item.thread_id for item in again] == [deal.id], (
+        f"second group call returned {[item.thread_id for item in again]}"
+        f" after the first list changed"
+    )
+    assert not page_requests(sim, mark), (
+        "second group call made a request within five minutes:"
+        f" {[(request.path_qs, request.status) for request in page_requests(sim, mark)]}"
+    )
+
+
+def test_digest_asks_the_page_even_after_a_command_read_it(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 08:30")
+    deal = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 08:20", groups=(SLUG,))
+    sim.site.add(deal)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.run_until(f"{DAY} 08:59")
+    mark = len(sim.site.requests)
+    sim.say(3, f"p group:{SLUG}")
+    command = page_requests(sim, mark)
+    assert [(request.path_qs, request.status) for request in command] == [
+        (f"/grupa/{SLUG}", 200)
+    ], f"the command made {[(request.path_qs, request.status) for request in command]}"
+    mark = len(sim.site.requests)
+    sim.run_until(f"{DAY} 09:05")
+    digest = page_requests(sim, mark)
+    assert [(request.path_qs, request.status) for request in digest] == [
+        (f"/grupa/{SLUG}", 200)
+    ], (
+        f"the digest made {[(request.path_qs, request.status) for request in digest]},"
+        " expected one request"
+    )
+
+
+def test_two_group_commands_ask_both_pages(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    first = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 09:55", groups=(SLUG,))
+    second = Deal(1400002, "Monitor Dell", published=f"{DAY} 09:55", groups=("monitory",))
+    sim.site.add(first, second)
+    mark = len(sim.site.requests)
+    sim.say(3, f"p group:{SLUG}")
+    sim.say(3, "p group:monitory")
+    paths = [request.path_qs for request in page_requests(sim, mark)]
+    assert paths == [f"/grupa/{SLUG}", "/grupa/monitory"], (
+        f"two group commands asked {paths}"
+    )

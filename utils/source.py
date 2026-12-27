@@ -32,6 +32,7 @@ _FEED_KEEP = 60.0 * 24 * 3600
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BLOCKED_STATUSES = frozenset({401, 403, 429, 451})
 _DOWN_ESCALATE = 3.0 * 3600
+_REUSE_PAGE = 300.0
 _GROUP_SLUG = re.compile(r"[a-z0-9-]+")
 
 HEADERS = {
@@ -257,6 +258,8 @@ class PepperSource:
         self.gate = RequestGate()
         self.first_poll = asyncio.Event()
         self._locks = {key: asyncio.Lock() for key in ("feed", "pages")}
+        self._pages: dict[str, tuple[float, Parsed]] = {}
+        self._failed_page: str | None = None
 
     async def new_deals(
         self, max_age: datetime.timedelta = datetime.timedelta(days=1)
@@ -274,14 +277,14 @@ class PepperSource:
             _PAGES,
             Config.GROUP_URL_TEMPLATE.format(slug),
             parse_page,
-            ask_blocked=for_digest,
+            for_command=not for_digest,
             group_page=True,
         )
-        return parsed.deals
+        return list(parsed.deals)
 
     async def front_page(self) -> list[Deal]:
-        parsed = await self._ask(_PAGES, Config.BASE_URL, parse_page, ask_blocked=False)
-        return parsed.deals
+        parsed = await self._ask(_PAGES, Config.BASE_URL, parse_page, for_command=True)
+        return list(parsed.deals)
 
     async def kept_deals(
         self, max_age: datetime.timedelta = datetime.timedelta(days=1)
@@ -327,16 +330,22 @@ class PepperSource:
         parse: _Parser,
         store: _Store | None = None,
         *,
-        ask_blocked: bool = True,
+        for_command: bool = False,
         group_page: bool = False,
     ) -> Parsed:
+        kept = self._kept_page(url) if for_command else None
+        if kept is not None:
+            return kept
         # before the lock too: a command must not queue behind a waiting digest
         await self._wait_or_refuse(
-            source, await self._read_row(source.key), ask_blocked=ask_blocked
+            source, await self._read_row(source.key), ask_blocked=not for_command
         )
         async with self._locks[source.key]:
+            kept = self._kept_page(url) if for_command else None
+            if kept is not None:
+                return kept
             old = await self._read_row(source.key)
-            await self._wait_or_refuse(source, old, ask_blocked=ask_blocked)
+            await self._wait_or_refuse(source, old, ask_blocked=not for_command)
             answer = await self._fetch(url, parse, group_page=group_page)
             if answer.state == "ok" and answer.parsed is not None and answer.parsed.skipped:
                 logger.warning(
@@ -344,6 +353,14 @@ class PepperSource:
                     source.name, len(answer.parsed.skipped), "; ".join(answer.parsed.skipped),
                 )
             row = _next_row(source, old, answer)
+            if source is _PAGES:
+                # one odd page asked again and again does not make the source fail
+                repeated = for_command and url == self._failed_page
+                if repeated and old is not None and old.state == answer.state != "blocked":
+                    row = replace(row, failures=old.failures)
+                self._failed_page = None if answer.state == "ok" else url
+                if answer.parsed is not None:
+                    self._keep_page(url, answer.sent_at, answer.parsed)
             async with self.db.transaction():
                 if answer.state == "ok" and store is not None and answer.parsed is not None:
                     await store(answer.parsed, answer.sent_at, old)
@@ -356,6 +373,15 @@ class PepperSource:
             if answer.parsed is None:
                 raise RuntimeError("readable answer without deals")
             return answer.parsed
+
+    def _kept_page(self, url: str) -> Parsed | None:
+        stamp, parsed = self._pages.get(url, (0.0, None))
+        return parsed if _now().timestamp() - stamp < _REUSE_PAGE else None
+
+    def _keep_page(self, url: str, stamp: float, parsed: Parsed) -> None:
+        cutoff = _now().timestamp() - _REUSE_PAGE
+        self._pages = {key: kept for key, kept in self._pages.items() if kept[0] > cutoff}
+        self._pages[url] = (stamp, parsed)
 
     async def _wait_or_refuse(
         self, source: _Source, row: _Row | None, *, ask_blocked: bool = True

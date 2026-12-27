@@ -15,6 +15,8 @@ FLIGHT_CHANNEL = 1002
 TEAM_OWNER_ID = 5
 DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
+DAY_THREE = "2027-01-14"
+MONITORS = "monitory"
 BOT_CHECK_HTML = (
     "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
     "<body><p>Checking your browser</p></body></html>"
@@ -474,3 +476,106 @@ def test_feed_blocked_and_recovered_titles_are_exact(sim: Sim) -> None:
     assert description == expected_end, (
         f"the end notice described {description!r}, expected {expected_end!r}"
     )
+
+
+def test_repeated_unreadable_group_commands_tell_the_owner_nothing(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.site.add(
+        Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 09:00", groups=(SLUG,))
+    )
+    sim.site.thread_filters.append(drop_temperature)
+    for _ in range(3):
+        sim.say(2, f"p group:{SLUG}")
+        sim.run_for(minutes=6)
+    sim.run_for(minutes=2)
+    got = notices(sim)
+    assert not got, (
+        f"owner got {len(got)} notices after three commands on one unreadable page:"
+        f" {notice_times(sim)}"
+    )
+
+
+def test_two_unreadable_groups_by_command_tell_the_owner_once(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.site.add(
+        Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 09:00", groups=(SLUG,)),
+        Deal(1400002, "Monitor Dell", published=f"{DAY_ONE} 09:00", groups=(MONITORS,)),
+    )
+    sim.site.thread_filters.append(drop_temperature)
+    sim.say(2, f"p group:{SLUG}")
+    sim.say(2, f"p group:{MONITORS}")
+    sim.run_for(minutes=2)
+    got = notices(sim)
+    assert len(got) == 1, (
+        f"owner got {len(got)} notices after commands on two unreadable groups:"
+        f" {notice_titles(sim)}"
+    )
+    text = got[0].text.lower()
+    assert "group pages" in text, f"the owner notice said {got[0].text!r}"
+    assert "unreadable" in text, f"the owner notice said {got[0].text!r}"
+
+
+def test_a_refused_end_is_tried_again_after_six_hours(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.feed_filters.append(drop_title)
+    sim.run_until(f"{DAY_ONE} 10:40")
+    assert len(notices(sim)) == 1, (
+        f"owner notices before the feed healed: {len(notices(sim))}, expected the start"
+    )
+    sim.discord.fail("send", 500, 0, "Internal Server Error", user=OWNER_USER_ID)
+    sim.site.feed_filters.clear()
+    sim.run_until(f"{DAY_ONE} 11:00")
+    tried = sim.discord.fault_hits.count("send")
+    assert tried >= 1, "the end notice was never tried while Discord answered 500"
+    assert len(notices(sim)) == 1, (
+        f"owner notices while Discord answers 500: {len(notices(sim))},"
+        " expected the start only"
+    )
+    sim.discord.heal()
+    sim.run_until(f"{DAY_ONE} 17:30")
+    ends = [message for message in notices(sim) if "works again" in message.text]
+    assert len(ends) == 1, (
+        f"owner got {len(ends)} works-again notices by 17:30: {notice_times(sim)}"
+    )
+
+
+def test_a_refused_end_is_dropped_after_two_days(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.feed_filters.append(drop_title)
+    sim.run_until(f"{DAY_ONE} 10:40")
+    assert len(notices(sim)) == 1, "the start notice was not sent before the feed healed"
+    refuse_owner(sim)
+    sim.site.feed_filters.clear()
+    before = sim.discord.fault_hits.count("send")
+    sim.run_until(f"{DAY_THREE} 12:00")
+    tries = sim.discord.fault_hits.count("send") - before
+    assert 1 <= tries <= 9, f"the refused end was tried {tries} times, expected at most 9"
+    rows = sim.sql("SELECT source FROM notices WHERE source = ?", "feed")
+    assert not rows, f"the feed notice row is still in notices after two days: {rows}"
+    errors = [record.getMessage() for record in sim.logged("ERROR")]
+    assert any("gave up" in message.lower() for message in errors), (
+        f"no ERROR says the end was given up: {[message[:100] for message in errors[-5:]]}"
+    )
+    mark = len(sim.logs)
+    sim.run_for(hours=24)
+    later = [record.getMessage() for record in sim.logged("ERROR", since=mark)]
+    assert not later, f"ERRORs logged in the day after giving up the end: {later}"
+
+
+def test_an_end_after_a_longer_outage_is_tried_afresh(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.feed_filters.append(drop_title)
+    sim.run_until(f"{DAY_ONE} 10:40")
+    refuse_owner(sim)
+    sim.site.feed_filters.clear()
+    sim.run_until(f"{DAY_ONE} 11:00")
+    sim.site.feed_filters.append(drop_title)
+    sim.discord.heal()
+    sim.run_until(f"{DAY_THREE} 14:00")
+    sim.site.feed_filters.clear()
+    sim.run_until(f"{DAY_THREE} 14:40")
+    ends = [message for message in notices(sim) if "works again" in message.text]
+    assert len(ends) == 1, f"owner notices: {notice_titles(sim)}"

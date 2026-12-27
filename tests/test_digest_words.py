@@ -994,6 +994,7 @@ def test_manual_run_without_words_says_why_it_failed(sim: Sim, way: str) -> None
     boot(sim, slug=MONITORS)
     add_schedule(sim, f"{MONITORS} daily 09:00 <#{CHANNEL}>")
     sim.site.fail(403, "/grupa")
+    sim.run_for(minutes=6)
     if way == "text":
         text = replies(sim, f"p cat run:{MONITORS}")
     else:

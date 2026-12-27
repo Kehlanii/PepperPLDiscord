@@ -9,12 +9,13 @@ import discord
 from .config import Config
 from .db import Database
 from .outbox import Outbox, person
-from .source import PepperSource, Problem, SourceStatus
+from .source import PepperSource, Problem, SourceStatus, State
 
 logger = logging.getLogger("PepperBot.Notices")
 
 RETRY = datetime.timedelta(hours=6)
 DOWN_FOR = datetime.timedelta(hours=3)
+END_GIVE_UP = datetime.timedelta(days=2)
 NO_OWNER = "the application has no owner"
 
 _SOURCES = {"feed": "feed", "pages": "group pages"}
@@ -98,6 +99,13 @@ class _Notice:
     told: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class _Refused:
+    state: State
+    first: datetime.datetime
+    due: datetime.datetime
+
+
 def _told(text: str) -> tuple[str, ...]:
     return tuple(part for part in text.split(",") if part)
 
@@ -110,8 +118,7 @@ class Notices:
         self.db = db
         self.source = source
         self.outbox = outbox
-        # source -> (problem, when a refused start may be tried again)
-        self._retry: dict[str, tuple[Problem, datetime.datetime]] = {}
+        self._refused: dict[str, _Refused] = {}
 
     async def check(self) -> None:
         status = await self.source.status()
@@ -124,47 +131,73 @@ class Notices:
     async def _check(self, key: str, status: SourceStatus) -> None:
         state = status.state
         if state == "ok":
-            self._retry.pop(key, None)
             row = await self._read(key)
             if row is not None:
                 await self._end(key, row)
             return
         if not _long_enough(status):
             return
+        refused = self._refused.get(key)
+        if refused is not None and refused.state == "ok":
+            # the outage goes on, so its end is a new one
+            del self._refused[key]
         since = status.since
         assert since is not None
         row = await self._read(key)
         if row is None:
             row = _Notice(since, ())
             await self._store(key, row)
-        if state in row.told:
-            return
-        due = self._retry.get(key)
-        if due is not None and due[0] == state and _now() < due[1]:
+        if state in row.told or self._must_wait(key, state):
             return
         await self._start(key, state, since, row)
+
+    def _must_wait(self, key: str, state: State) -> bool:
+        refused = self._refused.get(key)
+        return refused is not None and refused.state == state and _now() < refused.due
+
+    def _note_refusal(self, key: str, state: State) -> None:
+        now = _now()
+        old = self._refused.get(key)
+        first = old.first if old is not None and old.state == state else now
+        self._refused[key] = _Refused(state, first, now + RETRY)
 
     async def _start(
         self, key: str, problem: Problem, since: datetime.datetime, row: _Notice
     ) -> None:
         reason = await self._announce(_start_embed(key, problem, since))
         if reason is not None:
-            self._retry[key] = (problem, _now() + RETRY)
+            self._note_refusal(key, problem)
             logger.error(
                 "Owner not told about %s %s since %s: %s",
                 _SOURCES[key], problem, _local(since), reason,
             )
             return
-        self._retry.pop(key, None)
+        self._refused.pop(key, None)
         await self._store(key, _Notice(row.since, (*row.told, problem)))
 
     async def _end(self, key: str, row: _Notice) -> None:
-        reason = await self._announce(_end_embed(key, row))
-        if reason is not None:
+        if self._must_wait(key, "ok"):
+            return
+        refused = self._refused.get(key)
+        if (
+            refused is not None
+            and refused.state == "ok"
+            and _now() - refused.first >= END_GIVE_UP
+        ):
             logger.error(
-                "Owner not told that %s %s again since %s: %s",
-                _SOURCES[key], _works(key), _local(row.since), reason,
+                "Gave up telling the owner that %s %s again since %s",
+                _SOURCES[key], _works(key), _local(row.since),
             )
+        else:
+            reason = await self._announce(_end_embed(key, row))
+            if reason is not None:
+                self._note_refusal(key, "ok")
+                logger.error(
+                    "Owner not told that %s %s again since %s: %s",
+                    _SOURCES[key], _works(key), _local(row.since), reason,
+                )
+                return
+        self._refused.pop(key, None)
         await self._forget(key)
 
     async def _announce(self, embed: discord.Embed) -> str | None:
