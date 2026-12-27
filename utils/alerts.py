@@ -12,7 +12,7 @@ logger = logging.getLogger("PepperBot.Alerts")
 MAX_ALERTS_PER_USER = 10
 
 # (English, Polish)
-_PHRASE_PROBLEMS = {
+PHRASE_PROBLEMS = {
     "too_long": (
         "❌ Phrase too long: max 100 characters.",
         "❌ Fraza jest za długa: najwyżej 100 znaków.",
@@ -67,7 +67,7 @@ class AlertsManager:
         """Add alert with limit enforcement. Returns (success, user-facing message)."""
         problem = phrase_problem(query)
         if problem is not None:
-            return False, _PHRASE_PROBLEMS[problem][polish]
+            return False, PHRASE_PROBLEMS[problem][polish]
 
         current = await self.db.get_user_alerts(user_id)
         if len(current) >= MAX_ALERTS_PER_USER:
