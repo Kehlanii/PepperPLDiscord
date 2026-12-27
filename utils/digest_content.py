@@ -45,7 +45,7 @@ def refusal(filters: Filters, deal: Deal) -> str | None:
             return f"temperature unknown, the digest wants at least {least:g}°"
         if deal.temperature < least:
             return f"temperature {deal.temperature:g}° is under the minimum of {least:g}°"
-    return rejection(filters.max_price, deal.price, deal.title, owner="the digest")
+    return rejection(filters.max_price, deal.price, deal.title, holder="the digest")
 
 
 def _rank(deal: Deal) -> tuple[bool, float, float]:

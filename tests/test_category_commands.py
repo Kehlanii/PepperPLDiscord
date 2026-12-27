@@ -13,6 +13,7 @@ from utils.deal import Deal as StoredDeal
 from utils.embeds import cut
 
 SLUG = "podzespoly-komputerowe"
+FLIGHT_SLUG = "bilety-lotnicze"
 UNKNOWN_SLUG = "nie-ma-takiej-grupy"
 CHANNEL = 1001
 OTHER_CHANNEL = 1002
@@ -357,6 +358,67 @@ def test_slash_category_add_refuses_negative_limits(
         f"the bot answered {answer!r}"
     )
     assert configs(sim) == [], f"a category was created: {configs(sim)}"
+
+
+def test_slash_add_answers_with_the_stored_schedule_and_slug(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    answer = slashed(
+        sim, ADMIN, "category add",
+        slug=" Podzespoly-Komputerowe ",
+        frequency="Daily",
+        time="09:00",
+    )
+    assert "💻 **podzespoly-komputerowe**" in answer, f"the bot answered {answer!r}"
+    assert "Daily at 09:00" in answer, f"the bot answered {answer!r}"
+    assert "Unknown schedule" not in answer, f"the bot answered {answer!r}"
+    stored = sim.sql("SELECT slug FROM category_configs")
+    assert stored == [(SLUG,)], f"stored {stored}"
+
+
+def test_bilety_lotnicze_can_be_paused_resumed_and_removed(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(
+        Deal(
+            id=1400001,
+            title="Lot do Rzymu",
+            published=f"{DAY} 07:00",
+            temperature=300,
+            price=99.99,
+            groups=(FLIGHT_SLUG,),
+        )
+    )
+    added = slashed(
+        sim, ADMIN, "category add",
+        slug=FLIGHT_SLUG, frequency="daily", time="23:00",
+    )
+    assert "✅ Category Added!" in added, f"the bot answered {added!r}"
+    assert sim.sql("SELECT slug, status FROM category_configs") == [(FLIGHT_SLUG, "active")]
+
+    paused = slashed(sim, ADMIN, "category pause", slug=FLIGHT_SLUG)
+    assert paused == f"⏸️ Paused: **{FLIGHT_SLUG}**", f"the bot answered {paused!r}"
+    assert sim.sql(
+        "SELECT status FROM category_configs WHERE slug = ?", FLIGHT_SLUG
+    ) == [("paused",)]
+
+    resumed = slashed(sim, ADMIN, "category resume", slug=FLIGHT_SLUG)
+    assert resumed.startswith(f"▶️ Resumed: **{FLIGHT_SLUG}**"), f"the bot answered {resumed!r}"
+    assert sim.sql(
+        "SELECT status FROM category_configs WHERE slug = ?", FLIGHT_SLUG
+    ) == [("active",)]
+
+    removed = slashed(sim, ADMIN, "category remove", slug=FLIGHT_SLUG)
+    assert removed == f"🗑️ Removed: **{FLIGHT_SLUG}**", f"the bot answered {removed!r}"
+    assert configs(sim) == [], f"a category remained: {configs(sim)}"
+
+    added_again = said(sim, ADMIN, f"p cat add:{FLIGHT_SLUG} daily 23:00 <#{CHANNEL}>")
+    assert "✅ Added:" in added_again, f"the bot answered {added_again!r}"
+    require(configs(sim), "the category was not added again")
+    removed_text = said(sim, ADMIN, f"p cat rm:{FLIGHT_SLUG}")
+    assert removed_text == f"🗑️ Removed: **{FLIGHT_SLUG}**", (
+        f"the bot answered {removed_text!r}"
+    )
+    assert configs(sim) == [], f"a category remained: {configs(sim)}"
 
 
 def test_pause_with_a_long_slug_is_answered(sim: Sim) -> None:

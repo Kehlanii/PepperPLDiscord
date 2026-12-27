@@ -736,6 +736,18 @@ def test_unwatch_with_a_long_query_is_answered(sim: Sim) -> None:
     assert not errors, f"the bot logged errors: {errors}"
 
 
+def test_slash_remove_keeps_a_phrase_that_looks_like_the_text_command(sim: Sim) -> None:
+    sim.boot("2027-01-12 08:00")
+    mark = len(sim.discord.messages)
+    require(sim.slash(2, "pepperwatch remove", query="p alerts x"), "remove was refused")
+    replies = [message.text for message in sim.discord.messages[mark:]]
+    expected = (
+        "⚠️ Alert **p alerts x** not found.\n"
+        "Use `/pepperwatch list` to see your list."
+    )
+    assert replies == [expected], f"replies were {replies!r}"
+
+
 def test_many_deals_go_out_in_three_messages(sim: Sim) -> None:
     sim.boot("2027-01-12 08:00")
     watch(sim)

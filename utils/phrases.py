@@ -64,14 +64,14 @@ def says_free(title: str) -> bool:
 
 
 def rejection(
-    max_price: float | None, price: float | None, title: str, *, owner: str = "the alert"
+    max_price: float | None, price: float | None, title: str, *, holder: str = "the alert"
 ) -> str | None:
     """Why a price cap refuses the deal, or None when it passes."""
     if max_price is None:
         return None
     cap = price_text(float(max_price))
     if price is None:
-        return None if says_free(title) else f"no price given and {owner} has a cap of {cap}"
+        return None if says_free(title) else f"no price given and {holder} has a cap of {cap}"
     if price <= max_price:
         return None
     return f"price {price_text(float(price))} is over the cap of {cap}"

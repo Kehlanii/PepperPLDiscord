@@ -38,7 +38,9 @@ _NUMBER = re.compile(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+")
 
 @dataclass(frozen=True)
 class _Created:
+    slug: str
     words: str
+    schedule: str
     warning: str | None = None
 
 
@@ -196,7 +198,18 @@ class CategoriesCog(commands.Cog):
             return "❌ Database error."
 
         await self.bot.digests.added(cat_id)
-        return _Created(catmgr.words_text(slug, words), warning)
+        stored_schedule = {
+            "schedule_type": schedule["type"],
+            "schedule_time": schedule["time"],
+            "schedule_day": schedule["day"],
+            "schedule_date": schedule["date"],
+        }
+        return _Created(
+            slug=slug,
+            words=catmgr.words_text(slug, words),
+            schedule=catmgr.format_schedule(stored_schedule),
+            warning=warning,
+        )
 
     async def _set_status(self, guild_id: int, slug: str, status: str) -> bool:
         category = await self.bot.db.get_category_by_slug(guild_id, slug)
@@ -235,7 +248,7 @@ class CategoriesCog(commands.Cog):
         self, categories: list[dict[str, Any]], words_width: int
     ) -> discord.Embed:
         embed = discord.Embed(
-            title="📋 Active Categories",
+            title="📋 Categories",
             description=f"Managing {len(categories)} automated notifications",
             color=Config.COLOR_PRIMARY,
         )
@@ -380,11 +393,10 @@ class CategoriesCog(commands.Cog):
             await message.reply(created, delete_after=10)
             return
 
-        emoji = catmgr.get_category_emoji(slug)
-        schedule = {"type": frequency, "time": time, "day": day, "date": date}
+        emoji = catmgr.get_category_emoji(created.slug)
         await message.reply(
-            f"✅ Added: {emoji} **{slug}**\n"
-            f"📅 {catmgr.format_schedule(schedule)}\n📍 {channel.mention}\n"
+            f"✅ Added: {emoji} **{created.slug}**\n"
+            f"📅 {created.schedule}\n📍 {channel.mention}\n"
             f"🔎 {created.words}" + (f"\n{created.warning}" if created.warning else ""),
             delete_after=30,
         )
@@ -394,11 +406,6 @@ class CategoriesCog(commands.Cog):
         self, message: discord.Message, guild: discord.Guild, slug: str,
     ) -> None:
         slug = slug.strip().lower()
-        if slug == "bilety-lotnicze":
-            await message.reply(
-                "🔒 Cannot remove protected category.", delete_after=10,
-            )
-            return
         removed = await self._remove(guild.id, slug)
         msg = (
             f"🗑️ Removed: **{slug}**" if removed
@@ -495,17 +502,16 @@ class CategoriesCog(commands.Cog):
             await interaction.followup.send(created, ephemeral=True)
             return
 
-        emoji = catmgr.get_category_emoji(slug)
-        schedule = {"type": frequency, "time": time, "day": day, "date": date}
+        emoji = catmgr.get_category_emoji(created.slug)
         embed = discord.Embed(
             title="✅ Category Added!", color=Config.COLOR_SUCCESS,
         )
         embed.add_field(
-            name="📂 Category", value=f"{emoji} **{slug}**", inline=False,
+            name="📂 Category", value=f"{emoji} **{created.slug}**", inline=False,
         )
         embed.add_field(
             name="📅 Schedule",
-            value=catmgr.format_schedule(schedule),
+            value=created.schedule,
             inline=False,
         )
         embed.add_field(
@@ -548,11 +554,6 @@ class CategoriesCog(commands.Cog):
     ) -> None:
         await interaction.response.defer(ephemeral=True)
         slug = slug.lower().strip()
-        if slug == "bilety-lotnicze":
-            await interaction.followup.send(
-                "🔒 Cannot remove protected category.", ephemeral=True,
-            )
-            return
         removed = await self._remove(_guild_id(interaction), slug)
         if removed:
             await interaction.followup.send(
@@ -564,7 +565,7 @@ class CategoriesCog(commands.Cog):
             )
 
     @category_group.command(
-        name="list", description="Show all active categories",
+        name="list", description="Show all categories",
     )
     async def category_list(
         self, interaction: discord.Interaction,
@@ -576,9 +577,6 @@ class CategoriesCog(commands.Cog):
             )
             return
         embed = self._category_list_embed(cats)
-        for field in embed.fields:
-            if field.name and "bilety-lotnicze" in field.name.lower():
-                field.name = f"{field.name} [PROTECTED]"
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @category_group.command(
@@ -612,11 +610,6 @@ class CategoriesCog(commands.Cog):
         self, interaction: discord.Interaction, slug: str,
     ) -> None:
         slug = slug.lower().strip()
-        if slug == "bilety-lotnicze":
-            await interaction.response.send_message(
-                "🔒 Cannot pause protected category.", ephemeral=True,
-            )
-            return
         updated = await self._set_status(_guild_id(interaction), slug, "paused")
         if updated:
             await interaction.response.send_message(
