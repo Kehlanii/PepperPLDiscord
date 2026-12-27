@@ -41,7 +41,6 @@ class FlightsCog(commands.Cog):
         if channel is None:
             return False, "⚠️ Nie znaleziono kanału lotniczego."
         try:
-            assert self.bot.digests is not None
             preview = await self.bot.digests.preview_flights()
             if not preview.deals:
                 reason = f"\n❌ Błąd: {preview.problem}." if preview.problem else ""

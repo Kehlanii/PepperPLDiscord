@@ -1,5 +1,9 @@
+import asyncio
 import logging
 import os
+import signal
+from contextlib import suppress
+from typing import Any
 
 import aiohttp
 import discord
@@ -32,6 +36,12 @@ COGS = [
 
 
 class PepperBot(commands.Bot):
+    # set in setup_hook
+    source: PepperSource
+    scraper: PepperScraper
+    outbox: Outbox
+    digests: Digests
+
     def __init__(self) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
@@ -39,13 +49,26 @@ class PepperBot(commands.Bot):
             command_prefix="!",
             intents=intents,
             help_command=None,
+            # answers repeat what a member typed
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False),
         )
         self.session: aiohttp.ClientSession | None = None
         self.db = Database()
-        self.source: PepperSource | None = None
-        self.scraper: PepperScraper | None = None
-        self.outbox: Outbox | None = None
-        self.digests: Digests | None = None
+
+    async def start(self, token: str, *, reconnect: bool = True) -> None:
+        task = asyncio.current_task()
+        stopping = False
+
+        def stop() -> None:
+            nonlocal stopping
+            # uv and systemd may both send the signal, a second cancel would break off close()
+            if not stopping and task is not None:
+                stopping = True
+                task.cancel()
+
+        with suppress(NotImplementedError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop)
+        await super().start(token, reconnect=reconnect)
 
     async def setup_hook(self) -> None:
         # a longer wait for one channel would hold up every other digest
@@ -85,10 +108,11 @@ class PepperBot(commands.Bot):
             )
 
     async def close(self) -> None:
+        # unloads the cogs, which let running deliveries end
+        await super().close()
         if self.session:
             await self.session.close()
         await self.db.close()
-        await super().close()
 
     async def on_ready(self) -> None:
         logger.info("%s connected (%d guilds)", self.user, len(self.guilds))
@@ -99,21 +123,11 @@ class PepperBot(commands.Bot):
         )
 
     async def on_command_error(
-        self, ctx: commands.Context, error: commands.CommandError,
+        self, ctx: commands.Context[Any], error: commands.CommandError,
     ) -> None:
-        if isinstance(error, commands.CommandNotFound):
-            return
-        if isinstance(error, commands.MissingRequiredArgument):
-            embed = discord.Embed(
-                title="❌ Missing Argument",
-                description=f"Usage: `{ctx.prefix}{ctx.command} {ctx.command.signature}`",
-                color=0xFF0000,
-            )
-            await ctx.send(embed=embed)
-        else:
-            logger.error(
-                "Command error in %s: %s", ctx.command, error, exc_info=True,
-            )
+        # all commands are slash commands or "p " messages
+        if not isinstance(error, commands.CommandNotFound):
+            logger.error("Command error in %s: %s", ctx.command, error, exc_info=error)
 
 
 def main() -> None:
@@ -125,6 +139,8 @@ def main() -> None:
     bot = PepperBot()
     try:
         bot.run(token)
+    except asyncio.CancelledError:
+        logger.info("Stopped")
     except discord.LoginFailure:
         logger.error("Invalid Discord token!")
     except Exception as e:

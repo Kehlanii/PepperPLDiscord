@@ -24,6 +24,8 @@ State = Literal["ok", "blocked", "unreadable", "down"]
 
 REQUEST_GAP = 3.0
 _EARLY_TURN_SECONDS = 60.0
+# only digests ask blocked pages on time; without a digest a command ends the block
+_COMMAND_OVERDUE = 24.0 * 3600
 _MAX_REDIRECTS = 3
 _MAX_RETRY_AFTER = 30.0 * 24 * 3600
 _FEED_KEEP = 60.0 * 24 * 3600
@@ -79,6 +81,7 @@ class SourceStatus:
     failures: int
     last_read: datetime.datetime | None
     next_attempt: datetime.datetime | None
+    last_attempt: datetime.datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -314,6 +317,7 @@ class PepperSource:
             state=row.state, since=_from_stamp(row.since), failures=row.failures,
             last_read=_stamp_or_none(row.last_read),
             next_attempt=_stamp_or_none(row.next_attempt),
+            last_attempt=_from_stamp(row.last_attempt),
         )
 
     async def _ask(
@@ -358,9 +362,9 @@ class PepperSource:
     ) -> None:
         if row is None or row.state != "blocked" or row.next_attempt is None:
             return
-        if not ask_blocked:
-            raise SourceUnavailable(source.name, "blocked", _from_stamp(row.since))
         wait = row.next_attempt - _now().timestamp()
+        if not ask_blocked and wait > -_COMMAND_OVERDUE:
+            raise SourceUnavailable(source.name, "blocked", _from_stamp(row.since))
         if wait <= 0:
             return
         if wait > _EARLY_TURN_SECONDS:
