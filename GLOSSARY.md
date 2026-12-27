@@ -81,3 +81,13 @@ _Avoid_: Failed delivery
 **Expired delivery**:
 A **Delivery** given up because its **Deal** grew too old before it could be sent.
 _Avoid_: Dropped, skipped
+
+### The owner
+
+**Owner**:
+The person who runs the bot, taken from the Discord application.
+_Avoid_: Admin, administrator
+
+**Notice**:
+A message to the **Owner** that the **Feed** or the **Group pages** stopped working, and one more when it is over.
+_Avoid_: Alert, warning

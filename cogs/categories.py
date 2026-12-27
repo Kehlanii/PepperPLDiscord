@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils import category_manager as catmgr
+from utils.channels import find_channel
 from utils.config import Config
 from utils.deal import Deal
 from utils.digest_content import digest_embed, outage
@@ -59,20 +60,11 @@ class CategoriesCog(commands.Cog):
     def __init__(self, bot: "PepperBot") -> None:
         self.bot = bot
 
-    async def _digest_channel(self, channel_id: int) -> discord.abc.Messageable | None:
-        channel = self.bot.get_channel(channel_id)
-        if channel is None:
-            try:
-                channel = await self.bot.fetch_channel(channel_id)
-            except Exception:
-                logger.debug("fetch_channel %d failed", channel_id)
-        return channel if isinstance(channel, discord.abc.Messageable) else None
-
     async def _preview_digest(self, category: dict[str, Any]) -> tuple[bool, str]:
         """Send the preview to the digest's channel: whether it was sent, and what to say."""
         slug = category["slug"]
         channel_id = int(category["channel_id"])
-        channel = await self._digest_channel(channel_id)
+        channel = await find_channel(self.bot, channel_id)
         if channel is None:
             logger.warning("Channel %d missing for %s", channel_id, slug)
             return False, "⚠️ Channel not found."

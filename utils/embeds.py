@@ -7,9 +7,6 @@ from .deal import Deal
 
 logger = logging.getLogger("PepperBot.Embeds")
 
-# the channels a bot can purge
-PURGEABLE = (discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread)
-
 
 def temperature_icon(temp: int) -> str:
     if temp >= 500:

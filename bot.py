@@ -20,7 +20,6 @@ logging.basicConfig(
 from utils.db import Database
 from utils.digests import Digests
 from utils.outbox import Outbox
-from utils.scraper import PepperScraper
 from utils.source import PepperSource
 
 logger = logging.getLogger("PepperBot")
@@ -38,7 +37,6 @@ COGS = [
 class PepperBot(commands.Bot):
     # set in setup_hook
     source: PepperSource
-    scraper: PepperScraper
     outbox: Outbox
     digests: Digests
 
@@ -89,7 +87,6 @@ class PepperBot(commands.Bot):
         await self.db.init()
         self.outbox = Outbox(self, self.db)
         self.source = PepperSource(self.session, self.db)
-        self.scraper = PepperScraper(self.session, self.source)
         self.digests = Digests(self.db, self.source, self.outbox)
 
         for cog in COGS:

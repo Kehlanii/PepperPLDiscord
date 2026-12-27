@@ -5,6 +5,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.channels import find_channel
 from utils.config import Config
 from utils.digest_content import flight_embed
 from utils.embeds import safe_delete
@@ -21,18 +22,6 @@ class FlightsCog(commands.Cog):
 
     def __init__(self, bot: "PepperBot") -> None:
         self.bot = bot
-
-    async def _flight_channel(self) -> discord.abc.Messageable | None:
-        channel_id = Config.FLIGHT_CHANNEL_ID
-        if channel_id is None:
-            return None
-        channel = self.bot.get_channel(channel_id)
-        if channel is None:
-            try:
-                channel = await self.bot.fetch_channel(channel_id)
-            except Exception as e:
-                logger.warning("Flight channel %d not found: %s", channel_id, e)
-        return channel if isinstance(channel, discord.abc.Messageable) else None
 
     async def _send_preview(
         self, channel: discord.abc.Messageable | None,
@@ -59,7 +48,10 @@ class FlightsCog(commands.Cog):
             await message.reply("❌ Admin only.", delete_after=10)
             return
         await message.reply("⚡ Triggering flight deals...", delete_after=5)
-        sent, text = await self._send_preview(await self._flight_channel())
+        channel_id = Config.FLIGHT_CHANNEL_ID
+        sent, text = await self._send_preview(
+            None if channel_id is None else await find_channel(self.bot, channel_id)
+        )
         if not sent:
             await message.reply(text, delete_after=15)
         await safe_delete(message)

@@ -4,7 +4,8 @@ from typing import TYPE_CHECKING, cast
 import discord
 from discord.ext import commands
 
-from utils.embeds import PURGEABLE, safe_delete
+from utils.channels import PURGEABLE
+from utils.embeds import safe_delete
 from utils.permissions import is_admin
 
 if TYPE_CHECKING:

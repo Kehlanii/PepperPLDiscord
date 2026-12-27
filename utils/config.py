@@ -23,7 +23,6 @@ class Config:
     # Embed colors
     COLOR_PRIMARY = 0xFF6B35
     COLOR_SUCCESS = 0x00FF00
-    COLOR_ERROR = 0xFF0000
     COLOR_WARNING = 0xFFA500
     COLOR_NEUTRAL = 0x808080
 

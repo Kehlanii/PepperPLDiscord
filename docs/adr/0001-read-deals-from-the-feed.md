@@ -14,3 +14,4 @@ Since 15 December 2026 Pepper answers the production host with 403 on every HTML
 - The feed holds 30 deals. In a 10.4 hour recording (25 December 2026) each covered at least 86 minutes, so polling every 15 minutes left no gap. A busy working day was not recorded.
 - Deals usually appear a median 9.5 minutes after posting, but the slowest took 130 and some enter behind newer ones. New deals are found by thread id, never by "newer than the last one".
 - Whether the feed omits deals that group pages show is unknown.
+- The search command looks through the feed's deals the bot kept, 14 days back. It cannot find anything older or never seen in the feed.

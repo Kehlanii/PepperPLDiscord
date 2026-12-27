@@ -8,10 +8,11 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.alerts import PHRASE_PROBLEMS
+from utils.channels import PURGEABLE
 from utils.config import Config
 from utils.deal import Deal
 from utils.digest_content import outage, since_text
-from utils.embeds import PURGEABLE, safe_delete
+from utils.embeds import safe_delete
 from utils.permissions import answer_command_error
 from utils.phrases import matches, phrase_problem
 from utils.source import SourceUnavailable, UnknownGroup
