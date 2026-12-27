@@ -19,6 +19,7 @@ logging.basicConfig(
 
 from utils.db import Database
 from utils.digests import Digests
+from utils.notices import Notices
 from utils.outbox import Outbox
 from utils.source import PepperSource
 
@@ -31,6 +32,7 @@ COGS = [
     "cogs.digests",
     "cogs.flights",
     "cogs.text_commands",
+    "cogs.notices",
 ]
 
 
@@ -39,6 +41,7 @@ class PepperBot(commands.Bot):
     source: PepperSource
     outbox: Outbox
     digests: Digests
+    notices: Notices
 
     def __init__(self) -> None:
         intents = discord.Intents.default()
@@ -88,6 +91,7 @@ class PepperBot(commands.Bot):
         self.outbox = Outbox(self, self.db)
         self.source = PepperSource(self.session, self.db)
         self.digests = Digests(self.db, self.source, self.outbox)
+        self.notices = Notices(self, self.db, self.source, self.outbox)
 
         for cog in COGS:
             try:

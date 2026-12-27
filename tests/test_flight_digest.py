@@ -109,6 +109,7 @@ def test_flight_carried_over_from_the_old_bot_is_not_shown_again(sim: Sim) -> No
     sim.kill()
     offline_sql(
         sim,
+        "DROP TABLE notices",
         "DROP TABLE digest_runs",
         "DROP TABLE deliveries",
         "ALTER TABLE category_configs DROP COLUMN words",
@@ -116,7 +117,7 @@ def test_flight_carried_over_from_the_old_bot_is_not_shown_again(sim: Sim) -> No
         f"INSERT INTO sent_deals (deal_id, sent_at) VALUES ('{old.url}', '2027-01-11 08:00:00')",  # noqa: S608
     )
     sim.boot(f"{DAY} 07:30")
-    require(sim.sql("PRAGMA user_version") == [(5,)], "the database was not upgraded")
+    require(sim.sql("PRAGMA user_version") == [(6,)], "the database was not upgraded")
     sim.run_until(f"{DAY} 09:00")
     assert counts(sim, old, fresh) == [0, 1], f"digests left at {times(sim)}"
     keys = sim.sql("SELECT recipient, state FROM deliveries ORDER BY thread_id")

@@ -633,7 +633,9 @@ def test_waiting_deal_is_delivered_while_the_feed_is_blocked(sim: Sim) -> None:
     asked = [r for r in sim.site.requests[mark:] if r.path_qs.startswith("/rss")]
     statuses = {r.status for r in asked}
     assert statuses == {403}, f"expected only refused feed requests, saw {statuses}"
-    errors = [record.getMessage() for record in sim.logged("ERROR", since=blocked_at)]
+    # the owner cannot be told either, which is logged on its own
+    errors = [record.getMessage() for record in sim.logged("ERROR", since=blocked_at)
+              if record.name != "PepperBot.Notices"]
     assert len(errors) == len(asked), (
         f"expected one ERROR per feed request ({len(asked)}), saw {errors}"
     )

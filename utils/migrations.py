@@ -90,6 +90,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(3, "003_outbox.sql", rewrites_data=True, report=OUTBOX_REPORT),
     Migration(4, "004_timetable.sql"),
     Migration(5, "005_digest_words.sql"),
+    Migration(6, "006_notices.sql"),
 )
 
 

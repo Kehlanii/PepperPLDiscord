@@ -5,17 +5,16 @@ from typing import Any
 import pytest
 from support.clock import WARSAW
 from support.discord_api import OWNER_USER_ID
-from support.marks import failing
 from support.pepper import Deal
-from support.sim import Sim
+from support.sim import Sim, require
 from support.steps import add_schedule, words_option
 
 SLUG = "podzespoly-komputerowe"
 CHANNEL = 1001
 FLIGHT_CHANNEL = 1002
+TEAM_OWNER_ID = 5
 DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
-NOTICE_REASON = "design: the owner is not told about a broken source"
 BOT_CHECK_HTML = (
     "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
     "<body><p>Checking your browser</p></body></html>"
@@ -28,6 +27,16 @@ def notices(sim: Sim) -> list[Any]:
 
 def notice_times(sim: Sim) -> list[str]:
     return [message.at.astimezone(WARSAW).strftime("%Y-%m-%d %H:%M:%S") for message in notices(sim)]
+
+
+def notice_titles(sim: Sim) -> list[str]:
+    return [str(message.embeds[0]["title"]) for message in notices(sim)]
+
+
+def refuse_owner(sim: Sim) -> None:
+    sim.discord.fail(
+        "send", 403, 50007, "Cannot send messages to this user", user=OWNER_USER_ID
+    )
 
 
 def boot(sim: Sim, when: str) -> None:
@@ -73,13 +82,7 @@ def check_notice_texts(sim: Sim, source: str, state: str) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param("403", marks=failing(NOTICE_REASON), id="403"),
-        pytest.param("bot_check", marks=failing(NOTICE_REASON), id="bot_check"),
-    ],
-)
+@pytest.mark.parametrize("case", ["403", "bot_check"])
 def test_owner_is_told_once_about_a_blocked_feed(sim: Sim, case: str) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
@@ -121,7 +124,6 @@ def test_short_refusal_is_not_worth_a_message(sim: Sim) -> None:
     assert got == 0, f"{got} owner notices after a 35-minute 403 on the feed: {notice_times(sim)}"
 
 
-@failing(NOTICE_REASON)
 def test_owner_is_told_about_an_unreadable_feed(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
@@ -143,13 +145,7 @@ def test_owner_is_told_about_an_unreadable_feed(sim: Sim) -> None:
     check_notice_texts(sim, "feed", "unreadable")
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param("503", marks=failing(NOTICE_REASON), id="503"),
-        pytest.param("timeout", marks=failing(NOTICE_REASON), id="timeout"),
-    ],
-)
+@pytest.mark.parametrize("case", ["503", "timeout"])
 def test_owner_is_told_after_three_hours_of_errors(sim: Sim, case: str) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
@@ -173,7 +169,6 @@ def test_owner_is_told_after_three_hours_of_errors(sim: Sim, case: str) -> None:
     check_notice_texts(sim, "feed", "down")
 
 
-@failing(NOTICE_REASON)
 def test_owner_is_told_about_blocked_group_pages(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 08:30")
     sim.site.add(
@@ -208,7 +203,6 @@ def test_owner_is_told_about_blocked_group_pages(sim: Sim) -> None:
     check_notice_texts(sim, "group pages", "blocked")
 
 
-@failing(NOTICE_REASON)
 def test_owner_is_told_about_unreadable_group_pages(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 08:30")
     sim.site.add(
@@ -242,7 +236,6 @@ def test_owner_is_told_about_unreadable_group_pages(sim: Sim) -> None:
     check_notice_texts(sim, "group pages", "unreadable")
 
 
-@failing(NOTICE_REASON)
 def test_unreachable_owner_is_logged(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
@@ -260,4 +253,224 @@ def test_unreachable_owner_is_logged(sim: Sim) -> None:
     assert errors, (
         f"{len(errors)} ERROR records since the refused owner message at "
         f"{since.astimezone(WARSAW):%Y-%m-%d %H:%M:%S}, expected at least one"
+    )
+
+
+def test_refused_start_is_tried_again_after_six_hours(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.fail(403, "/rss")
+    refuse_owner(sim)
+    sim.run_until(f"{DAY_ONE} 11:40")
+    first = sim.discord.fault_hits.count("send")
+    assert first == 1, (
+        f"refused sends to the owner by 11:40: {first}, expected one; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    sim.run_until(f"{DAY_ONE} 17:10")
+    waiting = sim.discord.fault_hits.count("send")
+    assert waiting == 1, (
+        f"refused sends to the owner by 17:10: {waiting}, expected no retry before six hours; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    sim.discord.heal()
+    sim.run_until(f"{DAY_ONE} 17:30")
+    sent = [message.text for message in notices(sim)]
+    assert len(sent) == 1, (
+        f"owner notices by 17:30: {len(sent)}, expected the retried start; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    assert "blocked" in sent[0].lower(), f"the retried notice said {sent[0]!r}"
+    sim.run_until(f"{DAY_TWO} 00:30")
+    said = len(notices(sim))
+    assert said == 1, (
+        f"owner notices by {DAY_TWO} 00:30: {said}, expected the start only; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+
+
+def test_a_second_kind_of_problem_gives_one_more_start_and_one_end(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.feed_filters.append(drop_title)
+    sim.run_until(f"{DAY_ONE} 10:40")
+    starts = notice_titles(sim)
+    assert starts == [f"⚠️ Pepper: feed unreadable since {DAY_ONE} 10:15"], (
+        f"owner notices by 10:40: {starts}, expected the unreadable start only; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    sim.site.feed_filters.clear()
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY_ONE} 12:10")
+    both = notice_titles(sim)
+    expected = [
+        f"⚠️ Pepper: feed unreadable since {DAY_ONE} 10:15",
+        f"⚠️ Pepper: feed blocked since {DAY_ONE} 10:45",
+    ]
+    assert both == expected, (
+        f"owner notices by 12:10: {both}, expected one start per kind; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    sim.site.heal()
+    sim.run_until(f"{DAY_ONE} 18:10")
+    texts = [message.text for message in notices(sim)]
+    assert len(texts) == 3, (
+        f"owner notices by 18:10: {len(texts)}, expected one end message more; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    last = texts[-1]
+    assert "✅ Pepper: feed works again" in last, f"the last notice said {last!r}"
+    assert f"Was unreadable and blocked since {DAY_ONE} 10:15." in last, (
+        f"the end notice said {last!r}"
+    )
+
+
+def test_an_outage_whose_start_was_refused_still_gets_the_end(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.feed_filters.append(drop_title)
+    refuse_owner(sim)
+    sim.run_until(f"{DAY_ONE} 10:40")
+    refused = sim.discord.refused
+    assert refused, f"the start message was never attempted: {notice_times(sim)}"
+    sim.discord.heal()
+    sim.site.feed_filters.clear()
+    sim.run_until(f"{DAY_ONE} 11:00")
+    texts = [message.text for message in notices(sim)]
+    assert len(texts) == 1, (
+        f"owner notices after the outage: {len(texts)}, expected the end only; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    assert "✅ Pepper: feed works again" in texts[0], f"the notice said {texts[0]!r}"
+    assert f"Was unavailable since {DAY_ONE} 10:15." in texts[0], (
+        f"the end notice said {texts[0]!r}"
+    )
+    sim.run_until(f"{DAY_ONE} 18:00")
+    later = len(notices(sim))
+    assert later == 1, (
+        f"owner notices by 18:00: {later}, expected the end only, no retry of the start; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+
+
+def test_a_restart_between_start_and_end_repeats_nothing(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.feed_filters.append(drop_title)
+    sim.run_until(f"{DAY_ONE} 10:40")
+    before = notice_titles(sim)
+    assert len(before) == 1, (
+        f"owner notices before the restart: {before}, expected one start; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    sim.kill()
+    sim.boot(f"{DAY_ONE} 11:00")
+    sim.run_until(f"{DAY_ONE} 11:30")
+    after = len(notices(sim))
+    assert after == 1, (
+        f"owner notices after the restart: {after}, expected no repeat; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    sim.site.feed_filters.clear()
+    sim.run_until(f"{DAY_ONE} 12:10")
+    texts = [message.text for message in notices(sim)]
+    assert len(texts) == 2, (
+        f"owner notices after the feed healed: {len(texts)}, expected one end message more; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    assert "✅ Pepper: feed works again" in texts[-1], f"the last notice said {texts[-1]!r}"
+
+
+def test_a_team_application_tells_the_team_owner(sim: Sim) -> None:
+    app_payload = sim.discord.app_payload
+
+    def team_payload() -> dict[str, Any]:
+        payload = app_payload()
+        payload["team"] = {
+            "id": "700",
+            "name": "team",
+            "icon": None,
+            "owner_user_id": str(TEAM_OWNER_ID),
+            "members": [],
+        }
+        return payload
+
+    sim.monkeypatch.setattr(sim.discord, "app_payload", team_payload)
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.feed_filters.append(drop_title)
+    sim.run_until(f"{DAY_ONE} 10:40")
+    team = [message.text for message in sim.discord.sent(user=TEAM_OWNER_ID)]
+    owner = [message.text for message in sim.discord.sent(user=OWNER_USER_ID)]
+    assert len(team) == 1, f"messages to the team owner: {team}, expected one notice"
+    assert "feed unreadable" in team[0].lower(), f"the team owner got {team[0]!r}"
+    assert not owner, f"the application owner got {owner}, expected nothing"
+
+
+def test_one_503_on_a_group_page_alone_is_not_worth_a_message(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 08:30")
+    sim.site.add(
+        Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 07:00", groups=(SLUG,))
+    )
+    sim.run_until(f"{DAY_ONE} 08:50")
+    sim.site.fail(503, "/grupa")
+    mark = len(sim.site.requests)
+    sim.say(2, f"p group:{SLUG}")
+    asked = [
+        request
+        for request in sim.site.requests[mark:]
+        if request.path_qs.startswith(f"/grupa/{SLUG}")
+    ]
+    require(
+        len(asked) == 1 and asked[0].status == 503,
+        f"group page requests after the command: {[(r.path_qs, r.status) for r in asked]}",
+    )
+    sim.run_until(f"{DAY_ONE} 13:00")
+    requests = [
+        request for request in sim.site.requests[mark:] if request.path_qs.startswith("/grupa")
+    ]
+    assert len(requests) == 1, (
+        f"group page requests in the four hours after the 503:"
+        f" {[(r.path_qs, r.status) for r in requests]}, expected the one from the command"
+    )
+    got = len(notices(sim))
+    assert got == 0, f"{got} owner notices after one 503 on a group page: {notice_times(sim)}"
+
+
+def test_feed_blocked_and_recovered_titles_are_exact(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.fail(403, "/rss")
+    sim.run_until(f"{DAY_ONE} 11:40")
+    start = notices(sim)
+    assert len(start) == 1, (
+        f"owner notices by 11:40: {len(start)}, expected the start; "
+        f"notices arrived at {notice_times(sim)}"
+    )
+    sim.site.heal()
+    sim.run_until(f"{DAY_ONE} 18:00")
+    titles = notice_titles(sim)
+    expected = [
+        f"⚠️ Pepper: feed blocked since {DAY_ONE} 10:15",
+        "✅ Pepper: feed works again",
+    ]
+    assert titles == expected, (
+        f"owner notice titles were {titles}, expected {expected}; notices: {notice_times(sim)}"
+    )
+    description = str(notices(sim)[0].embeds[0]["description"])
+    expected_start = (
+        "Pepper refuses the bot. It asks again rarely and does not try to get around it."
+        "\n\nThe bot finds no new deals until this ends: no alerts, and digests only from"
+        " the group pages.\n\nYou get one more message when it is over."
+    )
+    assert description == expected_start, (
+        f"the start notice described {description!r}, expected {expected_start!r}"
+    )
+    description = str(notices(sim)[1].embeds[0]["description"])
+    expected_end = (
+        f"Was blocked since {DAY_ONE} 10:15.\n\n"
+        "Deals that came and went in the meantime were missed."
+    )
+    assert description == expected_end, (
+        f"the end notice described {description!r}, expected {expected_end!r}"
     )
