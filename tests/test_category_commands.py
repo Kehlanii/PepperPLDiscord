@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import pytest
+from support.clock import local
+from support.pepper import Deal
+from support.sim import Sim, require
+from support.steps import add_schedule, says_blocked_since
+
+from utils.deal import Deal as StoredDeal
+
+SLUG = "podzespoly-komputerowe"
+UNKNOWN_SLUG = "nie-ma-takiej-grupy"
+CHANNEL = 1001
+OTHER_CHANNEL = 1002
+ADMIN = 2
+MEMBER = 3
+DAY = "2027-01-12"
+NOW = f"{DAY} 09:00"
+
+
+def boot(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = str(OTHER_CHANNEL)
+    sim.env["FLIGHT_SCHEDULE_HOUR"] = "3"
+    sim.boot(NOW)
+
+
+def group_deal(
+    number: int,
+    *,
+    title: str | None = None,
+    temperature: float = 300,
+    price: float | None = 99.99,
+    expired: bool = False,
+) -> Deal:
+    return Deal(
+        id=1400000 + number,
+        title=title or f"Okazja numer {number}",
+        published=f"{DAY} 07:00",
+        temperature=temperature,
+        price=price,
+        groups=(SLUG,),
+        expired=expired,
+    )
+
+
+def configs(sim: Sim) -> list[tuple[Any, ...]]:
+    return sim.sql("SELECT * FROM category_configs ORDER BY id")
+
+
+def page_requests(sim: Sim, slug: str = SLUG) -> list[Any]:
+    return [
+        request.at
+        for request in sim.site.requests
+        if request.path_qs == f"/grupa/{slug}"
+    ]
+
+
+def said(sim: Sim, user: int, text: str, *, admin: bool = True) -> str:
+    mark = len(sim.discord.messages)
+    sim.say(user, text, admin=admin, channel=CHANNEL)
+    return "\n".join(
+        message.text for message in sim.discord.messages[mark:] if message.kind == "reply"
+    )
+
+
+def slashed(sim: Sim, user: int, command: str, *, admin: bool = True, **options: Any) -> str:
+    mark = len(sim.discord.messages)
+    require(
+        sim.slash(user, command, admin=admin, channel=CHANNEL, **options),
+        f"/{command} was not allowed for user {user}",
+    )
+    return "\n".join(
+        message.text
+        for message in sim.discord.messages[mark:]
+        if message.kind == "interaction"
+    )
+
+
+def preview(sim: Sim, way: str, slug: str = SLUG) -> str:
+    if way == "text":
+        return said(sim, ADMIN, f"p preview:{slug}")
+    return slashed(sim, ADMIN, "category preview", slug=slug)
+
+
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [
+        pytest.param(
+            "add",
+            {"slug": SLUG, "frequency": "daily", "time": "09:00"},
+            id="add",
+        ),
+        pytest.param("words", {"slug": SLUG, "words": "lampa"}, id="words"),
+        pytest.param("remove", {"slug": SLUG}, id="remove"),
+        pytest.param("trigger", {"slug": SLUG}, id="trigger"),
+        pytest.param("pause", {"slug": SLUG}, id="pause"),
+        pytest.param("resume", {"slug": SLUG}, id="resume"),
+    ],
+)
+def test_member_is_refused_by_every_category_command(
+    sim: Sim, command: str, options: dict[str, Any]
+) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    add_schedule(sim, f"{SLUG} daily 23:00 <#{CHANNEL}>")
+    before = configs(sim)
+    require(before, "the schedule was not added before the member tried")
+    mark = len(sim.logs)
+    answer = slashed(sim, MEMBER, f"category {command}", admin=False, **options)
+    assert "❌ Admin permission required." in answer, f"the member got {answer!r}"
+    assert configs(sim) == before, f"the member changed category_configs to {configs(sim)}"
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR, since=mark)]
+    assert not errors, f"the bot logged errors: {errors}"
+
+
+def test_unexpected_error_in_a_category_command_is_answered(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    add_schedule(sim, f"{SLUG} daily 23:00 <#{CHANNEL}>")
+
+    async def broken(guild_id: int, slug: str) -> dict[str, Any] | None:
+        raise RuntimeError("boom")
+
+    sim.monkeypatch.setattr(sim.bot.db, "get_category_by_slug", broken)
+    mark = len(sim.logs)
+    answer = slashed(sim, ADMIN, "category pause", slug=SLUG)
+    assert "⚠️ Unexpected error." in answer, f"the admin got {answer!r}"
+    records = sim.logged(logging.ERROR, since=mark)
+    assert len(records) == 1, f"logged records were {[r.getMessage() for r in records]}"
+    assert "boom" in records[0].getMessage(), f"the error says {records[0].getMessage()!r}"
+    assert records[0].exc_info is not None, "the error was logged without a traceback"
+
+
+class _DmMessage:
+    def __init__(self) -> None:
+        self.guild = None
+        self.author = object()
+        self.replies: list[tuple[str, float | None]] = []
+
+    async def reply(self, content: str, *, delete_after: float | None = None) -> None:
+        self.replies.append((content, delete_after))
+
+
+def test_direct_message_list_is_refused(sim: Sim) -> None:
+    boot(sim)
+    message = _DmMessage()
+    mark = len(sim.logs)
+    sim.call(
+        lambda bot: bot.get_cog("CategoriesCog").handle_cat_command(message, "cat list")
+    )
+    assert message.replies == [("❌ Admin only.", 10)], (
+        f"the person got {message.replies}"
+    )
+    errors = [record.getMessage() for record in sim.logged(logging.ERROR, since=mark)]
+    assert not errors, f"the bot logged errors: {errors}"
+
+
+def test_member_text_command_is_refused_in_a_guild(sim: Sim) -> None:
+    boot(sim)
+    answer = said(sim, MEMBER, "p cat list", admin=False)
+    assert answer == "❌ Admin only.", f"the member got {answer!r}"
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+def test_category_preview_shows_three_current_deals(sim: Sim, way: str) -> None:
+    boot(sim)
+    deals = [
+        group_deal(1, title="Karta graficzna RTX", temperature=300),
+        group_deal(2, title="Monitor Dell", temperature=150),
+        group_deal(3, title="Dysk SSD", temperature=500),
+        group_deal(4, title="Czwarta okazja", temperature=900),
+    ]
+    sim.site.add(*deals)
+    answer = preview(sim, way)
+    assert f"✅ Preview: {SLUG}" in answer, f"the bot answered {answer!r}"
+    assert "Latest 3 deals:" in answer, f"the bot answered {answer!r}"
+    for shown in (deals[0], deals[2], deals[3]):
+        assert shown.title in answer, f"deal {shown.id} is missing from {answer!r}"
+    assert deals[1].title not in answer, f"a fourth deal was shown in {answer!r}"
+    assert "💰 99.99 zł" in answer, f"the price is missing from {answer!r}"
+    assert "🔥 300°" in answer, f"the temperature is missing from {answer!r}"
+    assert "🪐 Amazon.pl" in answer, f"the merchant is missing from {answer!r}"
+    footer = (
+        f"Add with: p cat add:{SLUG} ..."
+        if way == "text"
+        else f"Add with: /category add {SLUG} ..."
+    )
+    assert footer in answer, f"the footer is missing from {answer!r}"
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+def test_category_preview_cuts_only_long_titles(sim: Sim, way: str) -> None:
+    boot(sim)
+    long_title = "Bardzo dlugi tytul okazji z wieloma slowami " * 2
+    short_title = "Krotki tytul"
+    sim.site.add(
+        group_deal(1, title=long_title, temperature=300),
+        group_deal(2, title=short_title, temperature=100),
+    )
+    answer = preview(sim, way)
+    assert f"{long_title.strip()[:59]}…" in answer, (
+        f"the long title was not cut to 60 characters in {answer!r}"
+    )
+    assert short_title in answer, f"the short title is missing from {answer!r}"
+    assert f"{short_title}…" not in answer, f"the short title was cut in {answer!r}"
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+def test_category_preview_of_a_deal_without_temperature_or_price(
+    sim: Sim, way: str
+) -> None:
+    boot(sim)
+
+    async def group(slug: str, *, for_digest: bool = False) -> list[StoredDeal]:
+        return [
+            StoredDeal(
+                thread_id=1400100,
+                title="Tajemnicza okazja",
+                link="https://www.pepper.pl/promocje/tajemnicza-okazja-1400100",
+                posted_at=local(f"{DAY} 07:00"),
+                price=None,
+                temperature=None,
+                merchant=None,
+            )
+        ]
+
+    sim.monkeypatch.setattr(sim.bot.source, "group", group)
+    answer = preview(sim, way)
+    assert "Tajemnicza okazja" in answer, f"the bot answered {answer!r}"
+    assert "price not given" in answer, f"the price is missing from {answer!r}"
+    assert "None" not in answer, f"the bot answered {answer!r}"
+    assert "0°" not in answer, f"the bot answered {answer!r}"
+    assert "°" not in answer, f"an unknown temperature was shown in {answer!r}"
+    assert "🪐" not in answer, f"an unknown merchant was shown in {answer!r}"
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+@pytest.mark.parametrize("slug", [UNKNOWN_SLUG, "a" * 60])
+def test_category_preview_of_an_unknown_group(sim: Sim, way: str, slug: str) -> None:
+    boot(sim)
+    answer = preview(sim, way, slug)
+    assert answer == f"❌ **{slug[:50]}** not found on Pepper.pl", (
+        f"the bot answered {answer!r}"
+    )
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+def test_category_preview_with_only_expired_deals(sim: Sim, way: str) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1, expired=True))
+    answer = preview(sim, way)
+    assert answer == f"✅ Found: **{SLUG}**\n📭 No deals currently.", (
+        f"the bot answered {answer!r}"
+    )
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+def test_category_preview_says_when_the_pages_are_blocked(sim: Sim, way: str) -> None:
+    boot(sim)
+    sim.site.fail(403, "/grupa")
+    answer = preview(sim, way)
+    asked = page_requests(sim)
+    require(len(asked) == 1, f"the group page was asked {len(asked)} times: {asked}")
+    assert says_blocked_since(answer, asked[0]), f"the bot answered {answer!r}"
+    assert f"**{SLUG}** cannot be checked now." in answer, f"the bot answered {answer!r}"
+    assert "not found" not in answer, f"the bot answered {answer!r}"
+    again = preview(sim, way)
+    assert len(page_requests(sim)) == 1, "the blocked page was asked a second time"
+    assert says_blocked_since(again, asked[0]), f"the bot answered {again!r}"
+
+
+def test_text_add_takes_the_channel_only_from_the_guild(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    refused = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#4242>")
+    assert refused == "❌ Channel not found. Use #channel mention.", (
+        f"the bot answered {refused!r}"
+    )
+    assert configs(sim) == [], "a category was created for a foreign channel"
+    accepted = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{OTHER_CHANNEL}>")
+    assert "✅ Added:" in accepted, f"the bot answered {accepted!r}"
+    assert sim.sql("SELECT slug FROM category_configs") == [(SLUG,)]
+
+
+def test_category_group_is_guild_only(sim: Sim) -> None:
+    boot(sim)
+    [group] = [entry for entry in sim.discord.commands if entry.get("name") == "category"]
+    assert group.get("dm_permission") is False, f"the group is {group}"
+
+
+def test_trigger_says_when_the_digest_channel_is_missing(sim: Sim) -> None:
+    boot(sim)
+
+    async def add_category(bot: Any) -> None:
+        await bot.db.add_category_config(
+            guild_id=bot.guilds[0].id, slug=SLUG, channel_id=4242,
+            schedule_type="daily", schedule_time="23:00",
+        )
+
+    sim.call(add_category)
+    sim.discord.fail("fetch_channel", 404, 10003, "Unknown Channel")
+    answer = said(sim, ADMIN, f"p cat run:{SLUG}")
+    assert "⚠️ Channel not found." in answer, f"the bot answered {answer!r}"

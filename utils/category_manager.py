@@ -68,56 +68,55 @@ def words_text(slug: str, stored: str | None) -> str:
     return words.text
 
 
-async def validate_slug(source: PepperSource, slug: str) -> tuple[bool, str | None]:
-    """Raises SourceUnavailable when the page cannot be read."""
+async def validate_slug(source: PepperSource, slug: str) -> str | None:
+    """The refusal, or None when the slug exists. Raises SourceUnavailable when unreadable."""
     if not _SLUG_RE.match(slug) or len(slug) > 50:
-        return False, "Invalid slug. Lowercase letters, numbers, hyphens only (max 50)."
+        return "Invalid slug. Lowercase letters, numbers, hyphens only (max 50)."
     try:
         deals = await source.group(slug, for_digest=True)
     except UnknownGroup:
         deals = []
     if deals:
-        return True, None
-    return False, f"Category '{slug}' not found on Pepper.pl"
+        return None
+    return f"Category '{slug}' not found on Pepper.pl"
 
 
 async def validate_channel(
     bot: discord.Client, channel: discord.TextChannel,
-) -> tuple[bool, str | None]:
+) -> str | None:
     perms = channel.permissions_for(channel.guild.me)
     if not perms.send_messages:
-        return False, f"Missing 'Send Messages' in {channel.mention}"
+        return f"Missing 'Send Messages' in {channel.mention}"
     if not perms.embed_links:
-        return False, f"Missing 'Embed Links' in {channel.mention}"
-    return True, None
+        return f"Missing 'Embed Links' in {channel.mention}"
+    return None
 
 
 def parse_schedule(
     frequency: str, time: str, day: str | None = None, date: int | None = None,
-) -> tuple[bool, dict | None, str | None]:
+) -> dict[str, Any] | str:
     if not _TIME_RE.match(time):
-        return False, None, "Time must be HH:MM format (e.g., 09:00)"
+        return "Time must be HH:MM format (e.g., 09:00)"
 
     freq = frequency.lower()
     if freq not in _VALID_FREQUENCIES:
-        return False, None, f"Frequency must be one of: {', '.join(_VALID_FREQUENCIES)}"
+        return f"Frequency must be one of: {', '.join(_VALID_FREQUENCIES)}"
 
     if freq in ("weekly", "biweekly") and not day:
-        return False, None, f"{freq} requires a day (e.g., monday)"
+        return f"{freq} requires a day (e.g., monday)"
 
     if freq == "monthly":
         if not date:
-            return False, None, "Monthly requires a date (1-31)"
+            return "Monthly requires a date (1-31)"
         if not 1 <= date <= 31:
-            return False, None, "Date must be 1-31"
+            return "Date must be 1-31"
 
     if day and day.lower() not in WEEKDAYS:
-        return False, None, f"Day must be one of: {', '.join(WEEKDAYS)}"
+        return f"Day must be one of: {', '.join(WEEKDAYS)}"
 
-    schedule = {
+    return {
         "type": freq,
         "time": time,
         "day": day.lower() if day else None,
         "date": date,
     }
-    return True, schedule, None
