@@ -1,5 +1,4 @@
 import logging
-import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -15,7 +14,7 @@ from utils.deal import Deal
 from utils.digest_content import digest_embed, outage
 from utils.embeds import cut, safe_delete, temperature_icon
 from utils.permissions import answer_command_error, is_admin
-from utils.pricing import price_label
+from utils.pricing import parse_cap, price_label, price_text
 from utils.source import SourceUnavailable, UnknownGroup
 from utils.timetable import WEEKDAYS
 from utils.words import DigestWords, words_for
@@ -33,7 +32,7 @@ _PREVIEW_DEALS = 3
 _TITLE_WIDTH = 60
 _ECHO_WIDTH = 100
 _INTEGER = re.compile(r"[0-9]+")
-_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+")
+_ADD_EXAMPLE = "p cat add:slug daily 09:00 #channel min:100 max:500"
 
 
 @dataclass(frozen=True)
@@ -41,6 +40,7 @@ class _Created:
     slug: str
     words: str
     schedule: str
+    limits: str
     warning: str | None = None
 
 
@@ -48,13 +48,21 @@ def _not_found(slug: str) -> str:
     return f"⚠️ **{cut(slug, _ECHO_WIDTH)}** not found."
 
 
-def _parse_number(raw: str, *, integer: bool) -> int | float | None:
-    if (_INTEGER if integer else _NUMBER).fullmatch(raw) is None:
-        return None
-    if integer:
-        return int(raw)
-    value = float(raw)
-    return value if math.isfinite(value) else None
+def _parse_number(raw: str) -> int | None:
+    return int(raw) if _INTEGER.fullmatch(raw) else None
+
+
+def _is_mention(word: str) -> bool:
+    return word.startswith("<#") and word.endswith(">")
+
+
+def _limits_text(min_temp: int | None, max_price: float | None) -> str:
+    parts = []
+    if min_temp:
+        parts.append(f"🌡️ Min: {min_temp}°")
+    if max_price:
+        parts.append(f"💰 Max: {price_text(max_price)}")
+    return " | ".join(parts)
 
 
 def _guild_id(interaction: discord.Interaction) -> int:
@@ -208,6 +216,7 @@ class CategoriesCog(commands.Cog):
             slug=slug,
             words=catmgr.words_text(slug, words),
             schedule=catmgr.format_schedule(stored_schedule),
+            limits=_limits_text(min_temp, max_price),
             warning=warning,
         )
 
@@ -254,12 +263,8 @@ class CategoriesCog(commands.Cog):
         )
         for i, cat in enumerate(categories, 1):
             emoji = catmgr.get_category_emoji(cat["slug"])
-            filters = []
-            if cat.get("min_temperature", 0) > 0:
-                filters.append(f"🌡️ Min: {cat['min_temperature']}°")
-            if cat.get("max_price"):
-                filters.append(f"💰 Max: {cat['max_price']} zł")
-            filter_str = " | ".join(filters) or "No filters"
+            limits = _limits_text(cat.get("min_temperature"), cat.get("max_price"))
+            filter_str = limits or "No filters"
             sched = catmgr.format_schedule(cat)
             icon = "✅" if cat["status"] == "active" else "⏸️"
             words = cut(f"🔎 {catmgr.words_text(cat['slug'], cat['words'])}", words_width)
@@ -338,7 +343,7 @@ class CategoriesCog(commands.Cog):
         # only of this server: its admins have no say in another
         channel: discord.TextChannel | None = None
         for word in parts:
-            if word.startswith("<#") and word.endswith(">"):
+            if _is_mention(word):
                 try:
                     found = guild.get_channel(int(word[2:-1]))
                 except ValueError:
@@ -357,25 +362,27 @@ class CategoriesCog(commands.Cog):
         date: int | None = None
         min_temp = 0
         max_price: float | None = None
-        for part in parts:
+        for index, part in enumerate(parts):
+            if index < 3 or _is_mention(part):
+                continue
             if part.startswith("min:"):
-                parsed = _parse_number(part[4:], integer=True)
+                parsed = _parse_number(part[4:])
                 if parsed is None:
                     await message.reply(
                         f"❌ Cannot read `{cut(part, 30)}`. Example: `min:100`",
                         delete_after=10,
                     )
                     return
-                min_temp = int(parsed)
+                min_temp = parsed
             elif part.startswith("max:"):
-                parsed = _parse_number(part[4:], integer=False)
-                if parsed is None:
+                cap = parse_cap(part[4:])
+                if cap is None:
                     await message.reply(
                         f"❌ Cannot read `{cut(part, 30)}`. Example: `max:500`",
                         delete_after=10,
                     )
                     return
-                max_price = float(parsed)
+                max_price = cap
             elif part.lower() in WEEKDAYS:
                 day = part.lower()
             elif (
@@ -384,6 +391,12 @@ class CategoriesCog(commands.Cog):
                 and 1 <= int(part) <= 31
             ):
                 date = int(part)
+            else:
+                await message.reply(
+                    f"❌ Cannot read `{cut(part, 30)}`. Example: `{_ADD_EXAMPLE}`",
+                    delete_after=10,
+                )
+                return
 
         created = await self._validate_and_create(
             guild.id, slug, channel,
@@ -394,9 +407,10 @@ class CategoriesCog(commands.Cog):
             return
 
         emoji = catmgr.get_category_emoji(created.slug)
+        limits = f"\n{created.limits}" if created.limits else ""
         await message.reply(
             f"✅ Added: {emoji} **{created.slug}**\n"
-            f"📅 {created.schedule}\n📍 {channel.mention}\n"
+            f"📅 {created.schedule}\n📍 {channel.mention}{limits}\n"
             f"🔎 {created.words}" + (f"\n{created.warning}" if created.warning else ""),
             delete_after=30,
         )
@@ -523,7 +537,7 @@ class CategoriesCog(commands.Cog):
             )
         if max_price:
             embed.add_field(
-                name="💰 Max Price", value=f"{max_price} zł", inline=True,
+                name="💰 Max Price", value=str(price_text(max_price)), inline=True,
             )
         embed.add_field(name="🔎 Words", value=created.words, inline=False)
         if created.warning:

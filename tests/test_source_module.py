@@ -968,6 +968,7 @@ def test_server_error_on_page_is_down_and_next_call_asks_again(sim: Sim) -> None
     fields = (down.state, down.failures, down.next_attempt)
     assert fields == ("down", 1, None), f"pages status after 503 was {down}"
     sim.site.heal()
+    sim.run_for(minutes=6)
     mark = len(sim.site.requests)
     deals = sim.call(lambda bot: bot.source.group(SLUG))
     assert [item.thread_id for item in deals] == [deal.id], (
@@ -1428,4 +1429,150 @@ def test_two_group_commands_ask_both_pages(sim: Sim) -> None:
     paths = [request.path_qs for request in page_requests(sim, mark)]
     assert paths == [f"/grupa/{SLUG}", "/grupa/monitory"], (
         f"two group commands asked {paths}"
+    )
+
+
+def test_fifty_hot_commands_share_one_failed_page_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(500, "/")
+    mark_requests = len(sim.site.requests)
+    mark_messages = len(sim.discord.messages)
+    for _ in range(50):
+        payload = sim.discord.gateway_message_payload(
+            3, "p hot", admin=False, channel_id=CHANNEL
+        )
+        sim.bot._connection.parse_message_create(payload)
+    sim.run_for(minutes=1)
+    asked = page_requests(sim, mark_requests)
+    assert len(asked) == 1, (
+        f"fifty p hot commands made {len(asked)} page requests:"
+        f" {[(request.path_qs, request.status) for request in asked]}"
+    )
+    replies = [
+        message.text
+        for message in sim.discord.messages[mark_messages:]
+        if message.kind == "reply"
+    ]
+    assert len(replies) == 50, (
+        f"fifty p hot commands got {len(replies)} replies:"
+        f" {[text[:80] for text in replies]}"
+    )
+    unanswerable = [text for text in replies if "no answer" not in text]
+    assert not unanswerable, (
+        f"{len(unanswerable)} of the 50 replies did not say Pepper does not answer:"
+        f" {[text[:80] for text in unanswerable]}"
+    )
+    assert pages_status(sim).failures == 1, (
+        f"fifty p hot commands counted {pages_status(sim).failures} failures"
+    )
+
+
+def test_fifty_hot_commands_share_one_unreadable_page_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.replace(NEW_LAYOUT_HTML, "/")
+    mark_requests = len(sim.site.requests)
+    mark_messages = len(sim.discord.messages)
+    for _ in range(50):
+        payload = sim.discord.gateway_message_payload(
+            3, "p hot", admin=False, channel_id=CHANNEL
+        )
+        sim.bot._connection.parse_message_create(payload)
+    sim.run_for(minutes=1)
+    asked = page_requests(sim, mark_requests)
+    assert len(asked) == 1, (
+        f"fifty p hot commands on an unreadable page made {len(asked)} requests:"
+        f" {[(request.path_qs, request.status) for request in asked]}"
+    )
+    replies = [
+        message.text
+        for message in sim.discord.messages[mark_messages:]
+        if message.kind == "reply"
+    ]
+    assert len(replies) == 50, (
+        f"fifty p hot commands on an unreadable page got {len(replies)} replies:"
+        f" {[text[:80] for text in replies]}"
+    )
+    unanswerable = [text for text in replies if "cannot read" not in text]
+    assert not unanswerable, (
+        f"{len(unanswerable)} of the 50 replies did not say the bot cannot read them:"
+        f" {[text[:80] for text in unanswerable]}"
+    )
+
+
+def test_two_group_commands_for_an_unknown_group_make_one_request(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    mark_requests = len(sim.site.requests)
+    mark_messages = len(sim.discord.messages)
+    sim.say(3, "p group:nie-ma")
+    sim.say(3, "p group:nie-ma")
+    asked = page_requests(sim, mark_requests)
+    assert [(request.path_qs, request.status) for request in asked] == [
+        ("/grupa/nie-ma", 404)
+    ], (
+        f"two commands for an unknown group made"
+        f" {[(request.path_qs, request.status) for request in asked]}"
+    )
+    replies = [
+        message.text
+        for message in sim.discord.messages[mark_messages:]
+        if message.kind == "reply"
+    ]
+    assert replies == ["❌ Pepper.pl has no group **nie-ma**."] * 2, (
+        f"two commands for an unknown group got replies {replies}"
+    )
+
+
+def test_digest_asks_a_page_a_command_failed_a_minute_before(sim: Sim) -> None:
+    sim.env["FLIGHT_CHANNEL_ID"] = "9999"
+    sim.boot(f"{DAY} 08:30")
+    sim.site.add(Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 08:20", groups=(SLUG,)))
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.run_until(f"{DAY} 08:59")
+    sim.site.fail(503, "/grupa")
+    mark = len(sim.site.requests)
+    sim.say(3, f"p group:{SLUG}")
+    command = page_requests(sim, mark)
+    assert [(request.path_qs, request.status) for request in command] == [
+        (f"/grupa/{SLUG}", 503)
+    ], f"the command made {[(request.path_qs, request.status) for request in command]}"
+    mark = len(sim.site.requests)
+    sim.run_until(f"{DAY} 09:05")
+    digest = page_requests(sim, mark)
+    assert [(request.path_qs, request.status) for request in digest] == [
+        (f"/grupa/{SLUG}", 503)
+    ], (
+        f"the digest made {[(request.path_qs, request.status) for request in digest]},"
+        " expected one request"
+    )
+
+
+def test_failed_page_command_asks_again_after_six_minutes(sim: Sim) -> None:
+    sim.boot(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 10:01")
+    sim.site.fail(503, "/grupa")
+    mark = len(sim.site.requests)
+    sim.say(3, f"p group:{SLUG}")
+    first = page_requests(sim, mark)
+    assert [(request.path_qs, request.status) for request in first] == [
+        (f"/grupa/{SLUG}", 503)
+    ], f"the first command made {[(request.path_qs, request.status) for request in first]}"
+    mark = len(sim.site.requests)
+    sim.say(3, f"p group:{SLUG}")
+    within = page_requests(sim, mark)
+    assert not within, (
+        f"p group:{SLUG} a few seconds later asked again:"
+        f" {[(request.path_qs, request.status) for request in within]}"
+    )
+    sim.run_for(minutes=6)
+    mark = len(sim.site.requests)
+    sim.say(3, f"p group:{SLUG}")
+    later = page_requests(sim, mark)
+    assert [(request.path_qs, request.status) for request in later] == [
+        (f"/grupa/{SLUG}", 503)
+    ], (
+        f"p group:{SLUG} after six minutes made"
+        f" {[(request.path_qs, request.status) for request in later]}, expected one request"
     )

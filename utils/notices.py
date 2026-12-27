@@ -144,7 +144,7 @@ class Notices:
         since = status.since
         assert since is not None
         row = await self._read(key)
-        if row is None:
+        if row is None or (not row.told and row.since != since):
             row = _Notice(since, ())
             await self._store(key, row)
         if state in row.told or self._must_wait(key, state):
@@ -223,7 +223,7 @@ class Notices:
         async with self.db.transaction() as conn:
             await conn.execute(
                 "INSERT INTO notices (source, since, told) VALUES (?, ?, ?) "
-                "ON CONFLICT(source) DO UPDATE SET told = excluded.told",
+                "ON CONFLICT(source) DO UPDATE SET since = excluded.since, told = excluded.told",
                 (key, row.since.timestamp(), ",".join(row.told)),
             )
 

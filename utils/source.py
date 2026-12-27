@@ -258,7 +258,7 @@ class PepperSource:
         self.gate = RequestGate()
         self.first_poll = asyncio.Event()
         self._locks = {key: asyncio.Lock() for key in ("feed", "pages")}
-        self._pages: dict[str, tuple[float, Parsed]] = {}
+        self._pages: dict[str, tuple[float, Parsed | SourceUnavailable | UnknownGroup]] = {}
         self._failed_page: str | None = None
 
     async def new_deals(
@@ -346,7 +346,12 @@ class PepperSource:
                 return kept
             old = await self._read_row(source.key)
             await self._wait_or_refuse(source, old, ask_blocked=not for_command)
-            answer = await self._fetch(url, parse, group_page=group_page)
+            try:
+                answer = await self._fetch(url, parse, group_page=group_page)
+            except UnknownGroup as exc:
+                if source is _PAGES:
+                    self._keep_page(url, exc)
+                raise
             if answer.state == "ok" and answer.parsed is not None and answer.parsed.skipped:
                 logger.warning(
                     "%s skipped %d deals: %s",
@@ -360,28 +365,39 @@ class PepperSource:
                     row = replace(row, failures=old.failures)
                 self._failed_page = None if answer.state == "ok" else url
                 if answer.parsed is not None:
-                    self._keep_page(url, answer.sent_at, answer.parsed)
+                    self._keep_page(url, answer.parsed)
             async with self.db.transaction():
                 if answer.state == "ok" and store is not None and answer.parsed is not None:
                     await store(answer.parsed, answer.sent_at, old)
                 await self._write_row(source.key, row)
             _report(source, old, row, answer)
             if answer.state != "ok":
-                raise SourceUnavailable(
+                error = SourceUnavailable(
                     source.name, cast(Problem, row.state), _from_stamp(row.since)
                 )
+                if source is _PAGES and row.state != "blocked":
+                    self._keep_page(url, error)
+                raise error
             if answer.parsed is None:
                 raise RuntimeError("readable answer without deals")
             return answer.parsed
 
     def _kept_page(self, url: str) -> Parsed | None:
-        stamp, parsed = self._pages.get(url, (0.0, None))
-        return parsed if _now().timestamp() - stamp < _REUSE_PAGE else None
+        entry = self._pages.get(url)
+        if entry is None:
+            return None
+        stamp, kept = entry
+        if asyncio.get_running_loop().time() - stamp >= _REUSE_PAGE:
+            return None
+        if isinstance(kept, Parsed):
+            return kept
+        raise kept.with_traceback(None)
 
-    def _keep_page(self, url: str, stamp: float, parsed: Parsed) -> None:
-        cutoff = _now().timestamp() - _REUSE_PAGE
-        self._pages = {key: kept for key, kept in self._pages.items() if kept[0] > cutoff}
-        self._pages[url] = (stamp, parsed)
+    def _keep_page(self, url: str, kept: Parsed | SourceUnavailable | UnknownGroup) -> None:
+        now = asyncio.get_running_loop().time()
+        cutoff = now - _REUSE_PAGE
+        self._pages = {key: entry for key, entry in self._pages.items() if entry[0] > cutoff}
+        self._pages[url] = (now, kept)
 
     async def _wait_or_refuse(
         self, source: _Source, row: _Row | None, *, ask_blocked: bool = True

@@ -579,3 +579,32 @@ def test_an_end_after_a_longer_outage_is_tried_afresh(sim: Sim) -> None:
     sim.run_until(f"{DAY_THREE} 14:40")
     ends = [message for message in notices(sim) if "works again" in message.text]
     assert len(ends) == 1, f"owner notices: {notice_titles(sim)}"
+
+
+def test_a_second_outage_after_a_refused_end_keeps_its_own_start(sim: Sim) -> None:
+    boot(sim, f"{DAY_ONE} 10:00")
+    sim.run_until(f"{DAY_ONE} 10:05")
+    sim.site.feed_filters.append(drop_title)
+    refuse_owner(sim)
+    sim.run_until(f"{DAY_ONE} 10:40")
+    sim.site.feed_filters.clear()
+    sim.run_until(f"{DAY_ONE} 10:50")
+    sim.site.feed_filters.append(drop_title)
+    sim.discord.heal()
+    sim.run_until(f"{DAY_ONE} 11:20")
+    titles = notice_titles(sim)
+    assert titles == [f"⚠️ Pepper: feed unreadable since {DAY_ONE} 11:00"], (
+        f"owner notices after the second outage began: {titles};"
+        f" notices arrived at {notice_times(sim)}"
+    )
+    sim.site.feed_filters.clear()
+    sim.run_until(f"{DAY_ONE} 11:50")
+    texts = [message.text for message in notices(sim)]
+    assert len(texts) == 2, (
+        f"owner notices after the second outage: {len(texts)}, expected the start and the end;"
+        f" notices arrived at {notice_times(sim)}"
+    )
+    assert "✅ Pepper: feed works again" in texts[-1], f"the last notice said {texts[-1]!r}"
+    assert f"Was unreadable since {DAY_ONE} 11:00." in texts[-1], (
+        f"the end notice said {texts[-1]!r}, expected the start of the second outage"
+    )

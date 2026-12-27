@@ -2,7 +2,6 @@ import asyncio
 import datetime
 import logging
 import math
-import re
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -15,7 +14,7 @@ from utils.deal import Deal
 from utils.embeds import safe_delete, temperature_icon
 from utils.outbox import PERSON_MAX_AGE, person
 from utils.permissions import answer_command_error
-from utils.pricing import price_label
+from utils.pricing import parse_cap, price_label
 from utils.shutdown import LET_END, finish
 from utils.source import SourceUnavailable
 
@@ -27,10 +26,6 @@ logger = logging.getLogger("PepperBot.AlertsCog")
 REPORT_AGE = datetime.timedelta(days=7)
 # how long a check waits for its deliveries; they go on afterwards
 DELIVERY_WAIT = datetime.timedelta(minutes=2)
-_CURRENCY = re.compile(r"(?:zł|zl|pln)\s*$", re.IGNORECASE)
-# three digits after a separator are thousands: "1.299" is not 1 zł
-_THOUSANDS = re.compile(r"[1-9][0-9]{0,2}(?:[.,][0-9]{3})+")
-_AMOUNT = re.compile(r"(?:[0-9]+|[1-9][0-9]{0,2}(?:\s[0-9]{3})+)(?:[.,][0-9]{1,2})?")
 _BAD_PRICE = "❌ Cannot read the price. Example: `p watch:ryzen < 100`"
 _BAD_PRICE_PL = "❌ Nieprawidłowa cena. Podaj liczbę od 0 wzwyż."
 _TITLE_CUT = 70
@@ -313,13 +308,8 @@ class AlertsCog(commands.Cog):
         query, separator, raw = text.partition("<")
         if not separator:
             return query.strip(), None
-        amount = _CURRENCY.sub("", raw).strip()
-        if _THOUSANDS.fullmatch(amount):
-            amount = re.sub("[.,]", "", amount)
-        elif _AMOUNT.fullmatch(amount) is None:
-            raise ValueError(f"unreadable price: {raw!r}")
-        price = float("".join(amount.split()).replace(",", "."))
-        if not math.isfinite(price):
+        price = parse_cap(raw)
+        if price is None:
             raise ValueError(f"unreadable price: {raw!r}")
         return query.strip(), price
 
