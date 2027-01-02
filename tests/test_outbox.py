@@ -1369,14 +1369,13 @@ def test_repeated_rate_limits_leave_one_message(sim: Sim, kind: str) -> None:
 
 
 OLD_POST = datetime.datetime(2027, 1, 2, 9, 0, tzinfo=datetime.timezone.utc)
-HELD_REASON = "older deals wait for the group feed"
 STALE_LINE = "expired for category:1: posted before 2027-01-05 10:30 and no longer offered, "
 
 
-def age_limit(sim: Sim, *, hold: bool = False) -> Any:
+def age_limit(sim: Sim) -> Any:
     """Posted over a week before 10:30 and not offered since 10:30."""
     now = datetime.datetime(2027, 1, 12, 9, 30, tzinfo=datetime.timezone.utc)
-    return module(sim, "outbox").AgeLimit(now - datetime.timedelta(days=7), now, hold)
+    return module(sim, "outbox").AgeLimit(now - datetime.timedelta(days=7), now)
 
 
 def old_deal(sim: Sim, thread_id: int) -> Any:
@@ -1443,21 +1442,19 @@ def test_a_stale_deal_with_unknown_offer_time_expires(sim: Sim) -> None:
     assert states(sim) == {1400001: "expired"}, f"states were {states(sim)}"
 
 
-@pytest.mark.parametrize("hold", [False, True])
-def test_an_old_deal_offered_again_is_sent(sim: Sim, hold: bool) -> None:
+def test_an_old_deal_offered_again_is_sent(sim: Sim) -> None:
     recipient = boot_with(sim, [1400001])
     sim.run_for(hours=1)
     offer(sim, recipient, [old_deal(sim, 1400001)])
-    result = flush(sim, recipient, limit=age_limit(sim, hold=hold))
+    result = flush(sim, recipient, limit=age_limit(sim))
     assert (result.sent, result.waiting, result.reason) == (1, 0, None), f"Flushed was {result}"
     check_once(sim, [1400001], channel=CHANNEL)
 
 
-@pytest.mark.parametrize("hold", [False, True])
-def test_a_new_deal_offered_long_ago_is_sent(sim: Sim, hold: bool) -> None:
+def test_a_new_deal_offered_long_ago_is_sent(sim: Sim) -> None:
     recipient = boot_with(sim, [1400001], fresh=(1400001,))
     sim.run_for(hours=1)
-    result = flush(sim, recipient, limit=age_limit(sim, hold=hold))
+    result = flush(sim, recipient, limit=age_limit(sim))
     assert (result.sent, result.waiting, result.reason) == (1, 0, None), f"Flushed was {result}"
     check_once(sim, [1400001], channel=CHANNEL)
 
@@ -1495,58 +1492,6 @@ def test_an_offer_during_the_expiry_keeps_the_deal(sim: Sim) -> None:
     assert result.sent == 1, f"Flushed was {result}, expected the deal sent"
 
 
-def test_hold_keeps_a_stale_deal_until_a_flush_without_it(sim: Sim) -> None:
-    recipient = boot_with(sim, [1400001])
-    sim.run_for(hours=1)
-    before = sim.sql("SELECT * FROM deliveries")
-    mark = len(sim.logs)
-    calls: list[tuple[str, str]] = []
-    record_bodies(sim, calls)
-    result = flush(sim, recipient, limit=age_limit(sim, hold=True))
-    assert (result.sent, result.waiting, result.reason) == (0, 1, HELD_REASON), (
-        f"Flushed was {result}"
-    )
-    assert calls == [], f"requests were made for a held deal: {calls}"
-    assert sim.sql("SELECT * FROM deliveries") == before, "the held row changed"
-    assert expiry_lines(sim, mark) == []
-
-    result = flush(sim, recipient, limit=age_limit(sim))
-    assert (result.sent, result.waiting, result.reason) == (0, 0, None), f"Flushed was {result}"
-    assert expiry_lines(sim, mark) == [f"deal 1400001 {STALE_LINE}never tried"]
-    assert not sim.discord.sent(channel=CHANNEL), "a stale deal was sent"
-
-
-def test_hold_sends_the_other_deals(sim: Sim) -> None:
-    recipient = boot_with(sim, [1400001, 1400002], fresh=(1400002,))
-    sim.run_for(hours=1)
-    result = flush(sim, recipient, limit=age_limit(sim, hold=True))
-    assert (result.sent, result.waiting, result.reason) == (1, 1, HELD_REASON), (
-        f"Flushed was {result}"
-    )
-    assert states(sim) == {1400001: "waiting", 1400002: "sent"}, f"states were {states(sim)}"
-    check_once(sim, [1400002], channel=CHANNEL)
-    assert not delivered_messages(sim, 1400001, channel=CHANNEL), "the held deal was sent"
-
-
-@pytest.mark.parametrize("status", [403, 503])
-def test_hold_does_not_hide_why_the_flush_stopped(sim: Sim, status: int) -> None:
-    recipient = boot_with(sim, [1400001, 1400002], fresh=(1400002,))
-    sim.run_for(hours=1)
-    sim.discord.fail("send", status, 50013, "no", channel=CHANNEL)
-    result = flush(sim, recipient, limit=age_limit(sim, hold=True))
-    assert (result.sent, result.waiting) == (0, 2), f"Flushed was {result}"
-    assert str(status) in result.reason, f"the reason was {result.reason!r}"
-
-
-def test_hold_does_not_hide_a_refused_deal(sim: Sim) -> None:
-    recipient = boot_with(sim, [1400001, 1400002], fresh=(1400002,))
-    sim.run_for(hours=1)
-    fail_posts_showing(sim, 1400002, 400, 240000)
-    result = flush(sim, recipient, limit=age_limit(sim, hold=True))
-    assert (result.sent, result.waiting) == (0, 2), f"Flushed was {result}"
-    assert "240000" in result.reason, f"the reason was {result.reason!r}"
-
-
 def test_a_stale_uncertain_deal_found_in_the_history_is_sent(sim: Sim) -> None:
     recipient = boot_with(sim, [1400001])
     broken = answer_503(sim)
@@ -1561,19 +1506,18 @@ def test_a_stale_uncertain_deal_found_in_the_history_is_sent(sim: Sim) -> None:
     check_once(sim, [1400001], channel=CHANNEL)
 
 
-@pytest.mark.parametrize("hold", [False, True])
-def test_a_stale_uncertain_deal_not_found_is_judged_like_the_others(sim: Sim, hold: bool) -> None:
+def test_a_stale_uncertain_deal_not_found_is_judged_like_the_others(sim: Sim) -> None:
     recipient = boot_with(sim, [1400001])
     sim.discord.fail("send", 503, channel=CHANNEL)
     flush(sim, recipient)
     sim.discord.heal()
     sim.run_for(hours=1)
     mark = len(sim.logs)
-    result = flush(sim, recipient, limit=age_limit(sim, hold=hold))
-    assert (result.sent, result.waiting) == (0, int(hold)), f"Flushed was {result}"
-    assert states(sim) == {1400001: "waiting" if hold else "expired"}, f"states: {states(sim)}"
+    result = flush(sim, recipient, limit=age_limit(sim))
+    assert (result.sent, result.waiting) == (0, 0), f"Flushed was {result}"
+    assert states(sim) == {1400001: "expired"}, f"states: {states(sim)}"
     lines = expiry_lines(sim, mark)
-    assert len(lines) == (0 if hold else 1), f"logged {lines}"
+    assert len(lines) == 1, f"logged {lines}"
     assert all("503" in line for line in lines), f"logged {lines}, expected the 503 named"
     assert not sim.discord.sent(channel=CHANNEL), "a stale deal was sent"
 
@@ -1611,8 +1555,7 @@ def test_an_uncertain_deal_is_sent_again_when_the_history_is_closed(sim: Sim) ->
     assert len(messages) == 1, f"the batch came in {len(messages)} messages, expected 1"
 
 
-@pytest.mark.parametrize("hold", [False, True])
-def test_the_rest_of_a_partly_stale_batch_is_sent(sim: Sim, hold: bool) -> None:
+def test_the_rest_of_a_partly_stale_batch_is_sent(sim: Sim) -> None:
     recipient = boot_with(sim, [1400001, 1400002, 1400003], fresh=(1400002, 1400003))
     sim.discord.fail("send", 503, channel=CHANNEL)
     flush(sim, recipient)
@@ -1620,10 +1563,9 @@ def test_the_rest_of_a_partly_stale_batch_is_sent(sim: Sim, hold: bool) -> None:
     assert len(nonces) == 1, f"the deals have nonces {nonces}, expected one batch"
     sim.discord.heal()
     sim.run_for(hours=1)
-    result = flush(sim, recipient, limit=age_limit(sim, hold=hold))
-    assert (result.sent, result.waiting) == (2, int(hold)), f"Flushed was {result}"
-    left = "waiting" if hold else "expired"
-    assert states(sim) == {1400001: left, 1400002: "sent", 1400003: "sent"}
+    result = flush(sim, recipient, limit=age_limit(sim))
+    assert (result.sent, result.waiting) == (2, 0), f"Flushed was {result}"
+    assert states(sim) == {1400001: "expired", 1400002: "sent", 1400003: "sent"}
     check_once(sim, [1400002, 1400003], channel=CHANNEL)
     assert not delivered_messages(sim, 1400001, channel=CHANNEL), "the stale deal was sent"
 
@@ -2063,7 +2005,7 @@ def test_only_an_announcement_that_may_have_arrived_is_uncertain(
         assert result.reason == "not a text channel"
 
 
-@pytest.mark.parametrize("kind", ["ok", "nothing", "held", "no channel", "rate limit", "network"])
+@pytest.mark.parametrize("kind", ["ok", "nothing", "no channel", "rate limit", "network"])
 def test_only_an_unknown_channel_is_reported_as_one(sim: Sim, kind: str) -> None:
     sim.boot(f"{DAY} 10:00")
     recipient = digest(sim, "flights", CHANNEL)
@@ -2073,19 +2015,15 @@ def test_only_an_unknown_channel_is_reported_as_one(sim: Sim, kind: str) -> None
     if kind == "nothing":
         expected = (0, 0, None)
     else:
-        offer(sim, recipient, [old_deal(sim, 1400001) if kind == "held" else make_deal(sim, 1400001)])
-    limit = None
-    if kind == "held":
-        sim.run_for(hours=1)
-        limit, expected = age_limit(sim, hold=True), (0, 1, "older deals wait for the group feed")
-    elif kind == "rate limit":
+        offer(sim, recipient, [make_deal(sim, 1400001)])
+    if kind == "rate limit":
         limited = discord.RateLimited(1800)
         break_send(sim, limited)
         expected = (0, 1, f"RateLimited: {limited}")
     elif kind == "network":
         break_send(sim, OSError("down"))
         expected = (0, 1, "OSError: down")
-    result = flush(sim, recipient, limit=limit)
+    result = flush(sim, recipient)
     assert (result.sent, result.waiting, result.reason) == expected
     assert result.unknown_channel is False
 

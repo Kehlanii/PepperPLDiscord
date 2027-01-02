@@ -83,7 +83,7 @@ A **Delivery** that was being sent when the bot stopped, so nobody knows whether
 _Avoid_: Failed delivery
 
 **Expired delivery**:
-A **Delivery** given up before it was sent: its **Deal** grew too old, ended on Pepper or can no longer be read.
+A **Delivery** given up before it was sent: its **Deal** grew too old or can no longer be read.
 _Avoid_: Dropped, skipped
 
 ### The owner

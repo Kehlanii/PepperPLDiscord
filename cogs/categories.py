@@ -94,7 +94,7 @@ class CategoriesCog(commands.Cog):
         preview = await self.bot.digests.preview(int(category["id"]))
         if preview is None:
             return False, f"❌ The schedule of **{slug}** cannot be read."
-        if preview.problem and words_for(slug, category["words"]) is None:
+        if preview.problem and not preview.deals and words_for(slug, category["words"]) is None:
             logger.error("Scrape failed for %s: %s", slug, preview.problem)
             return False, f"❌ Failed to fetch deals. {preview.problem}."
         if not preview.deals:
@@ -217,7 +217,7 @@ class CategoriesCog(commands.Cog):
             slug=slug,
             words=catmgr.words_text(slug, words),
             schedule=catmgr.format_schedule(stored_schedule),
-            limits=_limits_text(min_temp, max_price),
+            limits=_limits_text(None, max_price),
             warning=warning,
         )
 
@@ -233,9 +233,6 @@ class CategoriesCog(commands.Cog):
             words = DigestWords.parse(words).text
         except ValueError as exc:
             return f"❌ {exc}"
-        category = await self.bot.db.get_category_by_slug(guild_id, slug)
-        if category:
-            await self.bot.digests.words_given(category["id"])
         if not await self.bot.db.update_category_words(guild_id, slug, words):
             return _not_found(slug)
         return f"✅ Words of **{slug}**:\n🔎 {catmgr.words_text(slug, words)}"
@@ -370,7 +367,7 @@ class CategoriesCog(commands.Cog):
                 parsed = _parse_number(part[4:])
                 if parsed is None:
                     await message.reply(
-                        f"❌ Cannot read `{cut(part, 30)}`. Example: `min:100`",
+                        f"❌ Cannot read `{cut(part, 30)}`. Example: `{_ADD_EXAMPLE}`",
                         delete_after=10,
                     )
                     return
@@ -492,7 +489,7 @@ class CategoriesCog(commands.Cog):
         date="Day of month 1-31 (for monthly)",
         min_temp="Leave empty: group feeds give no temperature",
         max_price="Maximum price filter in PLN",
-        words="Words to look for in the news feed, comma-separated, -word excludes",
+        words="Words to look for in the main feed, comma-separated, -word excludes",
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def category_add(
@@ -532,10 +529,6 @@ class CategoriesCog(commands.Cog):
         embed.add_field(
             name="📍 Channel", value=channel.mention, inline=False,
         )
-        if min_temp:
-            embed.add_field(
-                name="🌡️ Min Temp", value=f"{min_temp}°", inline=True,
-            )
         if max_price:
             embed.add_field(
                 name="💰 Max Price", value=str(price_text(max_price)), inline=True,
@@ -550,7 +543,7 @@ class CategoriesCog(commands.Cog):
     )
     @app_commands.describe(
         slug="Category slug",
-        words="Words to look for in the news feed, comma-separated, -word excludes",
+        words="Words to look for in the main feed, comma-separated, -word excludes",
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def category_words(

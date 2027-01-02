@@ -10,7 +10,6 @@ from support.sim import Sim, require
 from support.steps import add_schedule, newcomers, says_blocked_since, words_option
 
 SLUG = "podzespoly-komputerowe"
-MONITORS = "monitory"
 FLIGHTS = "bilety-lotnicze"
 CHANNEL = 1001
 FLIGHT_CHANNEL = 1002
@@ -24,9 +23,8 @@ def boot(
     when: str = f"{DAY_ONE} 08:30",
     *,
     groups: tuple[str, ...] = (SLUG,),
-    flight_channel: int = FLIGHT_CHANNEL,
 ) -> None:
-    sim.env["FLIGHT_CHANNEL_ID"] = str(flight_channel)
+    sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
     sim.boot(when)
     old_published = (local(when) - datetime.timedelta(days=10)).strftime("%Y-%m-%d %H:%M")
     for index, slug in enumerate(groups):

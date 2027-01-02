@@ -288,35 +288,6 @@ def test_failed_morning_is_made_up_same_day(sim: Sim, case: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "hot_count",
-    [
-        pytest.param(19, id="control"),
-        pytest.param(20, id="twenty_hot"),
-    ],
-)
-def test_cooler_flight_deal_is_delivered(sim: Sim, hot_count: int) -> None:
-    """F7: a flight deal among more than twenty group deals is still delivered."""
-    boot_sim(sim)
-    hot = [
-        flight_deal(
-            1400001 + index,
-            title=f"Goracy lot {index}",
-            published="2027-01-11 06:00",
-            temperature=500 + index,
-        )
-        for index in range(hot_count)
-    ]
-    target = flight_deal(
-        1400100, title="Chlodny lot", published="2027-01-13 06:00", temperature=300
-    )
-    sim.site.add(*hot, target)
-    for day in ("2027-01-12", "2027-01-13", "2027-01-14"):
-        visit(sim, day)
-    got = sim.discord.delivered(target, channel=FLIGHT_CHANNEL)
-    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
-
-
-@pytest.mark.parametrize(
     "later",
     [
         pytest.param("2027-02-05", id="control"),

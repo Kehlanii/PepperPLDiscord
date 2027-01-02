@@ -812,20 +812,6 @@ def test_resuming_in_the_second_of_the_run_leaves_it_out(tmp_path: Path) -> None
     with_timetable(tmp_path, scenario)
 
 
-def test_covered_can_be_set_and_may_be_this_second(tmp_path: Path) -> None:
-    entry = Entry(NAME, schedule("daily 09:00"))
-
-    async def scenario(timetable: Timetable) -> None:
-        await timetable.plan(entry, at("2027-01-12 08:00"))
-        await timetable.set_covered(NAME, at("2027-01-12 09:30"))
-        assert (await one_due(timetable, entry, "2027-01-12 09:30")).covered == at(
-            "2027-01-12 09:30"
-        )
-        assert (await one_due(timetable, entry, "2027-01-12 09:29")).covered is None
-
-    with_timetable(tmp_path, scenario)
-
-
 def test_a_run_on_the_wrong_weekday_says_why_it_is_planned_again(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

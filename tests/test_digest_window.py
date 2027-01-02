@@ -149,16 +149,16 @@ def test_first_words_after_fifty_days_bring_one_period(sim: Sim, known: bool) ->
     deals = [
         feed_deal(1, "2027-01-20 10:00"),
         feed_deal(2, "2027-02-25 10:00"),
-        feed_deal(3, "2027-02-27 10:00"),
+        feed_deal(3, "2027-03-03 10:00"),
     ]
     for deal in deals:
         sim.skip_to(deal.published or "")
         show_in_feed(sim, deal)
     sim.skip_to("2027-03-05 12:00")
     sim.say(2, f"p cat words:{MONITORS} zasilacz", admin=True)
-    assert covered(sim) == "2027-02-27 12:00"
+    assert covered(sim) == "2027-03-02 09:00"
     morning(sim, "2027-03-09")
-    # one period before the words were given is 02-26 12:00
+    # one period before the last weekly run is 03-01 09:00
     assert counts(sim, *deals) == [0, 0, 1], f"digests left at {digest_times(sim)}"
 
 
@@ -170,7 +170,7 @@ def test_first_words_after_fifty_days_bring_one_period(sim: Sim, known: bool) ->
 def test_changed_words_keep_the_window(sim: Sim, slug: str, words: str) -> None:
     boot(sim, f"{DAY} 08:00")
     sim.site.add(
-        Deal(1400002, "Lot do Rzymu", published=f"{DAY} 08:30", groups=(FLIGHTS,),
+        Deal(1400002, "Lot do Rzymu", published=f"{DAY} 07:00", groups=(FLIGHTS,),
              category="Podróże")
     )
     add_schedule(sim, f"{slug} weekly 09:00 <#{CHANNEL}> tuesday {words}")

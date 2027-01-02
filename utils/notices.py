@@ -21,8 +21,8 @@ NO_OWNER = "the application has no owner"
 _SOURCES = {"feed": "feed", "groups": "group feeds"}
 _LOSS = {
     "feed": (
-        "The bot finds no new deals until this ends: no alerts,"
-        " and digests only from the group feeds."
+        "The bot reads no new deals from the main feed until this ends: alerts and"
+        " digests get only the deals of the group feeds."
     ),
     "groups": (
         "Digests go on with the deals already read and, if they have words,"

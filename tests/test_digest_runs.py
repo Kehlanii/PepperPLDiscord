@@ -181,7 +181,7 @@ def test_refused_digest_asks_the_group_feed_once_and_sends_now_and_then(sim: Sim
 def test_group_without_a_feed_ends_the_run(sim: Sim) -> None:
     target = start(sim)
     sim.site.remove(target)
-    sim.run_until(f"{DAY} 12:00")
+    sim.run_until(f"{DAY} 12:10")
     assert len(group_requests(sim)) == 2, f"the group feed was asked at {group_requests(sim)}"
     assert next_run(sim) == f"{NEXT_DAY} 09:00", f"the next run is {next_run(sim)}"
     logged = warnings(sim, SLUG)
@@ -263,7 +263,7 @@ def test_crash_during_the_send_leaves_one_digest(sim: Sim, accepted: bool) -> No
 def test_restarts_do_not_ask_a_broken_group_feed_again(sim: Sim) -> None:
     target = start(sim)
     sim.site.fail(503, "/rss/grupa")
-    sim.run_until(f"{DAY} 09:02")
+    sim.run_until(f"{DAY} 09:05")
     require(len(group_requests(sim)) == 1, "the group feed was not asked at nine")
     for _ in range(10):
         sim.boot(sim.now + datetime.timedelta(seconds=45))
@@ -667,3 +667,27 @@ def test_another_group_feed_is_read_during_an_open_run(sim: Sim) -> None:
     assert got == [1] * 40, f"deals delivered: {got}"
     [first] = sim.discord.delivered(deals[0], channel=MONITOR_CHANNEL)
     assert local(f"{DAY} 22:00") <= first.at <= local(f"{DAY} 22:05"), f"sent at {first.at}"
+
+
+def test_own_group_feed_is_read_while_discord_refuses_the_digest(sim: Sim) -> None:
+    stuck = start(sim)
+    deals = [
+        Deal(
+            1500000 + index,
+            f"Procesor {index}",
+            published=(
+                local(f"{DAY} 09:30") + datetime.timedelta(minutes=15 * index)
+            ).strftime("%Y-%m-%d %H:%M"),
+            groups=(SLUG,),
+            category="Elektronika",
+        )
+        for index in range(40)
+    ]
+    sim.site.add(*deals)
+    sim.discord.fail("send", 503, channel=CHANNEL)
+    sim.run_until(f"{DAY} 21:00")
+    require(not sim.discord.delivered(stuck, channel=CHANNEL), "the digest was not refused")
+    sim.discord.heal()
+    sim.run_until(f"{NEXT_DAY} 09:20")
+    got = [len(sim.discord.delivered(deal, channel=CHANNEL)) for deal in [stuck, *deals]]
+    assert got == [1] * 41, f"deals delivered: {got}"

@@ -273,13 +273,6 @@ class Timetable:
             return
         await self._store(entry.name, entry.schedule.text, planned)
 
-    async def set_covered(self, name: str, covered: datetime.datetime) -> None:
-        async with self.db.transaction() as conn:
-            await conn.execute(
-                "UPDATE digest_runs SET covered = ? WHERE digest = ?",
-                (covered.timestamp(), name),
-            )
-
     async def raise_covered(self, name: str, least: datetime.datetime) -> bool:
         """Whether a known value was moved forward."""
         async with self.db.transaction() as conn:

@@ -60,7 +60,7 @@ class SearchCog(commands.Cog):
             text = (
                 f"Nie znaleziono okazji dla: **{query}** w kanale RSS z ostatnich {SEARCH_AGE.days} dni."
                 if polish else
-                f"🤷 No deals for: **{query}** in the news feed of the last {SEARCH_AGE.days} days."
+                f"🤷 No deals for: **{query}** in the feeds of the last {SEARCH_AGE.days} days."
             )
             return Answer(text, [])
         if polish:
@@ -138,7 +138,7 @@ class SearchCog(commands.Cog):
                 text = f"⚠️ {outage(exc)}: no answer. Try again later."
             else:
                 text = (
-                    f"⚠️ {outage(exc)}. `p <words>` still searches the news feed."
+                    f"⚠️ {outage(exc)}. `p <words>` still searches the kept deals."
                 )
             return Answer(text, [])
         name, verbs = _PL_SOURCES[exc.source]

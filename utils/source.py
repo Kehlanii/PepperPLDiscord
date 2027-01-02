@@ -31,6 +31,8 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BLOCKED_STATUSES = frozenset({401, 403, 429, 451})
 _DOWN_ESCALATE = 3.0 * 3600
 _REUSE_ANSWER = 300.0
+# after a block, another group gets the first request before the refused one again
+_REFUSED_TURN = 20.0 * 60
 _GROUP_SLUG = re.compile(r"[a-z0-9-]+")
 
 HEADERS = {
@@ -275,17 +277,28 @@ class PepperSource:
     ) -> list[Deal]:
         if _GROUP_SLUG.fullmatch(slug) is None:
             raise UnknownGroup(slug)
+        known = await self._known_group(slug)
+
+        def parse_group(text: str) -> Parsed:
+            return parse_feed(text, allow_empty=not known)
+
         store = self._group_store(slug) if for_digest else None
         parsed = await self._ask(
             _GROUPS,
             Config.GROUP_URL_TEMPLATE.format(slug),
-            parse_feed,
+            parse_group,
             store,
             for_command=not for_digest,
             ask_blocked=ask_blocked,
             group=True,
         )
         return list(parsed.deals)
+
+    async def _known_group(self, slug: str) -> bool:
+        async with self.db.conn.execute(
+            "SELECT 1 FROM group_deals WHERE slug = ? LIMIT 1", (slug,)
+        ) as cursor:
+            return await cursor.fetchone() is not None
 
     def _group_store(self, slug: str) -> _Store:
         async def store(parsed: Parsed, sent_stamp: float, old: _Row | None) -> None:
@@ -376,14 +389,18 @@ class PepperSource:
             return kept
         # before the lock too: a command must not queue behind a waiting digest
         await self._wait_or_refuse(
-            source, await self._read_row(source.key), ask_blocked=ask_blocked
+            source, await self._read_row(source.key), ask_blocked=ask_blocked,
+            gives_way=not for_command and url == self._failed[source.key],
         )
         async with self._locks[source.key]:
             kept = self._kept_answer(url) if for_command else None
             if kept is not None:
                 return kept
             old = await self._read_row(source.key)
-            await self._wait_or_refuse(source, old, ask_blocked=ask_blocked)
+            await self._wait_or_refuse(
+                source, old, ask_blocked=ask_blocked,
+                gives_way=not for_command and url == self._failed[source.key],
+            )
             try:
                 answer = await self._fetch(url, parse, group=group)
             except UnknownGroup as exc:
@@ -396,7 +413,7 @@ class PepperSource:
                 )
             row = _next_row(source, old, answer)
             if source is not _FEED:
-                # one odd page asked again and again does not make the source fail
+                # one odd answer asked again and again does not make the source fail
                 repeated = for_command and url == self._failed[source.key]
                 if repeated and old is not None and old.state == answer.state != "blocked":
                     row = replace(row, failures=old.failures)
@@ -437,11 +454,13 @@ class PepperSource:
         self._kept[url] = (now, kept)
 
     async def _wait_or_refuse(
-        self, source: _Source, row: _Row | None, *, ask_blocked: bool
+        self, source: _Source, row: _Row | None, *, ask_blocked: bool, gives_way: bool
     ) -> None:
         if row is None or row.state != "blocked" or row.next_attempt is None:
             return
         wait = row.next_attempt - _now().timestamp()
+        if gives_way and wait > -_REFUSED_TURN:
+            raise SourceUnavailable(source.name, "blocked", _from_stamp(row.since))
         if wait <= 0:
             return
         if not ask_blocked or wait > _EARLY_TURN_SECONDS:
@@ -566,7 +585,9 @@ class PepperSource:
             "SELECT thread_id FROM group_deals WHERE slug = ?", (slug,)
         ) as cursor:
             previous = {int(row["thread_id"]) for row in await cursor.fetchall()}
-        if last_read is not None and not previous & {d.thread_id for d in parsed.deals}:
+        if last_read is not None and previous and not previous & {
+            d.thread_id for d in parsed.deals
+        }:
             logger.warning(
                 "group feed %s gap: no deal from the read at %s is in the read at %s;"
                 " deals may have been missed",

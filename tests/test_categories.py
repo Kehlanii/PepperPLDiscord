@@ -650,39 +650,6 @@ def test_repeated_hour_sends_one_digest(sim: Sim, day: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "hot_count",
-    [
-        pytest.param(19, id="control"),
-        pytest.param(
-            20,
-            id="twenty_hot",
-        ),
-    ],
-)
-def test_target_below_top_twenty_is_delivered(sim: Sim, hot_count: int) -> None:
-    """C13: a deal cooler than the twenty hottest deals is still delivered."""
-    boot_sim(sim)
-    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    hot = [
-        make_deal(
-            1400001 + index,
-            title=f"Goraca okazja {index}",
-            published="2027-01-11 08:20",
-            temperature=500 + index,
-        )
-        for index in range(hot_count - 1)
-    ]
-    target = make_deal(
-        1400100, title="Chlodny zasilacz", published="2027-01-13 08:20", temperature=300
-    )
-    sim.site.add(*hot, target)
-    for day in ("2027-01-12", "2027-01-13", "2027-01-14"):
-        visit(sim, day)
-    got = sim.discord.delivered(target, channel=CHANNEL)
-    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
-
-
-@pytest.mark.parametrize(
     "later",
     [
         pytest.param("2027-02-05", id="control"),

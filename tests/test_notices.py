@@ -469,8 +469,9 @@ def test_feed_blocked_and_recovered_titles_are_exact(sim: Sim) -> None:
     description = str(notices(sim)[0].embeds[0]["description"])
     expected_start = (
         "Pepper refuses the bot. It asks again rarely and does not try to get around it."
-        "\n\nThe bot finds no new deals until this ends: no alerts, and digests only from"
-        " the group feeds.\n\nYou get one more message when it is over."
+        "\n\nThe bot reads no new deals from the main feed until this ends: alerts and"
+        " digests get only the deals of the group feeds."
+        "\n\nYou get one more message when it is over."
     )
     assert description == expected_start, (
         f"the start notice described {description!r}, expected {expected_start!r}"

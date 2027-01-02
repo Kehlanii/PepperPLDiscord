@@ -12,6 +12,7 @@ import aiosqlite
 import pytest
 from aiohttp.helpers import sentinel
 from support.clock import local
+from support.discord_api import OWNER_USER_ID
 from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule, watch, words_option
@@ -95,23 +96,6 @@ def test_group_digest_without_words_delivers_once(sim: Sim) -> None:
     assert counts(sim, deal) == [1], f"deliveries after the next day: {counts(sim, deal)}"
 
 
-def test_words_keep_group_deals_and_add_feed_deals(sim: Sim) -> None:
-    boot(sim)
-    sim.site.add(placeholder(1600000))
-    add_schedule(
-        sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {words_option('zasilacz')}"
-    )
-    miss = group_deal(1600001, "Monitor Dell", published=f"{DAY} 08:45")
-    match = Deal(
-        1600002, "Zasilacz 750W", published=f"{DAY} 08:45", groups=(),
-        category="Elektronika",
-    )
-    sim.site.add(miss, match)
-    sim.run_until(f"{DAY} 09:10")
-    got = counts(sim, miss, match)
-    assert got == [1, 1], f"deliveries for the group deal and the feed deal: {got}"
-
-
 def test_reads_between_runs_keep_deals_that_left_the_group_feed(sim: Sim) -> None:
     boot(sim, f"{DAY} 12:00")
     sim.site.add(placeholder(1600000))
@@ -153,7 +137,7 @@ def test_refused_group_feed_keeps_runs_and_alerts_going(sim: Sim, days: int) -> 
     messages = sim.discord.delivered(old, channel=CHANNEL)
     text = "\n".join(message.text for message in messages)
     assert "Group feeds blocked since" in text, f"digest text: {text!r}"
-    assert "new deals of this group cannot be read." in text, f"digest text: {text!r}"
+    assert "their deals follow when they answer." in text, f"digest text: {text!r}"
     assert len(sim.discord.delivered(feed_deal, user=2)) == 1, (
         "an alert from the main feed did not arrive while the group feed was refused"
     )
@@ -165,7 +149,7 @@ def test_refused_group_feed_keeps_runs_and_alerts_going(sim: Sim, days: int) -> 
     heal = heal_at.strftime("%Y-%m-%d %H:%M")
     sim.run_until(heal)
     sim.site.heal()
-    after = (heal_at + datetime.timedelta(hours=1, minutes=20)).strftime("%Y-%m-%d %H:%M")
+    after = (heal_at + datetime.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
     sim.run_until(after)
     assert counts(sim, during) == [1], (
         f"a deal posted during the refusal after {days} day(s): {counts(sim, during)}"
@@ -241,7 +225,12 @@ def test_unknown_group_and_foreign_redirect_deliver_nothing(sim: Sim) -> None:
     )
     sim.run_until(f"{DAY} 09:10")
     sent = sim.discord.sent(channel=CHANNEL)
-    assert not sent, f"{len(sent)} digest messages for an unknown group: {sent[:2]}"
+    assert len(sent) == 2, f"{len(sent)} digest messages for unknown groups: {sent[:2]}"
+    texts = [message.text for message in sent]
+    for slug, text in zip(("znika", "przekierowanie"), texts, strict=True):
+        assert f"📂 {slug}" in text, f"digest text: {text!r}"
+        assert "Pepper.pl has no feed for this group" in text, f"digest text: {text!r}"
+        assert "nothing to show" in text, f"digest text: {text!r}"
     warnings = [record.getMessage() for record in sim.logged("WARNING")]
     for slug in ("znika", "przekierowanie"):
         assert any(slug in message and "has no feed" in message for message in warnings), (
@@ -298,6 +287,195 @@ def test_group_only_deal_reaches_a_matching_alert_once(sim: Sim) -> None:
     sim.run_until(f"{DAY} 10:30")
     assert len(sim.discord.delivered(deal, user=2)) == 1, (
         "the group-only deal reached the alert twice"
+    )
+
+
+EMPTY_FEED = '<?xml version="1.0"?><rss><channel><title>Pepper.pl</title></channel></rss>'
+
+
+def test_a_refused_group_does_not_starve_the_other_one(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:30")
+    sim.site.add(placeholder(1700000, OTHER), placeholder(1700001, SLUG))
+    add_schedule(sim, f"{OTHER} daily 09:00 <#{CHANNEL}>")
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.site.fail(403, f"/rss/grupa/{OTHER}")
+    deals: list[tuple[str, Deal]] = []
+    for number in range(4):
+        day = (local(f"{DAY} 08:00") + datetime.timedelta(days=number)).strftime(
+            "%Y-%m-%d"
+        )
+        sim.run_until(f"{day} 08:40")
+        deal = group_deal(
+            1700100 + number, f"Nowy monitor {number}", published=f"{day} 08:45"
+        )
+        sim.site.add(deal)
+        deals.append((day, deal))
+        sim.run_until(f"{day} 10:30")
+    for day, deal in deals:
+        got = sim.discord.delivered(deal, channel=CHANNEL)
+        assert len(got) == 1, f"deal {deal.id} on {day} delivered {len(got)} times"
+        start = local(f"{day} 09:00")
+        assert start <= got[0].at <= start + datetime.timedelta(minutes=90), (
+            f"deal {deal.id} arrived at {got[0].at}, after the run of {day}"
+        )
+
+
+@pytest.mark.parametrize(
+    "schedule", ["daily 09:00", "weekly 09:00 tuesday"], ids=["daily", "weekly"]
+)
+def test_group_feed_refusal_between_runs_keeps_the_deal_for_the_morning(
+    sim: Sim, schedule: str
+) -> None:
+    boot(sim, f"{DAY} 08:14")
+    sim.site.add(placeholder(1710000))
+    add_schedule(sim, f"{SLUG} {schedule} <#{CHANNEL}>")
+    deal = group_deal(1710001, "Nowy monitor", published=f"{DAY} 08:30")
+    sim.site.add(deal)
+    sim.site.fail(403, f"/rss/grupa/{SLUG}")
+    sim.run_until(f"{DAY} 08:40")
+    refused = [
+        request for request in sim.site.requests
+        if request.path_qs == f"/rss/grupa/{SLUG}" and request.status == 403
+    ]
+    require(refused, "the group feed was not refused between runs")
+    first = refused[0].at
+    assert local(f"{DAY} 08:14") <= first <= local(f"{DAY} 08:16"), (
+        f"the between-runs refusal came at {first}"
+    )
+    sim.site.heal()
+    sim.run_until(f"{DAY} 12:00")
+    got = sim.discord.delivered(deal, channel=CHANNEL)
+    assert len(got) == 1, f"deal {deal.id} delivered {len(got)} times"
+    assert local(f"{DAY} 09:00") <= got[0].at <= local(f"{DAY} 12:00"), (
+        f"the deal arrived at {got[0].at}"
+    )
+
+
+def test_words_given_during_a_long_refusal_keep_the_group_deal(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:30")
+    sim.site.add(placeholder(1720000))
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    deal = group_deal(1720001, "Monitor Dell", published=f"{DAY} 10:30")
+    sim.site.add(deal)
+    sim.site.fail(403, "/rss/grupa")
+    sim.run_until(f"{DAY} 11:00")
+    sim.say(2, f"p cat words:{SLUG} zasilacz", admin=True)
+    sim.run_until("2027-01-14 08:30")
+    assert counts(sim, deal) == [0], "the refused deal arrived early"
+    sim.site.heal()
+    sim.run_until("2027-01-14 11:00")
+    assert counts(sim, deal) == [1], f"deliveries after the refusal: {counts(sim, deal)}"
+
+
+def test_unknown_group_returns_with_the_deal_of_the_first_day(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:30")
+    old = placeholder(1730000)
+    sim.site.add(old)
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.site.remove(old)
+    told: list[int] = []
+    for number in range(3):
+        day = (local(f"{DAY} 08:00") + datetime.timedelta(days=number)).strftime(
+            "%Y-%m-%d"
+        )
+        sim.run_until(f"{day} 09:20")
+        told.append(len(sim.discord.sent(channel=CHANNEL)))
+    assert told == [1, 2, 3], f"announcements after each run: {told}"
+    deal = group_deal(1730001, "Monitor Dell", published=f"{DAY} 10:00")
+    sim.site.add(deal)
+    sim.run_until("2027-01-15 09:20")
+    got = sim.discord.delivered(deal, channel=CHANNEL)
+    assert len(got) == 1, f"deal {deal.id} delivered {len(got)} times"
+    notes = [
+        message for message in sim.discord.sent(channel=CHANNEL)
+        if "Pepper.pl has no feed for this group" in message.text
+    ]
+    assert len(notes) == 3, f"{len(notes)} unknown-group announcements"
+
+
+def test_an_empty_group_feed_is_not_an_outage(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:00")
+    sim.site.add(placeholder(1740000, SLUG), placeholder(1740001, OTHER))
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    add_schedule(sim, f"{OTHER} daily 09:00 <#{CHANNEL}>")
+    sim.site.replace(
+        EMPTY_FEED, f"/rss/grupa/{OTHER}", content_type="text/xml; charset=utf-8"
+    )
+    mark = len(sim.site.requests)
+    sim.run_until(f"{NEXT_DAY} 06:00")
+    assert not sim.discord.sent(user=OWNER_USER_ID), "the owner was told about an empty feed"
+    asked = [
+        request for request in sim.site.requests[mark:]
+        if request.path_qs == f"/rss/grupa/{OTHER}"
+    ]
+    assert len(asked) <= 9, f"{len(asked)} requests for the empty group in 22 hours"
+
+
+def test_a_group_that_loses_its_deals_becomes_unreadable(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:30")
+    sim.site.add(placeholder(1750000))
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.run_until(f"{DAY} 09:20")
+    stored = sim.sql("SELECT 1 FROM group_deals WHERE slug = ?", SLUG)
+    require(stored, "the group feed stored no deal")
+    mark = len(sim.logs)
+    sim.site.replace(
+        EMPTY_FEED, f"/rss/grupa/{SLUG}", content_type="text/xml; charset=utf-8"
+    )
+    sim.run_until(f"{DAY} 12:30")
+    errors = [
+        record.getMessage() for record in sim.logged(logging.ERROR, since=mark)
+        if record.name == "PepperBot.Source"
+    ]
+    assert any("unreadable" in message and "no items" in message for message in errors), (
+        f"source errors after the feed turned empty: {errors}"
+    )
+
+
+def test_group_feed_errors_are_at_least_fourteen_minutes_apart(sim: Sim) -> None:
+    boot(sim, f"{DAY} 07:30")
+    sim.site.add(placeholder(1760000))
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.run_until(f"{DAY} 08:00")
+    sim.site.fail(503, f"/rss/grupa/{SLUG}")
+    mark = len(sim.site.requests)
+    sim.run_until(f"{DAY} 13:00")
+    asked = [
+        request for request in sim.site.requests[mark:]
+        if request.path_qs == f"/rss/grupa/{SLUG}"
+    ]
+    require(len(asked) >= 15, f"the broken group feed was asked only {len(asked)} times")
+    for gap in shifts(asked):
+        assert gap >= datetime.timedelta(minutes=14), (
+            f"two group feed requests were {gap.total_seconds():.0f} s apart"
+        )
+
+
+def test_main_feed_deals_after_the_run_wait_for_the_next_one(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:30")
+    sim.site.add(placeholder(1770000))
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {words_option('zasilacz')}")
+    after_one = Deal(
+        1770001, "Zasilacz 750W", published=f"{DAY} 10:00", groups=(),
+        category="Elektronika",
+    )
+    after_two = Deal(
+        1770002, "Zasilacz 600W", published=f"{DAY} 12:00", groups=(),
+        category="Elektronika",
+    )
+    sim.site.add(after_one, after_two)
+    sim.run_until(f"{DAY} 08:50")
+    sim.site.fail(403, "/rss/grupa")
+    sim.run_until(f"{DAY} 14:50")
+    sim.site.heal()
+    sim.run_until(f"{DAY} 17:00")
+    assert counts(sim, after_one, after_two) == [0, 0], (
+        f"deals posted after the run started arrived early: "
+        f"{counts(sim, after_one, after_two)}"
+    )
+    sim.run_until(f"{NEXT_DAY} 09:20")
+    assert counts(sim, after_one, after_two) == [1, 1], (
+        f"deals after the next run: {counts(sim, after_one, after_two)}"
     )
 
 

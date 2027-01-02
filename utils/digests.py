@@ -21,6 +21,7 @@ from .digest_content import (
     noted_outage,
     nothing_embed,
     outage,
+    unknown_group_note,
 )
 from .outbox import AgeLimit, Flushed, Outbox, Recipient, digest
 from .source import PepperSource, SourceUnavailable, UnknownGroup
@@ -224,6 +225,7 @@ class _Try:
     note: str | None = None
     sent: int = 0
     announced: bool = False
+    announce: bool = False
     missing_channel: int | None = None  # the channel already reported in this run
     reason: str | None = None
     next_try: datetime.datetime | None = None  # not stored: a restart may send at once
@@ -241,6 +243,7 @@ class _Try:
                 note=None if data["note"] is None else str(data["note"]),
                 sent=int(data["sent"]),
                 announced=bool(data.get("announced")),
+                announce=bool(data.get("announce")),
                 missing_channel=_channel_id(data.get("missing_channel")),
                 reason=data["reason"],
             )
@@ -259,6 +262,7 @@ class _Try:
                 "note": self.note,
                 "sent": self.sent,
                 "announced": self.announced,
+                "announce": self.announce,
                 "missing_channel": self.missing_channel,
                 "reason": self.reason,
             }
@@ -320,16 +324,21 @@ class Digests:
             picked = self._pick(runs, digests, tries, now)
             if picked is None:
                 # also while a run waits for Discord, or its group feed would overflow
-                await self._refresh_group(digests, now)
+                busy = {
+                    digests[run.name].slug for run in runs if not tries[run.name].group_done
+                }
+                await self._refresh_group(digests, now, busy)
                 return
             await self._work(picked, digests[picked.name], tries[picked.name], now)
 
     async def _refresh_group(
-        self, digests: dict[str, Digest], now: datetime.datetime
+        self, digests: dict[str, Digest], now: datetime.datetime, busy: set[str]
     ) -> None:
         slugs = dict.fromkeys(item.slug for item in digests.values())
         candidates: list[tuple[float, str]] = []
         for slug in slugs:
+            if slug in busy:
+                continue
             retry = self._group_retry.get(slug)
             if retry is not None and retry > now:
                 continue
@@ -341,16 +350,27 @@ class Digests:
             return
         _, slug = min(candidates)
         try:
-            await self.source.group(slug, for_digest=True)
-        except SourceUnavailable:
-            self._group_retry[slug] = _now() + RETRY_AFTER
-        except UnknownGroup:
-            self._group_retry[slug] = _now() + GROUP_EVERY
+            await self._read_group(slug)
+        except (SourceUnavailable, UnknownGroup):
+            pass
         except Exception as exc:
-            self._group_retry[slug] = _now() + RETRY_AFTER
             logger.error(
                 "group feed %s could not be read between runs: %s", slug, exc, exc_info=True
             )
+
+    async def _read_group(self, slug: str, *, ask_blocked: bool = False) -> None:
+        try:
+            await self.source.group(slug, for_digest=True, ask_blocked=ask_blocked)
+        except UnknownGroup:
+            self._group_retry[slug] = _now() + GROUP_EVERY
+            raise
+        except SourceUnavailable as exc:
+            delay = GROUP_EVERY if exc.problem == "unreadable" else RETRY_AFTER
+            self._group_retry[slug] = _now() + delay
+            raise
+        except Exception:
+            self._group_retry[slug] = _now() + RETRY_AFTER
+            raise
         else:
             self._group_retry.pop(slug, None)
 
@@ -373,12 +393,6 @@ class Digests:
                     "%s: resumed, deals posted before %s are left out",
                     item.key, _local(least - _DAY),
                 )
-
-    async def words_given(self, category_id: int) -> None:
-        """Call it before the new words are stored, or a run could use them too early."""
-        item = await self._find(category_id)
-        if item is not None and item.words is None:
-            await self.timetable.set_covered(item.key, item.reaching_back(_now()))
 
     async def removed(self, category_id: int) -> None:
         key = _key(category_id)
@@ -416,8 +430,11 @@ class Digests:
             note = f"⚠️ {problem}."
             if exc.problem != "down":
                 note = group_note(exc, feed=words is not None)
+            group = await self.source.kept_group(slug, _now() - reach)
         except UnknownGroup:
             problem = "Pepper.pl has no such group"
+            note = unknown_group_note(feed=words is not None)
+            group = await self.source.kept_group(slug, _now() - reach)
         feed = await self._feed_deals(words, _now() - reach)
         return Preview(choose(group, feed, words, filters).deals, note, problem)
 
@@ -588,7 +605,8 @@ class Digests:
         elif (
             item.words is None
             and attempt.note
-            and not (reasons or attempt.sent or attempt.announced)
+            and attempt.announce
+            and not (attempt.sent or attempt.announced)
         ):
             failure = await self._announce(run, item, attempt, attempt.note)
             if failure is not None:
@@ -612,15 +630,13 @@ class Digests:
             # set first: an unexpected error must not repeat the request either
             attempt.group_after = now + RETRY_AFTER
             try:
-                await self.source.group(item.slug, for_digest=True, ask_blocked=True)
+                await self._read_group(item.slug, ask_blocked=True)
             except (SourceUnavailable, UnknownGroup) as exc:
                 refusal = exc
 
         start = item.feed_start(run.planned, run.covered)
         group = await self.source.kept_group(item.slug, start)
-        feed: list[Deal] = []
-        if item.words is not None:
-            feed = await self.source.kept_deals(_now() - start)
+        feed = [] if attempt.feed_done else await self._feed_deals(item.words, start)
         feed_covers = (
             attempt.feed_done or item.words is None or await self._feed_covers(run.planned)
         )
@@ -630,7 +646,7 @@ class Digests:
         choice = choose(group, feed, item.words, item.filters)
         await self.outbox.offer(item.recipient, choice.deals)
         if asked:
-            self._judge_group(item, attempt, refusal, feed_covers)
+            self._judge_group(item, attempt, refusal)
         attempt.feed_done = feed_covers or (asked and refusal is None)
         attempt.reason = None
         await self._save(
@@ -645,20 +661,24 @@ class Digests:
         item: Digest,
         attempt: _Try,
         refusal: SourceUnavailable | UnknownGroup | None,
-        covered: bool,
     ) -> None:
-        attempt.group_done = True
         note: str | None = None
+        attempt.announce = False
         if isinstance(refusal, UnknownGroup):
-            logger.warning("digest group %s has no feed: %s", item.slug, refusal)
-        elif refusal is not None:
-            note = group_note(refusal, feed=item.words is not None)
-            down = refusal.problem == "down"
-            # with nothing from the feed yet, a blocked group feed may be back before it
-            attempt.group_done = not down and (covered or refusal.problem != "blocked")
+            attempt.group_done = True
+            note = unknown_group_note(feed=item.words is not None)
             if note != attempt.note:
-                level = logging.WARNING if down else logging.ERROR
+                logger.warning("digest group %s has no feed: %s", item.slug, refusal)
+            attempt.announce = True
+        elif refusal is not None:
+            attempt.group_done = refusal.problem == "unreadable"
+            note = group_note(refusal, feed=item.words is not None)
+            if note != attempt.note:
+                level = logging.WARNING if refusal.problem == "down" else logging.ERROR
                 logger.log(level, "Scrape failed for %s: %s", item.slug, refusal)
+            attempt.announce = refusal.problem != "down"
+        else:
+            attempt.group_done = True
         attempt.note = note
 
     async def _feed_covers(self, planned: datetime.datetime) -> bool:
@@ -696,7 +716,6 @@ class Digests:
         limit = AgeLimit(
             posted_before=attempt.planned - item.stale_after,
             offered_before=attempt.planned,
-            hold=not attempt.group_done,
         )
         outcome = await self.outbox.flush(
             item.recipient,

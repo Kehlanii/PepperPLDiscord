@@ -78,13 +78,22 @@ def outage(exc: SourceUnavailable) -> str:
 
 
 def group_note(exc: SourceUnavailable, *, feed: bool = True) -> str:
-    if exc.problem == "down":
+    if exc.problem == "down" or (not feed and exc.problem == "blocked"):
         rest = "their deals follow when they answer."
     elif not feed:
         rest = "new deals of this group cannot be read."
     else:
         rest = "new deals come from the main feed, by words."
     return f"⚠️ {outage(exc)}: {rest}"
+
+
+def unknown_group_note(*, feed: bool = True) -> str:
+    rest = (
+        "new deals come from the main feed, by words."
+        if feed else
+        "new deals of this group cannot be read."
+    )
+    return f"⚠️ Pepper.pl has no feed for this group: {rest}"
 
 
 def noted_outage(note: str) -> str:

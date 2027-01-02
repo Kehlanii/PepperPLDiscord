@@ -262,7 +262,7 @@ def _bot_check_tag(head: str) -> bool:
     )
 
 
-def parse_feed(text: str) -> Parsed:
+def parse_feed(text: str, *, allow_empty: bool = False) -> Parsed:
     body = _skip_preamble(text)
     head = body[:16].lower()
     if head.startswith("<!doctype html") or _bot_check_tag(head):
@@ -275,6 +275,8 @@ def parse_feed(text: str) -> Parsed:
         raise Unreadable(f"feed is not valid XML: {exc}") from None
     items = list(root.iter("item"))
     if not items:
+        if allow_empty and root.find("channel") is not None:
+            return Parsed([], [])
         raise Unreadable("feed has no items")
     deals: list[Deal] = []
     skipped = _Skipped()

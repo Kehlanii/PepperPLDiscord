@@ -163,7 +163,7 @@ def test_blocked_front_page_answer_exactly(sim: Sim) -> None:
     since = refused_since(sim, "/")
     english = (
         f"⚠️ Front page blocked since {since}. "
-        "`p <words>` still searches the news feed."
+        "`p <words>` still searches the kept deals."
     )
     polish = (
         f"⚠️ Strona główna Peppera jest zablokowana od {since}. "
@@ -201,7 +201,7 @@ def test_blocked_group_feeds_answer_exactly(sim: Sim) -> None:
     since = refused_since(sim, "/rss/grupa/x")
     english = (
         f"⚠️ Group feeds blocked since {since}. "
-        "`p <words>` still searches the news feed."
+        "`p <words>` still searches the kept deals."
     )
     polish = (
         f"⚠️ Kanały grup Peppera są zablokowane od {since}. "
@@ -243,7 +243,7 @@ def test_unreadable_front_page_answer_exactly(sim: Sim) -> None:
     since = page.at.astimezone(WARSAW).strftime("%Y-%m-%d %H:%M")
     english = (
         f"⚠️ Front page unreadable since {since}. "
-        "`p <words>` still searches the news feed."
+        "`p <words>` still searches the kept deals."
     )
     polish = (
         f"⚠️ Strona główna Peppera jest nieczytelna od {since}. "
@@ -300,7 +300,7 @@ def test_braces_in_the_query_are_not_formatted(sim: Sim) -> None:
     sim.run_until(f"{DAY} 12:01")
     mark = len(sim.discord.messages)
     sim.say(MEMBER, "p {a}")
-    expected = "🤷 No deals for: **{a}** in the news feed of the last 14 days."
+    expected = "🤷 No deals for: **{a}** in the feeds of the last 14 days."
     assert answers(sim, mark) == [expected], f"p {{a}} answered {answers(sim, mark)!r}"
 
 

@@ -30,7 +30,7 @@ NEXT_DAY = "2027-01-13"
 MINUTE = datetime.timedelta(minutes=1)
 OLD_ID = 1400000
 WORDS = words_option("zasilacz")
-UNREADABLE_FEED = '<?xml version="1.0"?><rss><channel></channel></rss>'
+UNREADABLE_FEED = '<?xml version="1.0"?><rss><channel><item></rss>'
 
 
 def boot(sim: Sim, when: str = f"{DAY} 08:00", slug: str = SLUG) -> Deal:
@@ -262,7 +262,8 @@ def test_digest_without_words_says_once_that_the_group_feeds_are_blocked(
     sim.skip_to(f"{NEXT_DAY} 08:50")
     sim.run_until(f"{NEXT_DAY} 10:00")
     assert len(digest_times(sim)) == 2, f"messages left at {digest_times(sim)}"
-    assert next_run(sim) == "2027-01-14 09:00"
+    expected = f"{DAY} 09:00" if fault == "blocked" else "2027-01-14 09:00"
+    assert next_run(sim) == expected, f"the next run is {next_run(sim)}"
 
 
 def fail_sends(sim: Sim, failure: Exception, *, times: int = 100) -> list[datetime.datetime]:
@@ -304,13 +305,13 @@ def test_refused_announcement_comes_later_once(sim: Sim, fault: str) -> None:
         reason = "HTTP 403"
     sim.run_until(f"{DAY} 09:10")
     [(progress,)] = sim.sql("SELECT progress FROM digest_runs WHERE digest = 'category:1'")
-    assert json.loads(progress)["reason"].startswith(f"announcement failed: {reason}")
+    assert f"announcement failed: {reason}" in json.loads(progress)["reason"]
     assert json.loads(progress)["announced"] is False
     sim.discord.heal()
     sim.run_until(f"{DAY} 12:00")
     [message] = sim.discord.sent(channel=CHANNEL)
     assert local(f"{DAY} 09:14") <= message.at <= local(f"{DAY} 09:17"), f"sent {message.at}"
-    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+    assert next_run(sim) == f"{DAY} 09:00"
 
 
 @pytest.mark.parametrize("fault", ["server_error", "timeout"])
@@ -327,7 +328,7 @@ def test_uncertain_announcement_is_not_repeated(sim: Sim, fault: str) -> None:
     sim.run_until(f"{DAY} 12:00")
     assert len(digest_times(sim)) == int(fault == "timeout"), f"sent at {digest_times(sim)}"
     assert len(log_lines(sim, "the announcement may have arrived")) == 1
-    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+    assert next_run(sim) == f"{DAY} 09:00"
 
 
 def test_crash_after_the_announcement_does_not_repeat_it(sim: Sim) -> None:
@@ -340,7 +341,7 @@ def test_crash_after_the_announcement_does_not_repeat_it(sim: Sim) -> None:
     sim.boot(f"{DAY} 09:12")
     sim.run_until(f"{DAY} 12:00")
     assert len(digest_times(sim)) == 1, f"messages left at {digest_times(sim)}"
-    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+    assert next_run(sim) == f"{DAY} 09:00"
 
 
 def test_crash_after_a_digest_is_not_followed_by_nothing_to_show(sim: Sim) -> None:
@@ -349,7 +350,6 @@ def test_crash_after_a_digest_is_not_followed_by_nothing_to_show(sim: Sim) -> No
     target = feed_deal(1, groups=(MONITORS,))
     sim.site.add(target)
     refuse_first_day(sim)
-    sim.site.fail(403, "/rss/grupa")
     original = sim.bot.digests.timetable.done
 
     async def crash(run: Any) -> None:
@@ -433,7 +433,7 @@ def test_leftover_deals_without_words_do_not_name_the_feed(sim: Sim) -> None:
     [message] = sim.discord.sent(channel=CHANNEL)
     assert message.shows(target), f"the digest shows {message.text!r}"
     assert re.search(
-        r"⚠️ Group feeds blocked since \S+ \d\d:\d\d: new deals of this group cannot be read\.",
+        r"⚠️ Group feeds blocked since \S+ \d\d:\d\d: their deals follow when they answer\.",
         message.text,
     ), f"the digest says {message.text!r}"
     assert "main feed" not in message.text
@@ -464,7 +464,7 @@ def test_digest_with_words_and_no_hits_stays_silent_while_blocked(sim: Sim) -> N
     sim.run_until(f"{DAY} 10:00")
     require(group_requests(sim, f"{DAY} 09:00"), "no group feed was asked")
     assert digest_times(sim) == []
-    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+    assert next_run(sim) == f"{DAY} 09:00"
 
 
 def test_group_feed_that_stays_down_is_logged_when_it_changes(sim: Sim) -> None:
@@ -538,7 +538,7 @@ def test_feed_and_group_feeds_blocked_at_nine(sim: Sim) -> None:
     [message] = sim.discord.sent(channel=CHANNEL)
     assert message.shows(target), f"the digest shows {message.text!r}"
     assert "Group feeds blocked since" in message.text
-    assert next_run(sim) == f"{NEXT_DAY} 09:00"
+    assert next_run(sim) == f"{DAY} 09:00"
 
 
 def test_group_feed_read_while_the_feed_is_blocked_ends_the_run(sim: Sim) -> None:
@@ -561,7 +561,7 @@ def test_blocked_group_feed_that_is_back_before_the_feed_fills_the_digest(sim: S
     sim.run_until(f"{DAY} 09:40")
     sim.site.heal()
     sim.site.fail(403, "/rss/wszystkie")
-    sim.run_until(f"{DAY} 10:30")
+    sim.run_until(f"{DAY} 10:45")
     require(sim.call(lambda bot: bot.source.status()).feed.state == "blocked", "the feed works")
     assert counts(sim, target) == [1], f"digests left at {digest_times(sim)}"
     assert next_run(sim) == f"{NEXT_DAY} 09:00"
@@ -576,7 +576,7 @@ def test_deal_shown_late_by_the_feed_comes_the_next_day(sim: Sim) -> None:
     sim.site.fail(403, "/rss/grupa")
     sim.run_until(f"{DAY} 11:00")
     assert counts(sim, target) == [0]
-    assert next_run(sim) == f"{NEXT_DAY} 09:00", "the run of the first day is still open"
+    assert next_run(sim) == f"{DAY} 09:00", "the blocked run stays open"
     sim.run_until(f"{NEXT_DAY} 09:10")
     on_time(sim, NEXT_DAY)
     assert counts(sim, target) == [1]

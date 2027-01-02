@@ -377,6 +377,7 @@ def test_ten_refused_flight_days_leave_the_last_seven(sim: Sim) -> None:
 
 def test_covered_is_stored_for_flights_and_a_feed_deal_survives_a_long_break(sim: Sim) -> None:
     boot(sim, f"{DAY} 07:00")
+    sim.site.add(flight(2, f"{DAY} 06:00"))
     target = flight(1, f"{DAY} 10:00", groups=(), category="Podróże")
     sim.site.add(target)
     sim.run_until(f"{DAY} 08:10")
@@ -409,7 +410,7 @@ def test_manual_report_shows_feed_deals_while_group_feeds_are_blocked(sim: Sim, 
     with pytest.raises(Exception, match="group feeds blocked"):
         sim.call(lambda bot: bot.source.group(FLIGHTS))
     [asked] = group_requests(sim)
-    sim.run_until(f"{DAY} 11:35")
+    sim.run_until(f"{DAY} 11:55")
     requests_before = len(group_requests(sim))
     before = everything(sim)
     answer = ask(sim, way)

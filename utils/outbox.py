@@ -37,7 +37,6 @@ _RECIPIENT_CODES = frozenset(
 _RETRY_DELAY = 1.0
 _HISTORY_DENIED = "the bot may not read message history"
 _UNREADABLE_DEAL = "unreadable stored deal"
-_HELD = "older deals wait for the group feed"
 _QUERY_CHUNK = 500
 _REQUIRED_FIELDS = frozenset({"thread_id", "title", "link", "posted_at", "description"})
 _OPTIONAL_FIELDS = tuple(f.name for f in fields(Deal) if f.name not in _REQUIRED_FIELDS)
@@ -69,11 +68,10 @@ class Flushed:
 
 @dataclass(frozen=True)
 class AgeLimit:
-    """A waiting deal is stale when it is older than both moments; hold keeps it for later."""
+    """A waiting deal is stale when it is older than both moments."""
 
     posted_before: datetime.datetime
     offered_before: datetime.datetime
-    hold: bool
 
 
 @dataclass(frozen=True)
@@ -397,19 +395,13 @@ class Outbox:
             sent += lookup.sent
             unread = lookup.unread
         await self._expire(recipient, "waiting")
-        if limit is not None and not limit.hold:
+        if limit is not None:
             await self._expire_stale(recipient, limit, spared=unread)
         if wanted is not None:
             await self._drop(recipient, wanted)
         rows = [row for row in await self._open_rows(recipient.key) if row.state == "waiting"]
-        held: str | None = None
-        if limit is not None and limit.hold:
-            due = [row for row in rows if not _stale(row, limit)]
-            if len(due) < len(rows):
-                held = _HELD
-            rows = due
         if not rows:
-            return await self._result(recipient, sent, held, False)
+            return await self._result(recipient, sent, None, False)
         if channel is None:
             try:
                 channel = await self._open_channel(recipient)
@@ -492,7 +484,7 @@ class Outbox:
                 message.id,
                 ids,
             )
-        return await self._result(recipient, sent, last_reason or held, False)
+        return await self._result(recipient, sent, last_reason, False)
 
     def _halve(self, recipient: Recipient, batch: list[_Row]) -> list[list[_Row]]:
         nonce = _nonce(recipient.key, [row.thread_id for row in batch])

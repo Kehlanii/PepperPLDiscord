@@ -15,6 +15,7 @@ from utils.digest_content import (
     noted_outage,
     nothing_embed,
     refusal,
+    unknown_group_note,
 )
 from utils.source import Problem, SourceUnavailable
 from utils.words import DigestWords
@@ -240,14 +241,28 @@ def test_group_note(problem: Problem, expected: str) -> None:
 def test_group_note_without_the_feed(problem: Problem) -> None:
     exc = SourceUnavailable("group feeds", problem, EIGHT)
     note = group_note(exc, feed=False)
-    if problem == "down":
-        assert note == group_note(exc)
+    if problem in ("down", "blocked"):
+        assert note == group_note(exc, feed=problem == "down")
+        assert note.endswith("their deals follow when they answer.")
     else:
         assert note == (
             f"⚠️ Group feeds {problem} since 2027-01-12 09:00: "
             "new deals of this group cannot be read."
         )
         assert noted_outage(note) == f"Group feeds {problem} since 2027-01-12 09:00"
+
+
+@pytest.mark.parametrize(
+    ("feed", "rest"),
+    [
+        (True, "new deals come from the main feed, by words."),
+        (False, "new deals of this group cannot be read."),
+    ],
+)
+def test_unknown_group_note(feed: bool, rest: str) -> None:
+    note = unknown_group_note(feed=feed)
+    assert note == f"⚠️ Pepper.pl has no feed for this group: {rest}"
+    assert noted_outage(note) == "Pepper.pl has no feed for this group"
 
 
 def test_nothing_embed_names_the_outage_and_the_way_out() -> None:

@@ -885,7 +885,7 @@ def test_digest_call_thirty_seconds_early_waits_and_asks(sim: Sim) -> None:
     started = sim.now
     mark = len(sim.site.requests)
     with pytest.raises(unavailable(sim)):
-        sim.call(lambda bot: bot.source.group(SLUG, for_digest=True, ask_blocked=True))
+        sim.call(lambda bot: bot.source.group("monitory", for_digest=True, ask_blocked=True))
     requests = group_requests(sim, mark)
     assert len(requests) == 1, (
         f"an early digest call made {len(requests)} requests: "
@@ -1166,13 +1166,13 @@ def test_flight_digest_retries_after_a_server_error(sim: Sim) -> None:
     )
 
 
-def test_flight_digest_does_not_retry_a_refusal(sim: Sim) -> None:
+def test_refused_flight_feed_is_asked_once_an_hour(sim: Sim) -> None:
     sim.env["FLIGHT_CHANNEL_ID"] = str(FLIGHT_CHANNEL)
     sim.boot(f"{DAY} 07:30")
     sim.site.add(Deal(1400001, "Lot do Rzymu", published=f"{DAY} 06:00", groups=(FLIGHT_SLUG,)))
     sim.site.fail(403, GROUP_PATH)
     mark = len(sim.site.requests)
-    sim.run_until(f"{DAY} 10:30")
+    sim.run_until(f"{DAY} 11:00")
     asked = flight_requests(sim, mark)
     assert len(asked) == 3, (
         f"a refused flight feed was asked {len(asked)} times: "
