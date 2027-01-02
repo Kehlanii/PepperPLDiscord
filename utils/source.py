@@ -4,7 +4,7 @@ import email.utils
 import logging
 import math
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
@@ -31,7 +31,7 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BLOCKED_STATUSES = frozenset({401, 403, 429, 451})
 _DOWN_ESCALATE = 3.0 * 3600
 _REUSE_ANSWER = 300.0
-# after a block, another group gets the first request before the refused one again
+# after a block, a refused group leaves the first request to the others
 _REFUSED_TURN = 20.0 * 60
 _GROUP_SLUG = re.compile(r"[a-z0-9-]+")
 
@@ -262,6 +262,7 @@ class PepperSource:
         self._locks = {key: asyncio.Lock() for key in ("feed", "groups", "pages")}
         self._kept: dict[str, tuple[float, Parsed | SourceUnavailable | UnknownGroup]] = {}
         self._failed: dict[str, str | None] = {"feed": None, "groups": None, "pages": None}
+        self._refused_groups: set[str] = set()
 
     async def new_deals(
         self, max_age: datetime.timedelta = datetime.timedelta(days=1)
@@ -273,8 +274,14 @@ class PepperSource:
             self.first_poll.set()
 
     async def group(
-        self, slug: str, *, for_digest: bool = False, ask_blocked: bool = False
+        self,
+        slug: str,
+        *,
+        for_digest: bool = False,
+        ask_blocked: bool = False,
+        others: Collection[str] = (),
     ) -> list[Deal]:
+        """`others` are the groups that also wait for a request."""
         if _GROUP_SLUG.fullmatch(slug) is None:
             raise UnknownGroup(slug)
         known = await self._known_group(slug)
@@ -283,14 +290,20 @@ class PepperSource:
             return parse_feed(text, allow_empty=not known)
 
         store = self._group_store(slug) if for_digest else None
+        url = Config.GROUP_URL_TEMPLATE.format(slug)
+        rivals = {Config.GROUP_URL_TEMPLATE.format(other) for other in others} - {url}
         parsed = await self._ask(
             _GROUPS,
-            Config.GROUP_URL_TEMPLATE.format(slug),
+            url,
             parse_group,
             store,
             for_command=not for_digest,
             ask_blocked=ask_blocked,
             group=True,
+            gives_way=bool(rivals) and (
+                url == self._failed["groups"]
+                or (url in self._refused_groups and bool(rivals - self._refused_groups))
+            ),
         )
         return list(parsed.deals)
 
@@ -383,6 +396,7 @@ class PepperSource:
         for_command: bool = False,
         ask_blocked: bool = True,
         group: bool = False,
+        gives_way: bool = False,
     ) -> Parsed:
         kept = self._kept_answer(url) if for_command else None
         if kept is not None:
@@ -390,7 +404,7 @@ class PepperSource:
         # before the lock too: a command must not queue behind a waiting digest
         await self._wait_or_refuse(
             source, await self._read_row(source.key), ask_blocked=ask_blocked,
-            gives_way=not for_command and url == self._failed[source.key],
+            gives_way=gives_way,
         )
         async with self._locks[source.key]:
             kept = self._kept_answer(url) if for_command else None
@@ -399,7 +413,7 @@ class PepperSource:
             old = await self._read_row(source.key)
             await self._wait_or_refuse(
                 source, old, ask_blocked=ask_blocked,
-                gives_way=not for_command and url == self._failed[source.key],
+                gives_way=gives_way,
             )
             try:
                 answer = await self._fetch(url, parse, group=group)
@@ -420,6 +434,11 @@ class PepperSource:
                 self._failed[source.key] = None if answer.state == "ok" else url
                 if answer.parsed is not None:
                     self._keep_answer(url, answer.parsed)
+            if source is _GROUPS:
+                if answer.state == "blocked":
+                    self._refused_groups.add(url)
+                elif answer.state == "ok":
+                    self._refused_groups.clear()
             async with self.db.transaction():
                 if answer.state == "ok" and store is not None and answer.parsed is not None:
                     await store(answer.parsed, answer.sent_at, old)

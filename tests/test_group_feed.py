@@ -779,3 +779,34 @@ def test_words_given_during_a_refusal_use_the_open_run(sim: Sim) -> None:
     sim.site.heal()
     sim.run_until("2027-01-15 12:00")
     assert counts(sim, deal) == [1], f"deliveries after the block ended: {counts(sim, deal)}"
+
+
+def test_three_refused_groups_leave_the_healthy_one_its_turns(sim: Sim) -> None:
+    boot(sim, f"{DAY} 08:00")
+    refused = ("aaa", "bbb", "ccc")
+    for index, slug in enumerate((*refused, OTHER)):
+        sim.site.add(placeholder(1820000 + index, slug))
+        add_schedule(sim, f"{slug} daily 09:00 <#{CHANNEL}>")
+    sim.run_until(f"{DAY} 09:20")
+    for slug in refused:
+        sim.site.fail(403, f"/rss/grupa/{slug}")
+    start = local(f"{DAY} 10:00")
+    deals = [
+        group_deal(
+            1820100 + hour,
+            f"Gra {hour}",
+            published=(start + datetime.timedelta(hours=hour)).strftime("%Y-%m-%d %H:%M"),
+            slug=OTHER,
+        )
+        for hour in range(90)
+    ]
+    sim.site.add(*deals)
+    sim.run_until("2027-01-17 12:00")
+    got = counts(sim, *deals)
+    assert got == [1] * 90, f"deals delivered: {got}"
+    reads = [
+        request for request in sim.site.requests
+        if request.path_qs == f"/rss/grupa/{OTHER}" and request.at >= local(f"{DAY} 09:20")
+    ]
+    longest = max(shifts(reads))
+    assert longest <= datetime.timedelta(hours=8), f"the longest time without a read: {longest}"

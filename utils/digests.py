@@ -313,6 +313,7 @@ class Digests:
         # what the latest run of each digest refused: (thread id, reason)
         self._refused: dict[str, tuple[datetime.datetime, set[tuple[int, str]]]] = {}
         self._group_retry: dict[str, datetime.datetime] = {}
+        self._slugs: set[str] = set()
 
     async def start(self) -> None:
         """Plan the digests that have no row yet."""
@@ -366,7 +367,9 @@ class Digests:
 
     async def _read_group(self, slug: str, *, ask_blocked: bool = False) -> None:
         try:
-            await self.source.group(slug, for_digest=True, ask_blocked=ask_blocked)
+            await self.source.group(
+                slug, for_digest=True, ask_blocked=ask_blocked, others=self._slugs
+            )
         except UnknownGroup:
             self._group_retry[slug] = _now() + GROUP_EVERY
             raise
@@ -454,6 +457,7 @@ class Digests:
                 digests[item.key] = item
         if self._flights is not None:
             digests[self._flights.key] = self._flights
+        self._slugs = {item.slug for item in digests.values()}
         return digests
 
     async def _find(self, category_id: int) -> CategoryDigest | None:

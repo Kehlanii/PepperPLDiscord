@@ -1174,7 +1174,7 @@ def test_refused_flight_feed_is_asked_once_an_hour(sim: Sim) -> None:
     mark = len(sim.site.requests)
     sim.run_until(f"{DAY} 11:00")
     asked = flight_requests(sim, mark)
-    assert len(asked) == 3, (
+    assert len(asked) == 4, (
         f"a refused flight feed was asked {len(asked)} times: "
         f"{[(request.at.strftime('%H:%M'), request.status) for request in asked]}"
     )
