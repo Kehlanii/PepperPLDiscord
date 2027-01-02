@@ -704,3 +704,78 @@ def test_upgrade_forgets_the_covered_time_only_without_words(tmp_path: Path) -> 
     assert covered == {
         "category:1": None, "category:2": 100.0, "category:3": 100.0, "flights": 100.0,
     }
+
+
+TRUNCATED_FEED = '<?xml version="1.0"?><rss><channel><item></rss>'
+
+
+def test_resuming_during_a_refusal_keeps_an_old_group_deal(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(placeholder(1790000))
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    deal = group_deal(1790001, "Monitor Dell", published=f"{DAY} 08:45")
+    sim.site.add(deal)
+    sim.run_until(f"{DAY} 08:50")
+    sim.site.fail(403, "/rss/grupa")
+    sim.run_until(f"{DAY} 09:10")
+    sim.skip_to("2027-01-16 08:50")
+    sim.run_until("2027-01-16 09:10")
+    sim.say(2, f"p cat pause:{SLUG}", admin=True)
+    sim.run_for(minutes=5)
+    sim.say(2, f"p cat resume:{SLUG}", admin=True)
+    sim.run_until("2027-01-17 08:50")
+    sim.site.heal()
+    sim.run_until("2027-01-17 12:00")
+    assert counts(sim, deal) == [1], f"deliveries on day 6: {counts(sim, deal)}"
+    sim.run_until("2027-01-18 09:10")
+    assert counts(sim, deal) == [1], f"deliveries after day 6: {counts(sim, deal)}"
+
+
+@pytest.mark.parametrize("fault", ["truncated", "404"], ids=["truncated", "not-found"])
+def test_weekly_digest_gets_the_deal_after_a_short_group_failure(
+    sim: Sim, fault: str
+) -> None:
+    boot(sim, f"{DAY} 08:00")
+    sim.site.add(placeholder(1800000))
+    add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday")
+    deal = group_deal(1800001, "Monitor Dell", published=f"{DAY} 08:30")
+    sim.site.add(deal)
+    sim.run_until(f"{DAY} 08:58")
+    if fault == "truncated":
+        sim.site.replace(TRUNCATED_FEED, "/rss/grupa")
+    else:
+        sim.site.fail(404, "/rss/grupa")
+    sim.run_until(f"{DAY} 09:05")
+    sim.site.heal()
+    sim.run_until(f"{DAY} 12:00")
+    got = sim.discord.delivered(deal, channel=CHANNEL)
+    assert len(got) == 1, f"deal {deal.id} delivered {len(got)} times"
+    assert got[0].at <= local(f"{DAY} 10:30"), f"the deal arrived at {got[0].at}"
+    told = [
+        message for message in sim.discord.sent(channel=CHANNEL)
+        if "nothing to show" in message.text
+    ]
+    assert len(told) <= 1, f"the channel was told {len(told)} times: {[m.text for m in told]}"
+
+
+def test_words_given_during_a_refusal_use_the_open_run(sim: Sim) -> None:
+    boot(sim)
+    sim.site.add(placeholder(1810000))
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    deal = Deal(
+        1810001, "Zasilacz 750W", published=f"{DAY} 08:40", groups=(),
+        category="Elektronika",
+    )
+    sim.site.add(deal)
+    sim.run_until(f"{DAY} 08:50")
+    sim.site.fail(403, "/rss/grupa")
+    sim.run_until(f"{DAY} 09:10")
+    sim.skip_to("2027-01-15 09:50")
+    sim.run_until("2027-01-15 10:00")
+    sim.say(2, f"p cat words:{SLUG} zasilacz", admin=True)
+    sim.run_until("2027-01-15 10:10")
+    assert counts(sim, deal) == [1], f"deliveries before the block ended: {counts(sim, deal)}"
+    sim.run_until("2027-01-15 10:55")
+    sim.site.heal()
+    sim.run_until("2027-01-15 12:00")
+    assert counts(sim, deal) == [1], f"deliveries after the block ended: {counts(sim, deal)}"

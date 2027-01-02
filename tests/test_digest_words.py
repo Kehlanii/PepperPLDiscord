@@ -262,7 +262,7 @@ def test_digest_without_words_says_once_that_the_group_feeds_are_blocked(
     sim.skip_to(f"{NEXT_DAY} 08:50")
     sim.run_until(f"{NEXT_DAY} 10:00")
     assert len(digest_times(sim)) == 2, f"messages left at {digest_times(sim)}"
-    expected = f"{DAY} 09:00" if fault == "blocked" else "2027-01-14 09:00"
+    expected = f"{DAY} 09:00"
     assert next_run(sim) == expected, f"the next run is {next_run(sim)}"
 
 
@@ -350,22 +350,25 @@ def test_crash_after_a_digest_is_not_followed_by_nothing_to_show(sim: Sim) -> No
     target = feed_deal(1, groups=(MONITORS,))
     sim.site.add(target)
     refuse_first_day(sim)
-    original = sim.bot.digests.timetable.done
+    sim.site.fail(403, "/rss/grupa")
+    original = sim.bot.digests._flush
 
-    async def crash(run: Any) -> None:
+    async def crash(run: Any, item: Any, attempt: Any) -> Any:
+        outcome = await original(run, item, attempt)
         if sim.discord.sent(channel=CHANNEL):
             sim.crash()
             await asyncio.get_running_loop().create_future()
-        await original(run)
+        return outcome
 
-    sim.monkeypatch.setattr(sim.bot.digests.timetable, "done", crash)
+    sim.monkeypatch.setattr(sim.bot.digests, "_flush", crash)
     sim.run_until(f"{NEXT_DAY} 09:10")
     require(not sim.alive, "the planned crash did not happen")
     sim.boot(f"{NEXT_DAY} 09:12")
     sim.run_until(f"{NEXT_DAY} 10:00")
     [message] = sim.discord.sent(channel=CHANNEL)
     assert message.shows(target), f"the digest says {message.text!r}"
-    assert next_run(sim) == "2027-01-14 09:00"
+    assert "nothing to show" not in message.text, f"the digest says {message.text!r}"
+    assert next_run(sim) == f"{DAY} 09:00", f"the next run is {next_run(sim)}"
 
 
 @pytest.mark.parametrize("fault", ["blocked", "unreadable"])
@@ -384,7 +387,7 @@ def test_open_run_without_words_reads_the_group_feed_again(sim: Sim, fault: str)
         # the flight digest shares the pause between two requests
         asked = group_requests(sim, f"{DAY} 09:00")
     gaps = [later - earlier for earlier, later in zip(asked, asked[1:], strict=False)]
-    least = 60 if fault == "blocked" else 14
+    least = 60
     assert len(asked) >= 2, f"the group feed was asked only at {asked}"
     assert min(gaps) >= least * MINUTE, f"gaps between the requests were {gaps}"
     sim.site.heal()
@@ -595,16 +598,19 @@ def test_group_without_a_feed_is_filled_from_the_feed(sim: Sim) -> None:
     assert len(group_requests(sim, f"{DAY} 09:00")) == 1
 
 
-def test_unreadable_group_feed_is_asked_once(sim: Sim) -> None:
+def test_unreadable_group_feed_is_asked_again_after_an_hour(sim: Sim) -> None:
     boot(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
     target = feed_deal(1)
     sim.site.add(target)
     sim.run_until(f"{DAY} 08:02")
     sim.site.replace(UNREADABLE_FEED, "/rss/grupa")
-    sim.run_until(f"{DAY} 10:00")
+    sim.run_until(f"{DAY} 09:50")
     asked = group_requests(sim, f"{DAY} 09:00")
     assert len(asked) == 1, f"the group feed was asked at {asked}"
+    sim.run_until(f"{DAY} 10:10")
+    asked = group_requests(sim, f"{DAY} 09:00")
+    assert len(asked) == 2, f"the group feed was asked at {asked}"
     [message] = sim.discord.sent(channel=CHANNEL)
     assert message.shows(target)
     assert says_unreadable_since(message.text, asked[0]), f"the digest says {message.text!r}"

@@ -608,16 +608,18 @@ def test_covered_outlives_the_run(tmp_path: Path, ending: str) -> None:
 def test_covered_is_set_by_a_plan_and_raised_only_when_known(tmp_path: Path) -> None:
     entry = Entry(NAME, schedule("daily 09:00"))
     early, late = at("2027-01-11 08:00"), at("2027-01-12 08:00")
+    after = at("2027-01-13 08:00")
 
     async def scenario(timetable: Timetable) -> None:
         # a tick may plan a new digest first
         await timetable.due([entry], late)
-        assert not await timetable.raise_covered(NAME, late)
+        assert not await timetable.raise_covered(NAME, late, planned_before=after)
         assert await covered(timetable) is None
         await timetable.plan(entry, late, covered=early)
         assert await covered(timetable) == early
-        assert await timetable.raise_covered(NAME, late)
-        assert not await timetable.raise_covered(NAME, early)
+        assert not await timetable.raise_covered(NAME, late, planned_before=late)
+        assert await timetable.raise_covered(NAME, late, planned_before=after)
+        assert not await timetable.raise_covered(NAME, early, planned_before=after)
         assert await covered(timetable) == late
 
     with_timetable(tmp_path, scenario)

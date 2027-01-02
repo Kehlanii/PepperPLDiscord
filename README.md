@@ -141,7 +141,7 @@ When Pepper refuses requests, the bot asks again rarely: the feeds once an hour;
 
 The owner of the Discord application gets one private message when a refusal starts and one when it is over. Start titles: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` or `⚠️ Pepper: group feeds blocked since YYYY-MM-DD HH:MM`; the state can also be `unreadable` or `down`. End titles: `✅ Pepper: feed works again` or `✅ Pepper: group feeds work again`. The bot writes after it is sure it is not a short glitch: two refused or unreadable answers in a row (the same unreadable group feed asked for again by a command counts once), or three hours without an answer.
 
-While group feeds are refused, digests send the deals read before. With words they also go on from the main feed, and their embed says `⚠️ Group feeds blocked since YYYY-MM-DD HH:MM: new deals come from the main feed, by words.` It says `unreadable` instead of `blocked` when Pepper answers but the bot cannot read the answer. A digest without words and without kept deals has nothing to show and says so. A blocked digest stays open and sends the group's deals when Pepper answers again.
+While group feeds are refused, digests send the deals read before. With words they also go on from the main feed, and their embed says `⚠️ Group feeds blocked since YYYY-MM-DD HH:MM: new deals come from the main feed, by words.` It says `unreadable` instead of `blocked` when Pepper answers but the bot cannot read the answer. A digest without words and without kept deals has nothing to show and says so. A digest whose group feed cannot be read stays open and sends the group's deals when Pepper answers again.
 
 ## Project Structure
 
@@ -360,7 +360,7 @@ Gdy Pepper odrzuca zapytania, bot pyta ponownie rzadko: kanały RSS co godzinę;
 
 Właściciel aplikacji Discord dostaje jedną wiadomość prywatną, gdy odmowa się zaczyna, i jedną, gdy się kończy. Tytuły początkowe: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` lub `⚠️ Pepper: group feeds blocked since YYYY-MM-DD HH:MM`; stan może być też `unreadable` lub `down`. Tytuły końcowe: `✅ Pepper: feed works again` lub `✅ Pepper: group feeds work again`. Bot pisze, gdy ma pewność, że to nie krótka awaria: dwie odmowy lub nieczytelne odpowiedzi z rzędu (ten sam nieczytelny kanał grupy, o który znów pyta komenda, liczy się raz) albo trzy godziny bez odpowiedzi.
 
-Gdy kanały grup są niedostępne, podsumowania wysyłają okazje odczytane wcześniej. Ze słowami idą też dalej z kanału głównego, a ich embed mówi `⚠️ Group feeds blocked since YYYY-MM-DD HH:MM: new deals come from the main feed, by words.` Zamiast `blocked` jest tam `unreadable`, gdy Pepper odpowiada, ale bot nie może odczytać odpowiedzi. Podsumowanie bez słów i bez zachowanych okazji nie ma nic do pokazania i mówi o tym. Zablokowane podsumowanie pozostaje otwarte i wysyła okazje grupy, gdy Pepper znów odpowiada.
+Gdy kanały grup są niedostępne, podsumowania wysyłają okazje odczytane wcześniej. Ze słowami idą też dalej z kanału głównego, a ich embed mówi `⚠️ Group feeds blocked since YYYY-MM-DD HH:MM: new deals come from the main feed, by words.` Zamiast `blocked` jest tam `unreadable`, gdy Pepper odpowiada, ale bot nie może odczytać odpowiedzi. Podsumowanie bez słów i bez zachowanych okazji nie ma nic do pokazania i mówi o tym. Gdy kanału grupy nie można odczytać, podsumowanie pozostaje otwarte i wysyła okazje grupy, gdy Pepper znów odpowiada.
 
 ## Struktura Projektu
 

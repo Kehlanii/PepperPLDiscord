@@ -42,6 +42,7 @@ logger = logging.getLogger("PepperBot.Digests")
 FLIGHT_SLUG = "bilety-lotnicze"
 RETRY_AFTER = datetime.timedelta(minutes=15)
 GROUP_EVERY = datetime.timedelta(hours=3)
+GROUP_SLOW_RETRY = datetime.timedelta(hours=1)
 _FEED_SLACK = datetime.timedelta(minutes=20)
 _STALE_AFTER = datetime.timedelta(days=7)
 _DAY = datetime.timedelta(days=1)
@@ -222,6 +223,7 @@ class _Try:
     group_done: bool = False
     group_after: datetime.datetime | None = None
     feed_done: bool = False
+    words: str | None = None
     note: str | None = None
     sent: int = 0
     announced: bool = False
@@ -240,6 +242,7 @@ class _Try:
                 group_done=bool(data["group_done"]),
                 group_after=None if group_after is None else _moment(group_after),
                 feed_done=bool(data["feed_done"]),
+                words=None if data.get("words") is None else str(data["words"]),
                 note=None if data["note"] is None else str(data["note"]),
                 sent=int(data["sent"]),
                 announced=bool(data.get("announced")),
@@ -259,6 +262,7 @@ class _Try:
                 "group_done": self.group_done,
                 "group_after": None if self.group_after is None else self.group_after.timestamp(),
                 "feed_done": self.feed_done,
+                "words": self.words,
                 "note": self.note,
                 "sent": self.sent,
                 "announced": self.announced,
@@ -269,9 +273,9 @@ class _Try:
         )
 
     def asks_group(self, item: Digest, now: datetime.datetime) -> bool:
-        # an open run without words has nothing but the group feed, which may be back
-        wanted = not self.group_done or (item.words is None and self.note is not None)
-        return wanted and (self.group_after is None or self.group_after <= now)
+        return not self.group_done and (
+            self.group_after is None or self.group_after <= now
+        )
 
     def collects(self, item: Digest, now: datetime.datetime) -> bool:
         return not (self.group_done and self.feed_done) or self.asks_group(item, now)
@@ -288,7 +292,9 @@ class _Try:
 
 def _group_reason(note: str) -> str:
     text = noted_outage(note)
-    head, _, _ = text.partition(" since ")
+    head, since, _ = text.partition(" since ")
+    if not since:
+        return f"group feed unknown: {text[0].lower()}{text[1:]}"
     state = head.removeprefix("Group feeds ")
     return f"group feed {state}: {text[0].lower()}{text[1:]}"
 
@@ -385,14 +391,16 @@ class Digests:
         item = await self._find(category_id)
         if item is not None:
             now = _now()
-            await self.timetable.resume(item.entry, now)
             # two, or a pause over a single run would lose deals
             least = item.reaching_back(now, periods=2)
-            if await self.timetable.raise_covered(item.key, least):
+            planned_before = now - 2 * item.period
+            # before resume, which replaces next_run
+            if await self.timetable.raise_covered(item.key, least, planned_before=planned_before):
                 logger.info(
                     "%s: resumed, deals posted before %s are left out",
                     item.key, _local(least - _DAY),
                 )
+            await self.timetable.resume(item.entry, now)
 
     async def removed(self, category_id: int) -> None:
         key = _key(category_id)
@@ -547,7 +555,7 @@ class Digests:
             logger.warning("%s (%s): unreadable progress ignored: %s", item.key, item.slug, exc)
             return None
         # the clock was set back or the value is damaged
-        if stored.group_after is not None and stored.group_after > now + RETRY_AFTER:
+        if stored.group_after is not None and stored.group_after > now + GROUP_SLOW_RETRY:
             stored.group_after = None
         return stored
 
@@ -601,7 +609,7 @@ class Digests:
         reasons = attempt.missing()
         if outcome.unknown_channel or outcome.waiting:
             reasons.append(f"{outcome.waiting} deals waiting: {outcome.reason}")
-        # a note on a group feed that is done: it is blocked or unreadable
+        # a note on an open group feed: it is blocked, unreadable or unknown
         elif (
             item.words is None
             and attempt.note
@@ -624,6 +632,10 @@ class Digests:
         self, run: Run, item: Digest, attempt: _Try, now: datetime.datetime
     ) -> bool:
         """Offer the deals of the group feed and the feed; False when the digest is inactive."""
+        words = None if item.words is None else item.words.text
+        if attempt.words != words:
+            attempt.feed_done = False
+            attempt.words = words
         refusal: SourceUnavailable | UnknownGroup | None = None
         asked = attempt.asks_group(item, now)
         if asked:
@@ -646,7 +658,7 @@ class Digests:
         choice = choose(group, feed, item.words, item.filters)
         await self.outbox.offer(item.recipient, choice.deals)
         if asked:
-            self._judge_group(item, attempt, refusal)
+            self._judge_group(item, attempt, refusal, now)
         attempt.feed_done = feed_covers or (asked and refusal is None)
         attempt.reason = None
         await self._save(
@@ -661,24 +673,25 @@ class Digests:
         item: Digest,
         attempt: _Try,
         refusal: SourceUnavailable | UnknownGroup | None,
+        now: datetime.datetime,
     ) -> None:
         note: str | None = None
+        attempt.group_done = refusal is None
         attempt.announce = False
         if isinstance(refusal, UnknownGroup):
-            attempt.group_done = True
             note = unknown_group_note(feed=item.words is not None)
             if note != attempt.note:
                 logger.warning("digest group %s has no feed: %s", item.slug, refusal)
             attempt.announce = True
+            attempt.group_after = now + GROUP_SLOW_RETRY
         elif refusal is not None:
-            attempt.group_done = refusal.problem == "unreadable"
             note = group_note(refusal, feed=item.words is not None)
             if note != attempt.note:
                 level = logging.WARNING if refusal.problem == "down" else logging.ERROR
                 logger.log(level, "Scrape failed for %s: %s", item.slug, refusal)
             attempt.announce = refusal.problem != "down"
-        else:
-            attempt.group_done = True
+            delay = GROUP_SLOW_RETRY if refusal.problem == "unreadable" else RETRY_AFTER
+            attempt.group_after = now + delay
         attempt.note = note
 
     async def _feed_covers(self, planned: datetime.datetime) -> bool:

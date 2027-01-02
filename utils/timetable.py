@@ -273,12 +273,18 @@ class Timetable:
             return
         await self._store(entry.name, entry.schedule.text, planned)
 
-    async def raise_covered(self, name: str, least: datetime.datetime) -> bool:
-        """Whether a known value was moved forward."""
+    async def raise_covered(
+        self, name: str, least: datetime.datetime, *, planned_before: datetime.datetime
+    ) -> bool:
+        """Whether a known value was moved forward; only when the last planned run is that old."""
         async with self.db.transaction() as conn:
+            # next_run stays at the first undone run, its progress knows the latest
             cur = await conn.execute(
-                "UPDATE digest_runs SET covered = ? WHERE digest = ? AND covered < ?",
-                (least.timestamp(), name, least.timestamp()),
+                "UPDATE digest_runs SET covered = ? WHERE digest = ? AND covered < ? "
+                "AND COALESCE("
+                "CASE WHEN json_valid(progress) THEN json_extract(progress, '$.planned') END, "
+                "next_run) < ?",
+                (least.timestamp(), name, least.timestamp(), planned_before.timestamp()),
             )
         return cur.rowcount > 0
 

@@ -178,12 +178,12 @@ def test_refused_digest_asks_the_group_feed_once_and_sends_now_and_then(sim: Sim
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
 
 
-def test_group_without_a_feed_ends_the_run(sim: Sim) -> None:
+def test_group_without_a_feed_keeps_the_run_open(sim: Sim) -> None:
     target = start(sim)
     sim.site.remove(target)
     sim.run_until(f"{DAY} 12:10")
-    assert len(group_requests(sim)) == 2, f"the group feed was asked at {group_requests(sim)}"
-    assert next_run(sim) == f"{NEXT_DAY} 09:00", f"the next run is {next_run(sim)}"
+    assert len(group_requests(sim)) == 4, f"the group feed was asked at {group_requests(sim)}"
+    assert next_run(sim) == NINE, f"the next run is {next_run(sim)}"
     logged = warnings(sim, SLUG)
     assert len(logged) == 1, f"warnings were {logged}"
 
@@ -318,6 +318,12 @@ def test_unreadable_progress_counts_as_none(sim: Sim, text: str) -> None:
             "their deals follow when they answer.",
             "group feed down: group feeds down since 2027-01-12 09:00",
             id="down",
+        ),
+        pytest.param(
+            "⚠️ Pepper.pl has no feed for this group: "
+            "new deals come from the main feed, by words.",
+            "group feed unknown: pepper.pl has no feed for this group",
+            id="unknown",
         ),
     ],
 )
