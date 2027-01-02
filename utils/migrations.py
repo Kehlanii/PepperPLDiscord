@@ -91,6 +91,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(4, "004_timetable.sql"),
     Migration(5, "005_digest_words.sql"),
     Migration(6, "006_notices.sql"),
+    Migration(7, "007_group_feeds.sql"),
 )
 
 

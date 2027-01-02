@@ -9,7 +9,7 @@ import pytest
 from support.clock import WARSAW, local
 from support.pepper import Deal
 from support.sim import Sim, require
-from support.steps import add_schedule
+from support.steps import add_schedule, words_option
 
 SLUG = "podzespoly-komputerowe"
 CHANNEL = 1001
@@ -37,7 +37,7 @@ def boot_sim(sim: Sim, when: str = "2027-01-12 08:00") -> Deal:
     sim.env["FLIGHT_CHANNEL_ID"] = "1002"
     sim.boot(when)
     booted = local(when)
-    published = (booted - timedelta(days=10)).strftime("%Y-%m-%d %H:%M")
+    published = (booted - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
     old = Deal(OLD_ID, "Stary zasilacz", published=published, temperature=900)
     sim.site.add(old)
     return old
@@ -66,28 +66,6 @@ def test_daily_digest_delivers_deal_once(sim: Sim) -> None:
         visit(sim, day)
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
-
-
-def test_expired_deal_on_the_group_page_is_not_in_the_digest(sim: Sim) -> None:
-    boot_sim(sim)
-    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    normal = make_deal()
-    expired = Deal(
-        1400002,
-        "Fotel biurowy",
-        temperature=300,
-        published="2027-01-12 08:20",
-        expired=True,
-        category="Dom i mieszkanie",
-    )
-    sim.site.add(normal, expired)
-    visit(sim, "2027-01-12")
-    require(
-        len(sim.discord.delivered(normal, channel=CHANNEL)) == 1,
-        f"the normal deal {normal.id} was not delivered",
-    )
-    got = sim.discord.delivered(expired, channel=CHANNEL)
-    assert not got, f"expired deal {expired.id} was delivered {len(got)} times"
 
 
 @pytest.mark.parametrize("time", ["00:00", "23:59"])
@@ -167,20 +145,6 @@ def test_daily_0230_on_the_day_without_0230(sim: Sim) -> None:
     )
     skip_to(sim, "2027-03-29 02:20")
     sim.run_until("2027-03-29 03:00")
-    got = sim.discord.delivered(target, channel=CHANNEL)
-    assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
-
-
-def test_min_temperature_filters_until_deal_warms(sim: Sim) -> None:
-    boot_sim(sim)
-    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> min:100")
-    target = make_deal(temperature=50)
-    sim.site.add(target)
-    visit(sim, "2027-01-12")
-    require(len(digests(sim)) == 1, "no digest was sent on the first day")
-    require(not sim.discord.delivered(target, channel=CHANNEL), "a cold deal was delivered")
-    target.temperature = 150
-    visit(sim, "2027-01-13")
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
 
@@ -306,7 +270,7 @@ def test_digest_waits_for_scheduled_time(sim: Sim) -> None:
 def test_failure_inside_window_is_retried_same_day(sim: Sim, fault: str | None) -> None:
     """C4: a weekly digest lost to a brief outage is still sent that day."""
     boot_sim(sim)
-    add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday")
+    add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday {words_option('zasilacz')}")
     target = make_deal()
     sim.site.add(target)
     if fault == "site_403":
@@ -390,7 +354,7 @@ def test_slow_groups_do_not_miss_later_schedule(sim: Sim, slow: bool) -> None:
     sim.site.add(target)
     skip_to(sim, "2027-01-12 08:50")
     if slow:
-        sim.site.timeout("/grupa/wolna-")
+        sim.site.timeout("/rss/grupa/wolna-")
     sim.run_until("2027-01-12 13:00")
     if slow:
         require(
@@ -423,7 +387,7 @@ def test_many_slow_groups_do_not_delay_a_later_digest(sim: Sim) -> None:
     target = make_deal()
     sim.site.add(target)
     sim.run_until("2027-01-12 08:50")
-    sim.site.timeout("/grupa/wolna-")
+    sim.site.timeout("/rss/grupa/wolna-")
     sim.run_until("2027-01-12 09:12")
     require(
         any(request.status == 0 for request in sim.site.requests),
@@ -435,15 +399,18 @@ def test_many_slow_groups_do_not_delay_a_later_digest(sim: Sim) -> None:
     assert local("2027-01-12 09:05") <= at <= local("2027-01-12 09:06:30"), f"digest left at {at}"
 
 
-def test_page_down_at_nine_is_asked_again_now_and_then(sim: Sim) -> None:
+def test_group_feed_down_at_nine_is_asked_again_now_and_then(sim: Sim) -> None:
     boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     target = make_deal(title="Monitor Dell")
     sim.site.add(target)
     sim.run_until("2027-01-12 08:55")
-    sim.site.fail(503, "/grupa")
+    sim.site.fail(503, "/rss/grupa")
     sim.run_until("2027-01-12 09:40")
-    require(not digests(sim), "a digest was sent while the page was down")
+    require(
+        not sim.discord.delivered(target, channel=CHANNEL),
+        f"deal {target.id} was delivered while the group feed was down",
+    )
     sim.site.heal()
     sim.run_until("2027-01-12 12:00")
     got = sim.discord.delivered(target, channel=CHANNEL)
@@ -452,10 +419,10 @@ def test_page_down_at_nine_is_asked_again_now_and_then(sim: Sim) -> None:
     tries = [
         request.at
         for request in sim.site.requests
-        if request.path_qs == f"/grupa/{SLUG}"
+        if request.path_qs == f"/rss/grupa/{SLUG}"
         and local("2027-01-12 09:00") <= request.at <= local("2027-01-12 09:46")
     ]
-    assert 2 <= len(tries) <= 4, f"the page was asked {len(tries)} times: {tries}"
+    assert 2 <= len(tries) <= 4, f"the group feed was asked {len(tries)} times: {tries}"
     gaps = [later - earlier for earlier, later in zip(tries, tries[1:], strict=False)]
     assert min(gaps) >= timedelta(minutes=14), f"gaps between the tries were {gaps}"
 
@@ -650,7 +617,7 @@ def test_manual_run_does_not_postpone_schedule(sim: Sim, manual: bool) -> None:
     require(sim.discord.delivered(first, channel=CHANNEL), "the first digest was not sent")
     if manual:
         skip_to(sim, "2027-01-27 12:00")
-        # the feed and the flight page are asked first, 3 s apart
+        # the feed and the group feeds are asked first, 3 s apart
         sim.run_for(seconds=10)
         before = len(digests(sim))
         sim.say(2, f"p cat run:{SLUG}", admin=True)
@@ -833,7 +800,7 @@ def test_manual_run_touches_no_schedule_state(sim: Sim) -> None:
     )
 
 
-def test_refused_deal_goes_out_when_the_next_page_is_blocked(sim: Sim) -> None:
+def test_refused_deal_goes_out_when_the_next_group_feed_is_blocked(sim: Sim) -> None:
     boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     target = make_deal()
@@ -843,15 +810,16 @@ def test_refused_deal_goes_out_when_the_next_page_is_blocked(sim: Sim) -> None:
     require("send" in sim.discord.fault_hits, "the planned send fault was never hit")
     require(not sim.discord.delivered(target, channel=CHANNEL), "a refused digest was delivered")
     sim.discord.heal()
-    sim.site.fail(403, "/grupa")
+    sim.site.fail(403, "/rss/grupa")
     visit(sim, "2027-01-13")
     require(
         any(request.status == 403 for request in sim.site.requests),
-        "the group page fault was never hit",
+        "the group feed fault was never hit",
     )
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, (
-        f"deal {target.id} delivered {len(got)} times with the next day's page blocked, expected 1"
+        f"deal {target.id} delivered {len(got)} times with the next day's group feed blocked, "
+        "expected 1"
     )
 
 

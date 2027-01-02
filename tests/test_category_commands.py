@@ -27,6 +27,8 @@ def boot(sim: Sim) -> None:
     sim.env["FLIGHT_CHANNEL_ID"] = str(OTHER_CHANNEL)
     sim.env["FLIGHT_SCHEDULE_HOUR"] = "3"
     sim.boot(NOW)
+    # the digest reads the group of the flight digest between runs, before any command
+    sim.run_for(seconds=6)
 
 
 def group_deal(
@@ -52,11 +54,11 @@ def configs(sim: Sim) -> list[tuple[Any, ...]]:
     return sim.sql("SELECT * FROM category_configs ORDER BY id")
 
 
-def page_requests(sim: Sim, slug: str = SLUG) -> list[Any]:
+def group_requests(sim: Sim, slug: str = SLUG) -> list[Any]:
     return [
         request.at
         for request in sim.site.requests
-        if request.path_qs == f"/grupa/{slug}"
+        if request.path_qs == f"/rss/grupa/{slug}"
     ]
 
 
@@ -179,12 +181,12 @@ def test_category_preview_shows_three_current_deals(sim: Sim, way: str) -> None:
     answer = preview(sim, way)
     assert f"✅ Preview: {SLUG}" in answer, f"the bot answered {answer!r}"
     assert "Latest 3 deals:" in answer, f"the bot answered {answer!r}"
-    for shown in (deals[0], deals[2], deals[3]):
+    for shown in (deals[3], deals[2], deals[1]):
         assert shown.title in answer, f"deal {shown.id} is missing from {answer!r}"
-    assert deals[1].title not in answer, f"a fourth deal was shown in {answer!r}"
+    assert deals[0].title not in answer, f"a fourth deal was shown in {answer!r}"
     assert "💰 99.99 zł" in answer, f"the price is missing from {answer!r}"
-    assert "🔥 300°" in answer, f"the temperature is missing from {answer!r}"
-    assert "🪐 Amazon.pl" in answer, f"the merchant is missing from {answer!r}"
+    assert "°" not in answer, f"the preview shows a temperature in {answer!r}"
+    assert "🪐 x-kom" in answer, f"the merchant is missing from {answer!r}"
     footer = (
         f"Add with: p cat add:{SLUG} ..."
         if way == "text"
@@ -250,27 +252,17 @@ def test_category_preview_of_an_unknown_group(sim: Sim, way: str, slug: str) -> 
 
 
 @pytest.mark.parametrize("way", ["text", "slash"])
-def test_category_preview_with_only_expired_deals(sim: Sim, way: str) -> None:
+def test_category_preview_says_when_the_group_feeds_are_blocked(sim: Sim, way: str) -> None:
     boot(sim)
-    sim.site.add(group_deal(1, expired=True))
+    sim.site.fail(403, "/rss/grupa")
     answer = preview(sim, way)
-    assert answer == f"✅ Found: **{SLUG}**\n📭 No deals currently.", (
-        f"the bot answered {answer!r}"
-    )
-
-
-@pytest.mark.parametrize("way", ["text", "slash"])
-def test_category_preview_says_when_the_pages_are_blocked(sim: Sim, way: str) -> None:
-    boot(sim)
-    sim.site.fail(403, "/grupa")
-    answer = preview(sim, way)
-    asked = page_requests(sim)
-    require(len(asked) == 1, f"the group page was asked {len(asked)} times: {asked}")
+    asked = group_requests(sim)
+    require(len(asked) == 1, f"the group feed was asked {len(asked)} times: {asked}")
     assert says_blocked_since(answer, asked[0]), f"the bot answered {answer!r}"
     assert f"**{SLUG}** cannot be checked now." in answer, f"the bot answered {answer!r}"
     assert "not found" not in answer, f"the bot answered {answer!r}"
     again = preview(sim, way)
-    assert len(page_requests(sim)) == 1, "the blocked page was asked a second time"
+    assert len(group_requests(sim)) == 1, "the blocked group feed was asked a second time"
     assert says_blocked_since(again, asked[0]), f"the bot answered {again!r}"
 
 
@@ -353,7 +345,7 @@ def test_text_add_refuses_a_part_it_does_not_know(
         answer = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> {extra}")
     expected = (
         f"❌ Cannot read `{refused}`. "
-        "Example: `p cat add:slug daily 09:00 #channel min:100 max:500`"
+        "Example: `p cat add:slug daily 09:00 #channel max:500`"
     )
     assert answer == expected, f"the bot answered {answer!r}"
     assert configs(sim) == [], f"a category was created: {configs(sim)}"
@@ -383,12 +375,29 @@ def test_text_add_answer_shows_the_limits(sim: Sim) -> None:
             groups=("monitory",),
         ),
     )
-    answer = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> min:100 max:500")
-    assert "🌡️ Min: 100° | 💰 Max: 500 zł" in answer, f"the bot answered {answer!r}"
+    answer = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> max:500")
+    assert "💰 Max: 500 zł" in answer, f"the bot answered {answer!r}"
+    assert "Min" not in answer, f"the bot answered {answer!r}, expected no minimum"
     without = said(sim, ADMIN, f"p cat add:monitory daily 10:00 <#{CHANNEL}>")
     assert "✅ Added:" in without, f"the bot answered {without!r}"
     assert "Min:" not in without, f"the bot answered {without!r}, expected no limits"
     assert "Max:" not in without, f"the bot answered {without!r}, expected no limits"
+
+
+@pytest.mark.parametrize("way", ["text", "slash"])
+def test_adding_a_digest_with_a_minimum_temperature_is_refused(sim: Sim, way: str) -> None:
+    boot(sim)
+    sim.site.add(group_deal(1))
+    if way == "text":
+        answer = said(sim, ADMIN, f"p cat add:{SLUG} daily 09:00 <#{CHANNEL}> min:100")
+    else:
+        answer = slashed(
+            sim, ADMIN, "category add",
+            slug=SLUG, frequency="daily", time="09:00", min_temp=100,
+        )
+    expected = "❌ Group feeds give no temperature, so a minimum cannot work. Leave it out."
+    assert answer == expected, f"the bot answered {answer!r}"
+    assert configs(sim) == [], f"a category was created: {configs(sim)}"
 
 
 def test_a_max_price_of_zero_is_no_limit(sim: Sim) -> None:
@@ -469,7 +478,6 @@ def test_slash_add_answers_with_the_stored_schedule_and_slug(sim: Sim) -> None:
 
 
 def test_bilety_lotnicze_can_be_paused_resumed_and_removed(sim: Sim) -> None:
-    boot(sim)
     sim.site.add(
         Deal(
             id=1400001,
@@ -480,6 +488,7 @@ def test_bilety_lotnicze_can_be_paused_resumed_and_removed(sim: Sim) -> None:
             groups=(FLIGHT_SLUG,),
         )
     )
+    boot(sim)
     added = slashed(
         sim, ADMIN, "category add",
         slug=FLIGHT_SLUG, frequency="daily", time="23:00",

@@ -13,7 +13,7 @@ from typing import Any
 
 import discord
 import pytest
-from support.clock import WARSAW, real_connect
+from support.clock import WARSAW, local, real_connect
 from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule, newcomers, says_blocked_since
@@ -24,7 +24,7 @@ CHANNEL = 1001
 FLIGHT_CHANNEL = 1002
 DAY = "2027-01-12"
 NEXT_DAY = "2027-01-13"
-OUTAGE = re.compile(r"Group pages blocked since \d{4}-\d\d-\d\d \d\d:\d\d")
+OUTAGE = re.compile(r"Group feeds blocked since \d{4}-\d\d-\d\d \d\d:\d\d")
 
 
 def boot(sim: Sim, when: str = f"{DAY} 07:30", *, hour: int = 8) -> None:
@@ -71,8 +71,8 @@ def next_runs(sim: Sim) -> dict[str, str]:
     }
 
 
-def page_requests(sim: Sim) -> list[datetime.datetime]:
-    return [r.at for r in sim.site.requests if r.path_qs == f"/grupa/{FLIGHTS}"]
+def group_requests(sim: Sim) -> list[datetime.datetime]:
+    return [r.at for r in sim.site.requests if r.path_qs == f"/rss/grupa/{FLIGHTS}"]
 
 
 def messages_of(sim: Sim, level: int, part: str = "") -> list[str]:
@@ -93,6 +93,10 @@ def ask(sim: Sim, way: str) -> str:
     else:
         require(sim.slash(2, "flynow", admin=True, channel=CHANNEL), "/flynow was not allowed")
     kinds = ("reply", "interaction")
+    for _ in range(5):
+        if any(m.kind in kinds for m in sim.discord.messages[mark:]):
+            break
+        sim.run_for(seconds=3)
     return "\n".join(m.text for m in sim.discord.messages[mark:] if m.kind in kinds)
 
 
@@ -113,12 +117,14 @@ def test_flight_carried_over_from_the_old_bot_is_not_shown_again(sim: Sim) -> No
         "DROP TABLE notices",
         "DROP TABLE digest_runs",
         "DROP TABLE deliveries",
+        "DROP TABLE group_deals",
+        "DROP TABLE group_feeds",
         "ALTER TABLE category_configs DROP COLUMN words",
         "PRAGMA user_version = 2",
         f"INSERT INTO sent_deals (deal_id, sent_at) VALUES ('{old.url}', '2027-01-11 08:00:00')",  # noqa: S608
     )
     sim.boot(f"{DAY} 07:30")
-    require(sim.sql("PRAGMA user_version") == [(6,)], "the database was not upgraded")
+    require(sim.sql("PRAGMA user_version") == [(7,)], "the database was not upgraded")
     sim.run_until(f"{DAY} 09:00")
     assert counts(sim, old, fresh) == [0, 1], f"digests left at {times(sim)}"
     keys = sim.sql("SELECT recipient, state FROM deliveries ORDER BY thread_id")
@@ -285,17 +291,22 @@ def test_title_has_the_polish_date(sim: Sim) -> None:
     assert embed["footer"]["text"] == "Pepper.pl Bot • Aktualizacja codzienna o 00:00"
 
 
-def test_restarts_of_an_open_flight_run_do_not_ask_the_page_again(sim: Sim) -> None:
+def test_restarts_of_an_open_flight_run_do_not_ask_the_group_feed_again(sim: Sim) -> None:
     boot(sim)
     target = flight(1, feed_from="2028-01-01 00:00")
     sim.site.add(target)
-    sim.site.fail(503, f"/grupa/{FLIGHTS}")
+    sim.call(lambda bot: bot.source.group(FLIGHTS, for_digest=True))
+    sim.site.fail(503, f"/rss/grupa/{FLIGHTS}")
     sim.run_until(f"{DAY} 08:02")
-    require(len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}")
+    eight = local(f"{DAY} 08:00")
+    asked = [at for at in group_requests(sim) if at >= eight]
+    require(len(asked) == 1, f"the group feed was asked at {asked}")
     for _ in range(5):
         sim.boot(sim.now + datetime.timedelta(minutes=1))
         sim.run_for(minutes=1)
-    assert len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}"
+    assert [at for at in group_requests(sim) if at >= eight] == asked, (
+        f"the group feed was asked at {group_requests(sim)}"
+    )
     sim.site.heal()
     sim.run_until(f"{DAY} 08:30")
     assert counts(sim, target) == [1]
@@ -313,17 +324,17 @@ def test_flight_run_writes_nothing_about_categories(sim: Sim) -> None:
 
 def test_category_digest_of_the_same_group_is_another_digest(sim: Sim) -> None:
     boot(sim)
-    page, feed = flight(1), flight(2, groups=(), category="Podróże")
-    sim.site.add(page, feed)
+    group_deal, feed = flight(1), flight(2, groups=(), category="Podróże")
+    sim.site.add(group_deal, feed)
     add_schedule(sim, f"{FLIGHTS} daily 09:00 <#{CHANNEL}>")
     sim.run_until(f"{DAY} 08:50")
-    assert counts(sim, page, feed) == [1, 1]
+    assert counts(sim, group_deal, feed) == [1, 1]
     assert sim.sql("SELECT last_run FROM category_configs") == [(None,)]
     sim.run_until(f"{DAY} 09:20")
     sim.skip_to(f"{NEXT_DAY} 07:50")
     sim.run_until(f"{NEXT_DAY} 09:20")
-    assert counts(sim, page, feed) == [1, 1]
-    assert counts(sim, page, feed, channel=CHANNEL) == [1, 1]
+    assert counts(sim, group_deal, feed) == [1, 1]
+    assert counts(sim, group_deal, feed, channel=CHANNEL) == [1, 1]
     assert times(sim) == ["01-12 08:00"]
     assert times(sim, CHANNEL) == ["01-12 09:00"]
 
@@ -389,21 +400,21 @@ def test_covered_is_stored_for_flights_and_a_feed_deal_survives_a_long_break(sim
 
 
 @pytest.mark.parametrize("way", ["text", "slash"])
-def test_manual_report_shows_feed_deals_while_pages_are_blocked(sim: Sim, way: str) -> None:
+def test_manual_report_shows_feed_deals_while_group_feeds_are_blocked(sim: Sim, way: str) -> None:
     boot(sim, f"{DAY} 10:00")
     target = flight(1, f"{DAY} 09:00")
     sim.site.add(target)
-    sim.site.fail(403, "/grupa")
+    sim.site.fail(403, "/rss/grupa")
     sim.run_until(f"{DAY} 10:20")
-    with pytest.raises(Exception, match="group pages blocked"):
+    with pytest.raises(Exception, match="group feeds blocked"):
         sim.call(lambda bot: bot.source.group(FLIGHTS))
-    [asked] = page_requests(sim)
-    # the next attempt is due, but only a digest may make it
+    [asked] = group_requests(sim)
     sim.run_until(f"{DAY} 11:35")
+    requests_before = len(group_requests(sim))
     before = everything(sim)
     answer = ask(sim, way)
     assert everything(sim) == before
-    assert len(page_requests(sim)) == 1, "a manual run asked a blocked page"
+    assert len(group_requests(sim)) == requests_before, "a manual run asked a blocked group feed"
     [message] = [m for m in sim.discord.sent() if m.shows(target)]
     assert message.channel_id == shown_in(way), f"it went to channel {message.channel_id}"
     assert says_blocked_since(message.text, asked), f"the report says {message.text!r}"
@@ -416,14 +427,22 @@ def test_manual_report_shows_feed_deals_while_pages_are_blocked(sim: Sim, way: s
 
 
 @pytest.mark.parametrize("way", ["text", "slash"])
-def test_manual_report_shows_the_ten_hottest_deals(sim: Sim, way: str) -> None:
+def test_manual_report_shows_the_ten_newest_deals(sim: Sim, way: str) -> None:
     boot(sim, f"{DAY} 10:00")
-    deals = [flight(number, temperature=100 + number) for number in range(1, 14)]
+    deals = [
+        flight(
+            number,
+            published=(datetime.datetime(2027, 1, 12, 6, 0)
+                       + datetime.timedelta(minutes=number)).strftime("%Y-%m-%d %H:%M"),
+            temperature=200 - number,
+        )
+        for number in range(1, 14)
+    ]
     sim.site.add(*deals)
     before = everything(sim)["deliveries"]
     ask(sim, way)
     [message] = sim.discord.sent(channel=shown_in(way))
-    assert "Znaleziono **10** okazji. Najlepsze:" in message.text
+    assert "Znaleziono **10** okazji." in message.text
     assert [message.shows(deal) for deal in deals] == [False] * 3 + [True] * 10
     assert everything(sim)["deliveries"] == before == []
 
@@ -433,10 +452,8 @@ def test_manual_report_shows_the_ten_hottest_deals(sim: Sim, way: str) -> None:
 def test_manual_report_says_why_nothing_was_sent(sim: Sim, way: str, fault: str) -> None:
     boot(sim, f"{DAY} 10:00")
     if fault == "blocked":
-        sim.site.fail(403, "/grupa")
-    elif fault == "none":
-        sim.site.add(flight(expired=True, feed_from="2028-01-01 00:00"))
-    else:
+        sim.site.fail(403, "/rss/grupa")
+    elif fault == "crash":
 
         async def broken() -> None:
             raise RuntimeError("no preview")
@@ -461,13 +478,13 @@ def test_text_command_says_that_the_channel_is_unknown(sim: Sim) -> None:
     assert counts(sim, flight()) == [1], "a channel missing from the cache was not looked up"
 
 
-def test_fly_command_asks_a_down_flight_page_once_and_answers(sim: Sim) -> None:
+def test_fly_command_asks_a_down_flight_group_feed_once_and_answers(sim: Sim) -> None:
     boot(sim, f"{DAY} 10:00")
-    sim.site.fail(503, f"/grupa/{FLIGHTS}")
+    sim.site.fail(503, f"/rss/grupa/{FLIGHTS}")
     answer = ask(sim, "text")
-    assert len(page_requests(sim)) == 1, f"the page was asked at {page_requests(sim)}"
+    assert len(group_requests(sim)) == 1, f"the group feed was asked at {group_requests(sim)}"
     assert "🤷 Brak okazji lotniczych." in answer, f"the bot answered {answer!r}"
-    assert "❌ Błąd: Group pages down since" in answer, f"the bot answered {answer!r}"
+    assert "❌ Błąd: Group feeds down since" in answer, f"the bot answered {answer!r}"
 
 
 class _AdminAuthor(discord.Member):

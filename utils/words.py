@@ -61,30 +61,6 @@ class DigestWords:
 
 
 STARTING_WORDS: dict[str, DigestWords] = {
-    "podzespoly-komputerowe": DigestWords(
-        include=(
-            "procesor",
-            "ryzen",
-            "core ultra",
-            "kart graficzn",
-            "geforce",
-            "rtx",
-            "radeon",
-            "płyt główn",
-            "pamię ram",
-            "ddr4",
-            "ddr5",
-            "ssd",
-            "nvme",
-            "dysk hdd",
-            "zasilacz",
-            "obudow",
-            "chłodzeni",
-            "wentylator pwm",
-            "wentylator arctic",
-        ),
-        exclude=("laptop", "notebook", "macbook", "thinkpad"),
-    ),
     "bilety-lotnicze": DigestWords(
         include=("lot", "wylot", "ryanair", "wizz", "samolot", "bagaż rejestrowan"),
         category="Podróże",

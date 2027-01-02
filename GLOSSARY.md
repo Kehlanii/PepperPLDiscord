@@ -15,27 +15,31 @@ The number Pepper gives a **Deal** when it is posted and never changes.
 _Avoid_: Link, URL, slug
 
 **Feed**:
-Pepper's public list of the newest **Deals** from all groups. It carries no **Temperature** and names no **Group page**.
+Pepper's public list of the newest **Deals** from all groups. It carries no **Temperature** and does not say which group a deal is in.
 _Avoid_: RSS, news, stream
 
-**Group page**:
-Pepper's page for one subject, hottest **Deals** first.
-_Avoid_: Category page, listing
+**Group feed**:
+Pepper's public list of the newest **Deals** of one subject. It carries no **Temperature**.
+_Avoid_: Group page, category page, listing
+
+**Front page**:
+Pepper's web page with the hottest **Deals** of all groups, the only place that shows **Temperature**.
+_Avoid_: Hot list, main page
 
 **Temperature**:
-The votes on a **Deal** in degrees. Unknown for a deal seen only in the **Feed**, which is not the same as zero.
+The votes on a **Deal** in degrees. Unknown for a deal from the **Feed** or a **Group feed**, which is not the same as zero.
 _Avoid_: Score, votes, heat
 
 **Blocked source**:
-A **Feed** or **Group page** that Pepper refuses to give the bot.
+A **Feed**, **Group feed** or **Front page** that Pepper refuses to give the bot.
 _Avoid_: Banned, down
 
 **Unreadable source**:
-A **Feed** or **Group page** that answered, but in which most **Deals** lack something they must have.
+A **Feed**, **Group feed** or **Front page** that answered, but in which most **Deals** lack something they must have.
 _Avoid_: Empty page, quiet day
 
 **Feed gap**:
-A stretch of time in which **Deals** may have entered and left the **Feed** unseen.
+A stretch of time in which **Deals** may have entered and left the **Feed** or a **Group feed** unseen.
 _Avoid_: Missed poll
 
 ### Who wants what
@@ -53,7 +57,7 @@ A message to one channel, on a schedule, with the new **Deals** on one subject.
 _Avoid_: Category, schedule, flight post
 
 **Digest words**:
-The words by which a **Digest** picks **Deals** from the **Feed**.
+The words by which a **Digest** picks further **Deals** from the **Feed**, besides those of its **Group feed**.
 _Avoid_: Filter, keywords
 
 **Due run**:
@@ -89,5 +93,5 @@ The person who runs the bot, taken from the Discord application.
 _Avoid_: Admin, administrator
 
 **Notice**:
-A message to the **Owner** that the **Feed** or the **Group pages** stopped working, and one more when it is over.
+A message to the **Owner** that the **Feed** or the **Group feeds** stopped working, and one more when it is over.
 _Avoid_: Alert, warning

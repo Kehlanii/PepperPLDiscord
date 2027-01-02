@@ -109,6 +109,8 @@ ALL_TABLES = {
     "deliveries",
     "digest_runs",
     "notices",
+    "group_feeds",
+    "group_deals",
 }
 
 
@@ -242,10 +244,10 @@ def test_new_database_reaches_the_newest_version_and_stays_put(tmp_path: Path) -
     boot_database(path)
     tables = table_names(path)
     assert tables == ALL_TABLES, f"tables were {sorted(tables)}"
-    assert user_version(path) == 6, f"user_version was {user_version(path)}"
+    assert user_version(path) == 7, f"user_version was {user_version(path)}"
     before = schema_rows(path)
     asyncio.run(run_migrations(path))
-    assert user_version(path) == 6, f"user_version was {user_version(path)} after a second run"
+    assert user_version(path) == 7, f"user_version was {user_version(path)} after a second run"
     assert schema_rows(path) == before, "schema changed on the second run"
 
 
@@ -255,7 +257,7 @@ def test_old_database_keeps_rows_and_unknown_index(tmp_path: Path) -> None:
     old_rows = rows_by_table(path, OLD_TABLES)
     assert user_version(path) == 0, f"old database had version {user_version(path)}"
     boot_database(path)
-    assert user_version(path) == 6, f"user_version was {user_version(path)}"
+    assert user_version(path) == 7, f"user_version was {user_version(path)}"
     remaining = rows_by_table(path, OLD_TABLES)
     # migration 5 adds the column words
     old_rows["category_configs"] = [(*row, None) for row in old_rows["category_configs"]]
@@ -627,7 +629,7 @@ def test_production_shape_carries_the_histories_over(
     with caplog.at_level(logging.INFO, logger="PepperBot.Migrations"):
         boot_database(path)
 
-    assert user_version(path) == 6, f"user_version was {user_version(path)}"
+    assert user_version(path) == 7, f"user_version was {user_version(path)}"
     rows = delivery_rows(path)
     carried = [(row[0], row[1]) for row in rows]
     expected_carried = sorted(
@@ -702,7 +704,7 @@ def test_fresh_database_logs_a_zero_report_and_gets_no_backup(
     with caplog.at_level(logging.INFO, logger="PepperBot.Migrations"):
         boot_database(path)
 
-    assert user_version(path) == 6, f"user_version was {user_version(path)}"
+    assert user_version(path) == 7, f"user_version was {user_version(path)}"
     assert rows_by_table(path, ("deliveries",))["deliveries"] == [], "deliveries was not empty"
     assert backups(path) == [], f"unexpected backups {backups(path)}"
     assert report_lines(caplog) == [
@@ -769,7 +771,7 @@ def test_thread_id_of_survives_odd_input(
     with caplog.at_level(logging.INFO, logger="PepperBot.Migrations"):
         boot_database(path)
 
-    assert user_version(path) == 6, f"user_version was {user_version(path)}"
+    assert user_version(path) == 7, f"user_version was {user_version(path)}"
     lines = report_lines(caplog)
     expected = "migration 3: sent_deals: 4 rows, 0 carried over, 0 merged, 4 unreadable"
     assert lines[0] == expected, f"first report line was {lines[0]!r}"

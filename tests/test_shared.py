@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import datetime
-import json
 from typing import Any
 
 import pytest
 from support.clock import local
-from support.pepper import Deal, group_page
+from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule, watch
 
@@ -20,7 +19,7 @@ MAIN_ID = 1400001
 OTHER_ID = 1400002
 FLIGHT_ID = 1400003
 NO_MATCH = "smartfon"
-EXCLUDE_FLIGHT = f"/grupa/{FLIGHT_SLUG}"
+EXCLUDE_FLIGHT = f"/rss/grupa/{FLIGHT_SLUG}"
 DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
 MORNING_END = "10:30"
@@ -29,8 +28,7 @@ BOT_CHECK_HTML = (
     "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
     "<body><p>Checking your browser</p></body></html>"
 )
-NEW_LAYOUT_HTML = group_page().replace("ThreadMainListItemNormalizer", "ThreadCardNext")
-BROKEN_COMPONENT = json.dumps({"name": "ThreadMainListItemNormalizer", "props": None})
+BROKEN_FEED = '<rss version="2.0"><channel><item>'
 
 
 def groups_for(path: str) -> tuple[str, ...]:
@@ -82,15 +80,6 @@ def delivered(sim: Sim, path: str, deal: Deal) -> list[Any]:
     return sim.discord.delivered(deal, channel=FLIGHT_CHANNEL)
 
 
-def wrap_temperature(thread: dict[str, Any]) -> dict[str, Any]:
-    main_group = thread.get("mainGroup")
-    if isinstance(main_group, dict) and main_group.get("threadGroupUrlName") == FLIGHT_SLUG:
-        return thread
-    wrapped = dict(thread)
-    wrapped["temperature"] = {"value": thread["temperature"]}
-    return wrapped
-
-
 @pytest.mark.parametrize("path", ["alert", "category", "flight"])
 def test_morning_delivers_the_deal_on_every_path(sim: Sim, path: str) -> None:
     deal = setup_path(sim, path)
@@ -133,12 +122,12 @@ def test_day_long_outage_is_logged_as_an_error(sim: Sim, path: str) -> None:
         pytest.param("alert", "bot_check", id="alert-bot_check"),
         pytest.param("category", "bot_check", id="category-bot_check"),
         pytest.param("flight", "bot_check", id="flight-bot_check"),
-        pytest.param("category", "new_layout", id="category-new_layout"),
-        pytest.param("flight", "new_layout", id="flight-new_layout"),
+        pytest.param("category", "broken_feed", id="category-broken_feed"),
+        pytest.param("flight", "broken_feed", id="flight-broken_feed"),
     ],
 )
-def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, case: str | None) -> None:
-    """X2: a page without any deal the bot can read is reported as a WARNING."""
+def test_unreadable_source_is_not_a_quiet_day(sim: Sim, path: str, case: str | None) -> None:
+    """X2: a source without any deal the bot can read is reported as a WARNING."""
     deal = setup_path(sim, path, f"{DAY_ONE} 07:30")
     if case == "no_match":
         watch(sim, NO_MATCH)
@@ -152,76 +141,16 @@ def test_unreadable_page_is_not_a_quiet_day(sim: Sim, path: str, case: str | Non
     exclude = None if path == "flight" else EXCLUDE_FLIGHT
     if case == "bot_check":
         sim.site.replace(BOT_CHECK_HTML, exclude=exclude)
-    elif case == "new_layout":
-        sim.site.replace(NEW_LAYOUT_HTML, exclude=exclude)
+    elif case == "broken_feed":
+        sim.site.replace(BROKEN_FEED, exclude=exclude, content_type="text/xml; charset=utf-8")
     sim.run_until(f"{DAY_TWO} 10:45")
     warnings = sim.logged("WARNING", since=fault_at)
     label = case or "control"
-    broken = case in ("bot_check", "new_layout")
+    broken = case in ("bot_check", "broken_feed")
     wanted = "at least one" if broken else "none"
     assert bool(warnings) == broken, (
         f"the {path} path logged {len(warnings)} WARNING or higher records "
         f"for the second morning (case {label}), expected {wanted}"
-    )
-
-
-@pytest.mark.parametrize(
-    ("path", "broken"),
-    [
-        pytest.param("category", False, id="category-control"),
-        pytest.param("flight", False, id="flight-control"),
-        pytest.param("category", True, id="category-temperature_object"),
-        pytest.param("flight", True, id="flight-temperature_object"),
-    ],
-)
-def test_changed_temperature_type_is_reported(sim: Sim, path: str, broken: bool) -> None:
-    """X3: a temperature that changed type is reported instead of silently dropped."""
-    deal = setup_path(sim, path, f"{DAY_ONE} 07:30")
-    sim.run_until(f"{DAY_ONE} {MORNING_END}")
-    require(
-        len(delivered(sim, path, deal)) == 1,
-        "the deal was not delivered on the first morning",
-    )
-    sim.skip_to(f"{DAY_TWO} 07:20")
-    since = sim.now
-    if broken:
-        sim.site.thread_filters.append(wrap_temperature)
-    sim.site.add(
-        Deal(
-            OTHER_ID,
-            "Karta graficzna RTX",
-            published=f"{DAY_TWO} 07:00",
-            temperature=400,
-            groups=groups_for(path),
-        )
-    )
-    sim.run_until(f"{DAY_TWO} {MORNING_END}")
-    warnings = sim.logged("WARNING", since=since)
-    want = "at least one" if broken else "none"
-    assert bool(warnings) == broken, (
-        f"the {path} path logged {len(warnings)} WARNING or higher records "
-        f"on the second morning, expected {want}"
-    )
-
-
-@pytest.mark.parametrize(
-    ("path", "broken"),
-    [
-        pytest.param("category", False, id="category-control"),
-        pytest.param("flight", False, id="flight-control"),
-        pytest.param("category", True, id="category-null_props"),
-        pytest.param("flight", True, id="flight-null_props"),
-    ],
-)
-def test_broken_component_does_not_hide_the_deal(sim: Sim, path: str, broken: bool) -> None:
-    """X4: a component with null props does not hide the deals behind it."""
-    deal = setup_path(sim, path, f"{DAY_ONE} 07:30")
-    if broken:
-        sim.site.extra_components.append(BROKEN_COMPONENT)
-    sim.run_until(f"{DAY_ONE} {MORNING_END}")
-    got = delivered(sim, path, deal)
-    assert len(got) == 1, (
-        f"deal {deal.id} delivered {len(got)} times on the {path} path, expected 1"
     )
 
 

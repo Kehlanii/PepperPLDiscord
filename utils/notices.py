@@ -18,15 +18,15 @@ DOWN_FOR = datetime.timedelta(hours=3)
 END_GIVE_UP = datetime.timedelta(days=2)
 NO_OWNER = "the application has no owner"
 
-_SOURCES = {"feed": "feed", "pages": "group pages"}
+_SOURCES = {"feed": "feed", "groups": "group feeds"}
 _LOSS = {
     "feed": (
         "The bot finds no new deals until this ends: no alerts,"
-        " and digests only from the group pages."
+        " and digests only from the group feeds."
     ),
-    "pages": (
-        "Digests go on with deals from the news feed, without temperature."
-        " `p hot` and `p group:` have nothing to show."
+    "groups": (
+        "Digests go on with the deals already read and, if they have words,"
+        " with the main feed. `p group:` has nothing to show."
     ),
 }
 _PROBLEMS = {
@@ -122,7 +122,7 @@ class Notices:
 
     async def check(self) -> None:
         status = await self.source.status()
-        for key, seen in (("feed", status.feed), ("pages", status.pages)):
+        for key, seen in (("feed", status.feed), ("groups", status.groups)):
             try:
                 await self._check(key, seen)
             except Exception as exc:

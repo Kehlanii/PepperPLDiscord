@@ -11,12 +11,12 @@ from utils.digest_content import (
     choose,
     digest_embed,
     flight_embed,
+    group_note,
     noted_outage,
     nothing_embed,
-    page_note,
     refusal,
 )
-from utils.source import SourceUnavailable
+from utils.source import Problem, SourceUnavailable
 from utils.words import DigestWords
 
 UTC = datetime.timezone.utc
@@ -33,7 +33,6 @@ def make_deal(
     temperature: float | None = None,
     price: float | None = 10.0,
     hours: int = 0,
-    expired: bool | None = None,
     merchant: str | None = "x-kom",
 ) -> Deal:
     return Deal(
@@ -44,7 +43,6 @@ def make_deal(
         price=price,
         merchant=merchant,
         temperature=temperature,
-        expired=expired,
     )
 
 
@@ -95,11 +93,11 @@ def test_stored_cap_of_zero_is_no_cap(cap: float | None) -> None:
     assert Filters.stored({"min_temperature": 50, "max_price": 99.5}) == Filters(50, 99.5)
 
 
-def test_choose_takes_the_whole_page_and_matching_feed_deals() -> None:
-    page = [make_deal(1, "Monitor", temperature=5)]
+def test_choose_takes_the_whole_group_and_matching_feed_deals() -> None:
+    group = [make_deal(1, "Monitor", temperature=5)]
     feed = [make_deal(2), make_deal(3, "Zasilacz do laptopa"), make_deal(4, "Kubek")]
-    choice = choose(page, feed, WORDS, ANYTHING)
-    assert [deal.thread_id for deal in choice.deals] == [1400001, 1400002]
+    choice = choose(group, feed, WORDS, ANYTHING)
+    assert [deal.thread_id for deal in choice.deals] == [1400002, 1400001]
     assert choice.refused == [], "deals that match no words are not candidates"
 
 
@@ -108,41 +106,35 @@ def test_choose_without_words_ignores_the_feed() -> None:
     assert [deal.thread_id for deal in choice.deals] == [1400001]
 
 
-def test_choose_prefers_the_page_for_a_deal_on_both() -> None:
+def test_choose_prefers_the_group_for_a_deal_on_both() -> None:
     warm = make_deal(1, temperature=150)
     choice = choose([warm], [make_deal(1)], WORDS, Filters(100, None))
     assert choice.deals == [warm]
     assert choice.refused == []
 
 
-def test_choose_refuses_an_expired_page_deal_the_feed_still_shows() -> None:
-    expired = make_deal(1, expired=True, temperature=500)
-    choice = choose([expired], [make_deal(1)], WORDS, ANYTHING)
-    assert choice.deals == []
-    assert choice.refused == [(expired, "expired")]
-
-
-def test_choose_orders_by_temperature_then_newest() -> None:
-    page = [
+def test_choose_orders_newest_first() -> None:
+    group = [
         make_deal(1, temperature=0, hours=1),
         make_deal(2, temperature=300, hours=1),
         make_deal(3, temperature=300, hours=2),
         make_deal(4, temperature=-5, hours=9),
     ]
     feed = [make_deal(5, hours=3), make_deal(6, hours=4)]
-    choice = choose(page, feed, WORDS, ANYTHING)
-    assert [deal.thread_id - 1400000 for deal in choice.deals] == [3, 2, 1, 4, 6, 5]
+    choice = choose(group, feed, WORDS, ANYTHING)
+    assert [deal.thread_id - 1400000 for deal in choice.deals] == [4, 6, 5, 3, 2, 1]
 
 
-def test_embed_of_a_warm_deal() -> None:
+def test_embed_shows_no_temperature() -> None:
     embed = digest_embed(CATEGORY, [make_deal(temperature=120.7), make_deal(2)])
     assert embed.title == "📂 lampy"
-    assert embed.description == "Found **2** new deals. Hottest:"
+    assert embed.description == "Found **2** new deals."
     assert embed.fields[0].name == "1. Zasilacz"
     assert embed.fields[0].value == (
-        "💰 **10 zł** | 🔥 120° | 🪐 x-kom\n"
+        "💰 **10 zł** | 🪐 x-kom\n"
         "[🔗 View deal](https://www.pepper.pl/promocje/okazja-1400001)"
     )
+    assert "°" not in str(embed.fields[0].value)
     assert "°" not in str(embed.fields[1].value)
 
 
@@ -189,10 +181,10 @@ def test_flight_embed() -> None:
     deals = [make_deal(temperature=120.7), make_deal(2, price=0.0, merchant=None)]
     embed = flight_embed(deals, "Uwaga.", 7)
     assert str(embed.title).startswith("✈️ Dzienny Raport Lotniczy - ")
-    assert embed.description == "Znaleziono **2** okazji. Najlepsze:\nUwaga."
+    assert embed.description == "Znaleziono **2** okazji.\nUwaga."
     assert embed.footer.text == "Pepper.pl Bot • Aktualizacja codzienna o 07:00"
     assert [field.value for field in embed.fields] == [
-        "💰 **10 zł** | 🔥 120° | 🏪 x-kom\n"
+        "💰 **10 zł** | 🏪 x-kom\n"
         "[🔗 Zobacz okazję](https://www.pepper.pl/promocje/okazja-1400001)",
         "💰 **za darmo**\n[🔗 Zobacz okazję](https://www.pepper.pl/promocje/okazja-1400002)",
     ]
@@ -223,48 +215,48 @@ def test_embed_shortens_a_long_link(kind: str) -> None:
     [
         (
             "blocked",
-            "⚠️ Group pages blocked since 2027-01-12 09:00: new deals come from the news "
-            "feed, without temperature.",
+            "⚠️ Group feeds blocked since 2027-01-12 09:00: new deals come from the main "
+            "feed, by words.",
         ),
         (
             "unreadable",
-            "⚠️ Group pages unreadable since 2027-01-12 09:00: new deals come from the news "
-            "feed, without temperature.",
+            "⚠️ Group feeds unreadable since 2027-01-12 09:00: new deals come from the main "
+            "feed, by words.",
         ),
         (
             "down",
-            "⚠️ Group pages down since 2027-01-12 09:00: their deals follow when they answer.",
+            "⚠️ Group feeds down since 2027-01-12 09:00: their deals follow when they answer.",
         ),
     ],
 )
-def test_page_note(problem: str, expected: str) -> None:
-    exc = SourceUnavailable("group pages", problem, EIGHT)  # type: ignore[arg-type]
-    note = page_note(exc)
+def test_group_note(problem: Problem, expected: str) -> None:
+    exc = SourceUnavailable("group feeds", problem, EIGHT)
+    note = group_note(exc)
     assert note == expected
-    assert noted_outage(note) == f"Group pages {problem} since 2027-01-12 09:00"
+    assert noted_outage(note) == f"Group feeds {problem} since 2027-01-12 09:00"
 
 
 @pytest.mark.parametrize("problem", ["blocked", "unreadable", "down"])
-def test_page_note_without_the_feed(problem: str) -> None:
-    exc = SourceUnavailable("group pages", problem, EIGHT)  # type: ignore[arg-type]
-    note = page_note(exc, feed=False)
+def test_group_note_without_the_feed(problem: Problem) -> None:
+    exc = SourceUnavailable("group feeds", problem, EIGHT)
+    note = group_note(exc, feed=False)
     if problem == "down":
-        assert note == page_note(exc)
+        assert note == group_note(exc)
     else:
         assert note == (
-            f"⚠️ Group pages {problem} since 2027-01-12 09:00: "
+            f"⚠️ Group feeds {problem} since 2027-01-12 09:00: "
             "new deals of this group cannot be read."
         )
-        assert noted_outage(note) == f"Group pages {problem} since 2027-01-12 09:00"
+        assert noted_outage(note) == f"Group feeds {problem} since 2027-01-12 09:00"
 
 
 def test_nothing_embed_names_the_outage_and_the_way_out() -> None:
-    note = page_note(SourceUnavailable("group pages", "blocked", EIGHT))
+    note = group_note(SourceUnavailable("group feeds", "blocked", EIGHT))
     embed = nothing_embed(CATEGORY, note)
     assert embed.title == "📂 lampy"
     assert embed.description == (
-        "⚠️ Group pages blocked since 2027-01-12 09:00: this digest reads only the group page, "
-        "so it has nothing to show. Give it words to fill it from the news feed: "
+        "⚠️ Group feeds blocked since 2027-01-12 09:00: this digest reads only the group's feed, "
+        "so it has nothing to show. Give it words to fill it from the main feed: "
         "`p cat words:lampy a, b`."
     )
 
@@ -276,9 +268,3 @@ def test_a_minimum_of_one_degree_or_less_counts(
     why = refusal(Filters(least, None), make_deal(temperature=temperature))
     assert (why is None) is fits, f"refusal was {why!r}"
     assert refusal(Filters(least, None), make_deal()) is not None
-
-
-def test_a_deal_at_zero_degrees_ranks_below_a_warmer_one() -> None:
-    page = [make_deal(1, temperature=0.0), make_deal(2, temperature=0.5), make_deal(3, temperature=-1)]
-    chosen = choose(page, [], None, ANYTHING).deals
-    assert [deal.thread_id for deal in chosen] == [1400002, 1400001, 1400003]

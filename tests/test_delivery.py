@@ -300,7 +300,7 @@ def test_crash_between_two_digest_messages(sim: Sim, accepted: bool) -> None:
     old = Deal(
         DEAL_ID,
         "Stary zasilacz",
-        published="2027-01-02 08:00",
+        published="2027-01-11 08:30",
         temperature=900,
         groups=(SLUG,),
     )

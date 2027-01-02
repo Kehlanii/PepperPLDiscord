@@ -12,7 +12,7 @@ from utils.channels import find_channel
 from utils.config import Config
 from utils.deal import Deal
 from utils.digest_content import digest_embed, outage
-from utils.embeds import cut, safe_delete, temperature_icon
+from utils.embeds import cut, safe_delete
 from utils.permissions import answer_command_error, is_admin
 from utils.pricing import parse_cap, price_label, price_text
 from utils.source import SourceUnavailable, UnknownGroup
@@ -32,7 +32,7 @@ _PREVIEW_DEALS = 3
 _TITLE_WIDTH = 60
 _ECHO_WIDTH = 100
 _INTEGER = re.compile(r"[0-9]+")
-_ADD_EXAMPLE = "p cat add:slug daily 09:00 #channel min:100 max:500"
+_ADD_EXAMPLE = "p cat add:slug daily 09:00 #channel max:500"
 
 
 @dataclass(frozen=True)
@@ -112,10 +112,9 @@ class CategoriesCog(commands.Cog):
             return f"❌ **{slug[:50]}** not found on Pepper.pl"
         except SourceUnavailable as exc:
             return f"⚠️ {outage(exc)}: **{cut(slug, _ECHO_WIDTH)}** cannot be checked now."
-        live = [deal for deal in deals if not deal.expired]
-        if not live:
+        if not deals:
             return f"✅ Found: **{slug}**\n📭 No deals currently."
-        return self._preview_embed(slug, live[:_PREVIEW_DEALS], footer)
+        return self._preview_embed(slug, deals[:_PREVIEW_DEALS], footer)
 
     def _preview_embed(self, slug: str, deals: list[Deal], footer: str) -> discord.Embed:
         embed = discord.Embed(
@@ -125,9 +124,6 @@ class CategoriesCog(commands.Cog):
         )
         for i, deal in enumerate(deals, 1):
             parts = [f"💰 {price_label(deal.price)}"]
-            if deal.temperature is not None:
-                temp = int(deal.temperature)
-                parts.append(f"{temperature_icon(temp)} {temp}°")
             if deal.merchant:
                 parts.append(f"🪐 {deal.merchant}")
             embed.add_field(
@@ -154,6 +150,11 @@ class CategoriesCog(commands.Cog):
         """Returns the refusal as text when nothing was created."""
         if min_temp < 0 or (max_price is not None and max_price < 0):
             return "❌ Prices and temperatures cannot be negative."
+        if min_temp > 0:
+            return (
+                "❌ Group feeds give no temperature, so a minimum cannot work."
+                " Leave it out."
+            )
         slug = slug.lower().strip()
         if words is not None:
             try:
@@ -330,7 +331,7 @@ class CategoriesCog(commands.Cog):
         parts = args.split()
         if len(parts) < 4:
             await message.reply(
-                "❌ `p cat add:slug frequency time #channel [day] [min:N] [max:N] "
+                "❌ `p cat add:slug frequency time #channel [day] [max:N] "
                 "[words:a, b]`",
                 delete_after=15,
             )
@@ -489,7 +490,7 @@ class CategoriesCog(commands.Cog):
         channel="Target channel for notifications",
         day="Day of week (for weekly/biweekly)",
         date="Day of month 1-31 (for monthly)",
-        min_temp="Minimum temperature filter",
+        min_temp="Leave empty: group feeds give no temperature",
         max_price="Maximum price filter in PLN",
         words="Words to look for in the news feed, comma-separated, -word excludes",
     )

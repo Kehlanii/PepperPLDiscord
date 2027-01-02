@@ -12,6 +12,7 @@ from support.steps import add_schedule, newcomers, words_option
 
 SLUG = "podzespoly-komputerowe"
 MONITORS = "monitory"
+FLIGHTS = "bilety-lotnicze"
 CHANNEL = 1001
 DAY = "2027-01-12"  # a Tuesday
 WORDS = words_option("zasilacz")
@@ -161,13 +162,21 @@ def test_first_words_after_fifty_days_bring_one_period(sim: Sim, known: bool) ->
     assert counts(sim, *deals) == [0, 0, 1], f"digests left at {digest_times(sim)}"
 
 
-@pytest.mark.parametrize("words", ["", WORDS], ids=["starting_list", "own_words"])
-def test_changed_words_keep_the_window(sim: Sim, words: str) -> None:
+@pytest.mark.parametrize(
+    ("slug", "words"),
+    [(FLIGHTS, ""), (SLUG, WORDS)],
+    ids=["starting_list", "own_words"],
+)
+def test_changed_words_keep_the_window(sim: Sim, slug: str, words: str) -> None:
     boot(sim, f"{DAY} 08:00")
-    add_schedule(sim, f"{SLUG} weekly 09:00 <#{CHANNEL}> tuesday {words}")
+    sim.site.add(
+        Deal(1400002, "Lot do Rzymu", published=f"{DAY} 08:30", groups=(FLIGHTS,),
+             category="Podróże")
+    )
+    add_schedule(sim, f"{slug} weekly 09:00 <#{CHANNEL}> tuesday {words}")
     sim.run_until(f"{DAY} 09:20")
     sim.skip_to("2027-01-18 18:00")
-    sim.say(2, f"p cat words:{SLUG} lampa", admin=True)
+    sim.say(2, f"p cat words:{slug} lampa", admin=True)
     assert covered(sim) == f"{DAY} 09:00"
 
 
@@ -180,7 +189,7 @@ def test_manual_run_looks_back_over_the_week(sim: Sim) -> None:
     sim.run_until(f"{DAY} 09:20")
     assert counts(sim, target) == [1]
     sim.skip_to("2027-01-13 10:00")
-    # the feed and the flight page are asked first, 3 s apart
+    # the feed and the flight group feed are asked first, 3 s apart
     sim.run_for(seconds=10)
     sim.say(2, f"p cat run:{SLUG}", admin=True)
     assert counts(sim, target) == [2], f"digests left at {digest_times(sim)}"
@@ -258,7 +267,7 @@ def test_first_biweekly_digest_reaches_back_two_weeks(sim: Sim, known: bool) -> 
 def test_deals_of_a_blocked_feed_come_after_its_first_read(sim: Sim) -> None:
     boot(sim, f"{DAY} 08:00")
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {WORDS}")
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, "/rss/wszystkie")
     target = feed_deal(1, f"{DAY} 08:30")
     sim.site.add(target)
     before = covered(sim)

@@ -625,13 +625,13 @@ def test_waiting_deal_is_delivered_while_the_feed_is_blocked(sim: Sim) -> None:
     require("send" in sim.discord.fault_hits, "the closed DM fault was never hit")
     blocked_at = sim.now
     mark = len(sim.site.requests)
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, "/rss/wszystkie")
     sim.run_until("2027-01-12 12:00")
     sim.discord.heal()
     sim.run_until("2027-01-12 13:00")
     got = sim.discord.delivered(target, user=2)
     assert len(got) == 1, f"deal {target.id} delivered {len(got)} times, expected 1"
-    asked = [r for r in sim.site.requests[mark:] if r.path_qs.startswith("/rss")]
+    asked = [r for r in sim.site.requests[mark:] if r.path_qs == "/rss/wszystkie"]
     statuses = {r.status for r in asked}
     assert statuses == {403}, f"expected only refused feed requests, saw {statuses}"
     # the owner cannot be told either, which is logged on its own

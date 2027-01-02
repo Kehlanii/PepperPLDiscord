@@ -24,15 +24,13 @@ State = Literal["ok", "blocked", "unreadable", "down"]
 
 REQUEST_GAP = 3.0
 _EARLY_TURN_SECONDS = 60.0
-# only digests ask blocked pages on time; without a digest a command ends the block
-_COMMAND_OVERDUE = 24.0 * 3600
 _MAX_REDIRECTS = 3
 _MAX_RETRY_AFTER = 30.0 * 24 * 3600
 _FEED_KEEP = 60.0 * 24 * 3600
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BLOCKED_STATUSES = frozenset({401, 403, 429, 451})
 _DOWN_ESCALATE = 3.0 * 3600
-_REUSE_PAGE = 300.0
+_REUSE_ANSWER = 300.0
 _GROUP_SLUG = re.compile(r"[a-z0-9-]+")
 
 HEADERS = {
@@ -88,6 +86,7 @@ class SourceStatus:
 @dataclass(frozen=True)
 class Status:
     feed: SourceStatus
+    groups: SourceStatus
     pages: SourceStatus
 
 
@@ -117,8 +116,9 @@ class _Source:
 
 
 _FEED = _Source(key="feed", name="feed", pacing=(3600.0,))
+_GROUPS = _Source(key="groups", name="group feeds", pacing=(3600.0,))
 _PAGES = _Source(
-    key="pages", name="group pages", pacing=(3600.0, 6 * 3600.0, 24 * 3600.0)
+    key="pages", name="front page", pacing=(3600.0, 6 * 3600.0, 24 * 3600.0)
 )
 
 
@@ -257,9 +257,9 @@ class PepperSource:
         self.db = db
         self.gate = RequestGate()
         self.first_poll = asyncio.Event()
-        self._locks = {key: asyncio.Lock() for key in ("feed", "pages")}
-        self._pages: dict[str, tuple[float, Parsed | SourceUnavailable | UnknownGroup]] = {}
-        self._failed_page: str | None = None
+        self._locks = {key: asyncio.Lock() for key in ("feed", "groups", "pages")}
+        self._kept: dict[str, tuple[float, Parsed | SourceUnavailable | UnknownGroup]] = {}
+        self._failed: dict[str, str | None] = {"feed": None, "groups": None, "pages": None}
 
     async def new_deals(
         self, max_age: datetime.timedelta = datetime.timedelta(days=1)
@@ -275,15 +275,23 @@ class PepperSource:
     ) -> list[Deal]:
         if _GROUP_SLUG.fullmatch(slug) is None:
             raise UnknownGroup(slug)
+        store = self._group_store(slug) if for_digest else None
         parsed = await self._ask(
-            _PAGES,
+            _GROUPS,
             Config.GROUP_URL_TEMPLATE.format(slug),
-            parse_page,
+            parse_feed,
+            store,
             for_command=not for_digest,
-            ask_blocked=for_digest or ask_blocked,
-            group_page=True,
+            ask_blocked=ask_blocked,
+            group=True,
         )
         return list(parsed.deals)
+
+    def _group_store(self, slug: str) -> _Store:
+        async def store(parsed: Parsed, sent_stamp: float, old: _Row | None) -> None:
+            await self._store_group(slug, parsed, sent_stamp)
+
+        return store
 
     async def front_page(self) -> list[Deal]:
         parsed = await self._ask(
@@ -302,18 +310,42 @@ class PepperSource:
             (cutoff,),
         ) as cursor:
             rows = await cursor.fetchall()
-        return [
-            Deal(
-                thread_id=int(row["thread_id"]), title=row["title"], link=row["link"],
-                posted_at=_from_stamp(float(row["posted_at"])), price=row["price"],
-                merchant=row["merchant"], description=row["description"],
-                picture=row["picture"], category=row["category"],
-            )
-            for row in rows
-        ]
+        return [self._deal_from_row(row) for row in rows]
+
+    async def kept_group(self, slug: str, since: datetime.datetime) -> list[Deal]:
+        async with self.db.conn.execute(
+            "SELECT f.thread_id, f.title, f.link, f.posted_at, f.price, f.merchant,"
+            " f.description, f.picture, f.category"
+            " FROM group_deals AS g JOIN feed_deals AS f ON f.thread_id = g.thread_id"
+            " WHERE g.slug = ? AND f.posted_at >= ?"
+            " ORDER BY f.posted_at DESC, f.thread_id DESC",
+            (slug, since.timestamp()),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._deal_from_row(row) for row in rows]
+
+    async def group_read_at(self, slug: str) -> datetime.datetime | None:
+        async with self.db.conn.execute(
+            "SELECT last_read FROM group_feeds WHERE slug = ?", (slug,)
+        ) as cursor:
+            row = await cursor.fetchone()
+        return None if row is None else _from_stamp(float(row["last_read"]))
+
+    @staticmethod
+    def _deal_from_row(row: Any) -> Deal:
+        return Deal(
+            thread_id=int(row["thread_id"]), title=row["title"], link=row["link"],
+            posted_at=_from_stamp(float(row["posted_at"])), price=row["price"],
+            merchant=row["merchant"], description=row["description"],
+            picture=row["picture"], category=row["category"],
+        )
 
     async def status(self) -> Status:
-        return Status(feed=await self._status("feed"), pages=await self._status("pages"))
+        return Status(
+            feed=await self._status("feed"),
+            groups=await self._status("groups"),
+            pages=await self._status("pages"),
+        )
 
     async def _status(self, key: str) -> SourceStatus:
         row = await self._read_row(key)
@@ -337,9 +369,9 @@ class PepperSource:
         *,
         for_command: bool = False,
         ask_blocked: bool = True,
-        group_page: bool = False,
+        group: bool = False,
     ) -> Parsed:
-        kept = self._kept_page(url) if for_command else None
+        kept = self._kept_answer(url) if for_command else None
         if kept is not None:
             return kept
         # before the lock too: a command must not queue behind a waiting digest
@@ -347,16 +379,15 @@ class PepperSource:
             source, await self._read_row(source.key), ask_blocked=ask_blocked
         )
         async with self._locks[source.key]:
-            kept = self._kept_page(url) if for_command else None
+            kept = self._kept_answer(url) if for_command else None
             if kept is not None:
                 return kept
             old = await self._read_row(source.key)
             await self._wait_or_refuse(source, old, ask_blocked=ask_blocked)
             try:
-                answer = await self._fetch(url, parse, group_page=group_page)
+                answer = await self._fetch(url, parse, group=group)
             except UnknownGroup as exc:
-                if source is _PAGES:
-                    self._keep_page(url, exc)
+                self._keep_answer(url, exc)
                 raise
             if answer.state == "ok" and answer.parsed is not None and answer.parsed.skipped:
                 logger.warning(
@@ -364,14 +395,14 @@ class PepperSource:
                     source.name, len(answer.parsed.skipped), "; ".join(answer.parsed.skipped),
                 )
             row = _next_row(source, old, answer)
-            if source is _PAGES:
+            if source is not _FEED:
                 # one odd page asked again and again does not make the source fail
-                repeated = for_command and url == self._failed_page
+                repeated = for_command and url == self._failed[source.key]
                 if repeated and old is not None and old.state == answer.state != "blocked":
                     row = replace(row, failures=old.failures)
-                self._failed_page = None if answer.state == "ok" else url
+                self._failed[source.key] = None if answer.state == "ok" else url
                 if answer.parsed is not None:
-                    self._keep_page(url, answer.parsed)
+                    self._keep_answer(url, answer.parsed)
             async with self.db.transaction():
                 if answer.state == "ok" and store is not None and answer.parsed is not None:
                     await store(answer.parsed, answer.sent_at, old)
@@ -381,29 +412,29 @@ class PepperSource:
                 error = SourceUnavailable(
                     source.name, cast(Problem, row.state), _from_stamp(row.since)
                 )
-                if source is _PAGES and answer.state != "blocked":
-                    self._keep_page(url, error)
+                if source is not _FEED and answer.state != "blocked":
+                    self._keep_answer(url, error)
                 raise error
             if answer.parsed is None:
                 raise RuntimeError("readable answer without deals")
             return answer.parsed
 
-    def _kept_page(self, url: str) -> Parsed | None:
-        entry = self._pages.get(url)
+    def _kept_answer(self, url: str) -> Parsed | None:
+        entry = self._kept.get(url)
         if entry is None:
             return None
         stamp, kept = entry
-        if asyncio.get_running_loop().time() - stamp >= _REUSE_PAGE:
+        if asyncio.get_running_loop().time() - stamp >= _REUSE_ANSWER:
             return None
         if isinstance(kept, Parsed):
             return kept
         raise kept.with_traceback(None)
 
-    def _keep_page(self, url: str, kept: Parsed | SourceUnavailable | UnknownGroup) -> None:
+    def _keep_answer(self, url: str, kept: Parsed | SourceUnavailable | UnknownGroup) -> None:
         now = asyncio.get_running_loop().time()
-        cutoff = now - _REUSE_PAGE
-        self._pages = {key: entry for key, entry in self._pages.items() if entry[0] > cutoff}
-        self._pages[url] = (now, kept)
+        cutoff = now - _REUSE_ANSWER
+        self._kept = {key: entry for key, entry in self._kept.items() if entry[0] > cutoff}
+        self._kept[url] = (now, kept)
 
     async def _wait_or_refuse(
         self, source: _Source, row: _Row | None, *, ask_blocked: bool
@@ -411,16 +442,14 @@ class PepperSource:
         if row is None or row.state != "blocked" or row.next_attempt is None:
             return
         wait = row.next_attempt - _now().timestamp()
-        if not ask_blocked and wait > -_COMMAND_OVERDUE:
-            raise SourceUnavailable(source.name, "blocked", _from_stamp(row.since))
         if wait <= 0:
             return
-        if wait > _EARLY_TURN_SECONDS:
+        if not ask_blocked or wait > _EARLY_TURN_SECONDS:
             raise SourceUnavailable(source.name, "blocked", _from_stamp(row.since))
         await asyncio.sleep(wait)
 
     async def _fetch(
-        self, url: str, parse: _Parser, *, group_page: bool = False
+        self, url: str, parse: _Parser, *, group: bool = False
     ) -> _Answer:
         base_host = urlsplit(Config.BASE_URL).hostname
         reply: _Reply | None = None
@@ -435,7 +464,7 @@ class PepperSource:
             retry_after = _retry_after(reply.headers.get("Retry-After"), at)
             answer = _judge(reply, at, retry_after)
             if answer is not None:
-                if group_page and answer.state == "down" and reply.status in (404, 410):
+                if group and answer.state == "down" and reply.status in (404, 410):
                     raise UnknownGroup(url)
                 return answer
             if reply.status == 200:
@@ -447,7 +476,7 @@ class PepperSource:
                 return _Answer("blocked", reply.sent_at, at, "redirect elsewhere", retry_after)
             if host != base_host:
                 return _Answer("blocked", reply.sent_at, at, "redirect elsewhere", retry_after)
-            if group_page and not urlsplit(target).path.startswith("/grupa/"):
+            if group and not urlsplit(target).path.startswith("/rss/grupa/"):
                 raise UnknownGroup(url)
             url = target
         assert reply is not None
@@ -495,6 +524,15 @@ class PepperSource:
              row.last_attempt, row.last_read),
         )
 
+    @staticmethod
+    def _deal_row(deal: Deal, sent_stamp: float) -> tuple[Any, ...]:
+        return (
+            deal.thread_id, deal.title, deal.link,
+            min(deal.posted_at.timestamp(), sent_stamp),
+            deal.price, deal.merchant, deal.description, deal.picture,
+            deal.category, sent_stamp,
+        )
+
     async def _store_feed(self, parsed: Parsed, sent_stamp: float, old: _Row | None) -> None:
         if old is not None and old.last_read is not None:
             await self._warn_about_gap(old.last_read, sent_stamp, parsed.deals)
@@ -513,18 +551,49 @@ class PepperSource:
                    merchant = excluded.merchant, description = excluded.description,
                    picture = excluded.picture, category = excluded.category,
                    seen_at = excluded.seen_at""",
-            [
-                (
-                    deal.thread_id, deal.title, deal.link,
-                    min(deal.posted_at.timestamp(), sent_stamp),
-                    deal.price, deal.merchant, deal.description, deal.picture,
-                    deal.category, sent_stamp,
-                )
-                for deal in parsed.deals
-            ],
+            [self._deal_row(deal, sent_stamp) for deal in parsed.deals],
         )
         added = await self._count_deals() - before
         logger.info("feed read %d deals, %d new", len(parsed.deals), added)
+
+    async def _store_group(self, slug: str, parsed: Parsed, sent_stamp: float) -> None:
+        async with self.db.conn.execute(
+            "SELECT last_read FROM group_feeds WHERE slug = ?", (slug,)
+        ) as cursor:
+            feed_row = await cursor.fetchone()
+        last_read = None if feed_row is None else float(feed_row["last_read"])
+        async with self.db.conn.execute(
+            "SELECT thread_id FROM group_deals WHERE slug = ?", (slug,)
+        ) as cursor:
+            previous = {int(row["thread_id"]) for row in await cursor.fetchall()}
+        if last_read is not None and not previous & {d.thread_id for d in parsed.deals}:
+            logger.warning(
+                "group feed %s gap: no deal from the read at %s is in the read at %s;"
+                " deals may have been missed",
+                slug, _local(_from_stamp(last_read)), _local(_from_stamp(sent_stamp)),
+            )
+        await self.db.conn.executemany(
+            """INSERT INTO feed_deals
+                   (thread_id, title, link, posted_at, price, merchant, description,
+                    picture, category, seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(thread_id) DO NOTHING""",
+            [self._deal_row(deal, sent_stamp) for deal in parsed.deals],
+        )
+        await self.db.conn.executemany(
+            "INSERT INTO group_deals (slug, thread_id) VALUES (?, ?)"
+            " ON CONFLICT(slug, thread_id) DO NOTHING",
+            [(slug, deal.thread_id) for deal in parsed.deals],
+        )
+        await self.db.conn.execute(
+            "DELETE FROM group_deals WHERE NOT EXISTS"
+            " (SELECT 1 FROM feed_deals WHERE feed_deals.thread_id = group_deals.thread_id)"
+        )
+        await self.db.conn.execute(
+            "INSERT INTO group_feeds (slug, last_read) VALUES (?, ?)"
+            " ON CONFLICT(slug) DO UPDATE SET last_read = excluded.last_read",
+            (slug, sent_stamp),
+        )
 
     async def _count_deals(self) -> int:
         async with self.db.conn.execute("SELECT COUNT(*) FROM feed_deals") as cursor:

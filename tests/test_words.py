@@ -81,17 +81,6 @@ def test_parse_accepts_the_longest_text_and_phrase() -> None:
 @pytest.mark.parametrize(
     ("slug", "title", "category", "expected"),
     [
-        (PARTS, "Karta graficzna RTX 5070", "Elektronika", True),
-        (PARTS, "Karta graficzna Intel Arc", None, True),
-        (PARTS, "Płyta główna B650", None, True),
-        (PARTS, "Pamięć RAM 32GB", None, True),
-        (PARTS, "Obudowa ATX", None, True),
-        (PARTS, "Chłodzenie wodne", None, True),
-        (PARTS, "Zestaw Wentylatorów ARCTIC P12 Pro LN (5 sztuk)", None, True),
-        (PARTS, "Wentylator be quiet! Pure Wings 3 120mm PWM", None, True),
-        (PARTS, "Wentylator stojący 45W biały", None, False),
-        (PARTS, "Laptop Lenovo Ryzen 7 RTX 4060", None, False),
-        (PARTS, "Karta podarunkowa", None, False),
         (FLIGHTS, "Lot do Rzymu", "Podróże", True),
         (
             FLIGHTS,
@@ -126,8 +115,9 @@ def test_starting_words_can_be_parsed(slug: str) -> None:
 def test_words_for_prefers_the_own_words() -> None:
     assert words_for(PARTS, "lampa") == DigestWords(("lampa",))
     assert words_for("lampy", "lampa") == DigestWords(("lampa",))
-    assert words_for(PARTS, None) == STARTING_WORDS[PARTS]
+    assert words_for(PARTS, None) is None
     assert words_for("lampy", None) is None
+    assert words_for(FLIGHTS, None) == STARTING_WORDS[FLIGHTS]
 
 
 @pytest.mark.parametrize("slug", [PARTS, "lampy"])
@@ -144,21 +134,6 @@ def test_words_for_reports_unreadable_stored_words(
 @pytest.mark.parametrize(
     ("slug", "title", "expected"),
     [
-        (PARTS, "Procesor AMD", True),
-        (PARTS, "AMD Ryzen 7 9800X3D", True),
-        (PARTS, "Intel Core Ultra 7 265K", True),
-        (PARTS, "MSI GeForce 5070", True),
-        (PARTS, "ASUS RTX 5070", True),
-        (PARTS, "Sapphire Radeon 9070", True),
-        (PARTS, "Kingston Fury DDR4 16GB", True),
-        (PARTS, "Kingston Fury DDR5 32GB", True),
-        (PARTS, "Samsung 990 SSD 2TB", True),
-        (PARTS, "Lexar NM790 NVMe 2TB", True),
-        (PARTS, "Dysk Toshiba HDD 8TB", True),
-        (PARTS, "Zasilacz 650W", True),
-        (PARTS, "Notebook Dell SSD 1TB", False),
-        (PARTS, "MacBook Air SSD 512GB", False),
-        (PARTS, "ThinkPad E14 SSD 512GB", False),
         (FLIGHTS, "Malta, wylot z Katowic", True),
         (FLIGHTS, "Ryanair wyprzedaż", True),
         (FLIGHTS, "Wizz Air wyprzedaż", True),

@@ -402,6 +402,17 @@ class FakePepper:
         items = [self._rss_item(self._feed_item(deal)) for deal in listed]
         return _RSS_HEADER + "\n".join(items) + "</channel></rss>\n"
 
+    def _group_rss(self, slug: str) -> str | None:
+        if not any(slug in deal.groups for deal in self.deals):
+            return None
+        deals = [deal for deal in self._visible() if slug in deal.groups]
+        deals.sort(
+            key=lambda deal: (self._published_at(deal).timestamp(), deal.id),
+            reverse=True,
+        )
+        items = [self._rss_item(self._feed_item(deal)) for deal in deals[:PAGE_SIZE]]
+        return _RSS_HEADER + "\n".join(items) + "</channel></rss>\n"
+
     def _match_fault(self, path: str) -> _Fault | None:
         for fault in reversed(self._faults):
             if fault.exclude is not None and path.startswith(fault.exclude):
@@ -491,24 +502,19 @@ class FakePepper:
                 self._content_headers("text/html; charset=utf-8"),
             )
 
-        if path.startswith("/grupa/"):
-            slug = path[len("/grupa/") :].strip("/")
-            matching = [deal for deal in self.deals if slug in deal.groups]
-            if not matching:
+        if path.startswith("/rss/grupa/"):
+            slug = path[len("/rss/grupa/") :].strip("/")
+            group_body = self._group_rss(slug)
+            if group_body is None:
                 self._record(url, 404)
                 return (
                     404,
                     b"<html><body>Not Found</body></html>",
                     self._content_headers("text/html; charset=utf-8"),
                 )
-            deals = sorted(self._visible(), key=lambda d: d.temperature, reverse=True)
-            deals = [deal for deal in deals if slug in deal.groups]
-            body = self._page_html(deals, self._page_number(url))
             self._record(url, 200)
-            return (
-                200,
-                body.encode("utf-8"),
-                self._content_headers("text/html; charset=utf-8"),
+            return 200, group_body.encode("utf-8"), self._content_headers(
+                "text/xml; charset=utf-8"
             )
 
         if path == "/search":

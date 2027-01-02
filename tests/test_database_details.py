@@ -88,15 +88,15 @@ def test_logged_sent_deals_match_the_digest(sim: Sim, extra: int) -> None:
     )
 
 
-def drop_temperature(thread: dict[str, Any]) -> dict[str, Any]:
-    thread.pop("temperature", None)
-    return thread
+def drop_title(item: dict[str, Any]) -> dict[str, Any]:
+    item.pop("title", None)
+    return item
 
 
-def test_unreadable_page_is_logged_as_a_scrape_error(sim: Sim) -> None:
+def test_unreadable_group_feed_is_logged_as_a_scrape_error(sim: Sim) -> None:
     boot_sim(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    sim.site.thread_filters.append(drop_temperature)
+    sim.site.feed_filters.append(drop_title)
     sim.run_until("2027-01-12 09:10")
     errors = [r.getMessage() for r in sim.logged(logging.ERROR)]
     logged = [text for text in errors if text.startswith(f"Scrape failed for {SLUG}")]

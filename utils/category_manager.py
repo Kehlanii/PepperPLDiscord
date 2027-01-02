@@ -58,7 +58,7 @@ def format_schedule(cat: dict[str, Any]) -> str:
 def words_text(slug: str, stored: str | None) -> str:
     words = words_for(slug, stored)
     if words is None:
-        return "none: group page only"
+        return "none: the group's whole feed"
     if words is STARTING_WORDS.get(slug):
         return f"starting list: {words.text}"
     return words.text

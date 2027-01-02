@@ -17,10 +17,10 @@ from .digest_content import (
     choose,
     digest_embed,
     flight_embed,
+    group_note,
     noted_outage,
     nothing_embed,
     outage,
-    page_note,
 )
 from .outbox import AgeLimit, Flushed, Outbox, Recipient, digest
 from .source import PepperSource, SourceUnavailable, UnknownGroup
@@ -40,6 +40,7 @@ logger = logging.getLogger("PepperBot.Digests")
 
 FLIGHT_SLUG = "bilety-lotnicze"
 RETRY_AFTER = datetime.timedelta(minutes=15)
+GROUP_EVERY = datetime.timedelta(hours=3)
 _FEED_SLACK = datetime.timedelta(minutes=20)
 _STALE_AFTER = datetime.timedelta(days=7)
 _DAY = datetime.timedelta(days=1)
@@ -203,7 +204,7 @@ class FlightDigest(Digest):
 class Preview:
     deals: list[Deal]
     note: str | None = None
-    problem: str | None = None  # why there is no group page
+    problem: str | None = None  # why there is no group feed
 
 
 def _channel_id(value: Any) -> int | None:
@@ -217,8 +218,8 @@ def _channel_id(value: Any) -> int | None:
 @dataclass
 class _Try:
     planned: datetime.datetime
-    page_done: bool = False
-    page_after: datetime.datetime | None = None
+    group_done: bool = False
+    group_after: datetime.datetime | None = None
     feed_done: bool = False
     note: str | None = None
     sent: int = 0
@@ -231,11 +232,11 @@ class _Try:
     def loads(cls, text: str) -> _Try:
         try:
             data = json.loads(text)
-            page_after = data["page_after"]
+            group_after = data["group_after"]
             return cls(
                 planned=_moment(data["planned"]),
-                page_done=bool(data["page_done"]),
-                page_after=None if page_after is None else _moment(page_after),
+                group_done=bool(data["group_done"]),
+                group_after=None if group_after is None else _moment(group_after),
                 feed_done=bool(data["feed_done"]),
                 note=None if data["note"] is None else str(data["note"]),
                 sent=int(data["sent"]),
@@ -252,8 +253,8 @@ class _Try:
         return json.dumps(
             {
                 "planned": self.planned.timestamp(),
-                "page_done": self.page_done,
-                "page_after": None if self.page_after is None else self.page_after.timestamp(),
+                "group_done": self.group_done,
+                "group_after": None if self.group_after is None else self.group_after.timestamp(),
                 "feed_done": self.feed_done,
                 "note": self.note,
                 "sent": self.sent,
@@ -263,29 +264,29 @@ class _Try:
             }
         )
 
-    def asks_page(self, item: Digest, now: datetime.datetime) -> bool:
-        # an open run without words has nothing but the page, which may be back
-        wanted = not self.page_done or (item.words is None and self.note is not None)
-        return wanted and (self.page_after is None or self.page_after <= now)
+    def asks_group(self, item: Digest, now: datetime.datetime) -> bool:
+        # an open run without words has nothing but the group feed, which may be back
+        wanted = not self.group_done or (item.words is None and self.note is not None)
+        return wanted and (self.group_after is None or self.group_after <= now)
 
     def collects(self, item: Digest, now: datetime.datetime) -> bool:
-        return not (self.page_done and self.feed_done) or self.asks_page(item, now)
+        return not (self.group_done and self.feed_done) or self.asks_group(item, now)
 
     def missing(self) -> list[str]:
         """What the run has not read yet, for the log."""
         parts: list[str] = []
-        if not self.page_done:
-            parts.append("page not read" if self.note is None else _page_reason(self.note))
+        if not self.group_done:
+            parts.append("group feed not read" if self.note is None else _group_reason(self.note))
         if not self.feed_done:
             parts.append(f"feed not read since {_local(self.planned - _FEED_SLACK)}")
         return parts
 
 
-def _page_reason(note: str) -> str:
+def _group_reason(note: str) -> str:
     text = noted_outage(note)
     head, _, _ = text.partition(" since ")
-    state = head.removeprefix("Group pages ")
-    return f"page {state}: {text[0].lower()}{text[1:]}"
+    state = head.removeprefix("Group feeds ")
+    return f"group feed {state}: {text[0].lower()}{text[1:]}"
 
 
 class Digests:
@@ -301,6 +302,7 @@ class Digests:
         self._words: dict[str, tuple[str | None, DigestWords | None]] = {}
         # what the latest run of each digest refused: (thread id, reason)
         self._refused: dict[str, tuple[datetime.datetime, set[tuple[int, str]]]] = {}
+        self._group_retry: dict[str, datetime.datetime] = {}
 
     async def start(self) -> None:
         """Plan the digests that have no row yet."""
@@ -317,8 +319,40 @@ class Digests:
             runs = [run for run in runs if run.name in tries]
             picked = self._pick(runs, digests, tries, now)
             if picked is None:
+                # also while a run waits for Discord, or its group feed would overflow
+                await self._refresh_group(digests, now)
                 return
             await self._work(picked, digests[picked.name], tries[picked.name], now)
+
+    async def _refresh_group(
+        self, digests: dict[str, Digest], now: datetime.datetime
+    ) -> None:
+        slugs = dict.fromkeys(item.slug for item in digests.values())
+        candidates: list[tuple[float, str]] = []
+        for slug in slugs:
+            retry = self._group_retry.get(slug)
+            if retry is not None and retry > now:
+                continue
+            read_at = await self.source.group_read_at(slug)
+            if read_at is not None and now - read_at < GROUP_EVERY:
+                continue
+            candidates.append((0.0 if read_at is None else read_at.timestamp(), slug))
+        if not candidates:
+            return
+        _, slug = min(candidates)
+        try:
+            await self.source.group(slug, for_digest=True)
+        except SourceUnavailable:
+            self._group_retry[slug] = _now() + RETRY_AFTER
+        except UnknownGroup:
+            self._group_retry[slug] = _now() + GROUP_EVERY
+        except Exception as exc:
+            self._group_retry[slug] = _now() + RETRY_AFTER
+            logger.error(
+                "group feed %s could not be read between runs: %s", slug, exc, exc_info=True
+            )
+        else:
+            self._group_retry.pop(slug, None)
 
     async def added(self, category_id: int) -> None:
         item = await self._find(category_id)
@@ -354,7 +388,7 @@ class Digests:
         await self.timetable.forget(key)
 
     async def preview(self, category_id: int) -> Preview | None:
-        """What the page and the feed hold for the digest, sent or not; None: unreadable."""
+        """What the group feed and the feed hold for the digest, sent or not; None: unreadable."""
         item = await self._find(category_id)
         if item is None:
             return None
@@ -372,20 +406,20 @@ class Digests:
         filters: Filters,
         reach: datetime.timedelta,
     ) -> Preview:
-        page: list[Deal] = []
+        group: list[Deal] = []
         note: str | None = None
         problem: str | None = None
         try:
-            page = await self.source.group(slug)
+            group = await self.source.group(slug)
         except SourceUnavailable as exc:
             problem = outage(exc)
             note = f"⚠️ {problem}."
             if exc.problem != "down":
-                note = page_note(exc, feed=words is not None)
+                note = group_note(exc, feed=words is not None)
         except UnknownGroup:
             problem = "Pepper.pl has no such group"
         feed = await self._feed_deals(words, _now() - reach)
-        return Preview(choose(page, feed, words, filters).deals, note, problem)
+        return Preview(choose(group, feed, words, filters).deals, note, problem)
 
     async def _active(self) -> dict[str, Digest]:
         digests: dict[str, Digest] = {}
@@ -446,7 +480,7 @@ class Digests:
         for run in runs:
             attempt = tries[run.name]
             if attempt.next_try is None:
-                # what is only left to send need not wait for the page of another digest
+                # what is only left to send need not wait for the group feed of another digest
                 collects = attempt.collects(digests[run.name], now)
                 rank = (False, float(collects), -run.planned.timestamp())
             elif attempt.next_try <= now:
@@ -496,8 +530,8 @@ class Digests:
             logger.warning("%s (%s): unreadable progress ignored: %s", item.key, item.slug, exc)
             return None
         # the clock was set back or the value is damaged
-        if stored.page_after is not None and stored.page_after > now + RETRY_AFTER:
-            stored.page_after = None
+        if stored.group_after is not None and stored.group_after > now + RETRY_AFTER:
+            stored.group_after = None
         return stored
 
     def _report_undone(self, run: Run, item: Digest, last: _Try | None) -> None:
@@ -532,8 +566,8 @@ class Digests:
             reason = f"{type(e).__name__}: {e}"
         if reason is None:
             return
-        if not attempt.page_done and attempt.page_after is not None:
-            attempt.next_try = min(attempt.next_try, attempt.page_after)
+        if not attempt.group_done and attempt.group_after is not None:
+            attempt.next_try = min(attempt.next_try, attempt.group_after)
         attempt.reason = reason
         await self._save(run, item, attempt)
 
@@ -550,7 +584,7 @@ class Digests:
         reasons = attempt.missing()
         if outcome.unknown_channel or outcome.waiting:
             reasons.append(f"{outcome.waiting} deals waiting: {outcome.reason}")
-        # a note on a page that is done: it is blocked or unreadable
+        # a note on a group feed that is done: it is blocked or unreadable
         elif (
             item.words is None
             and attempt.note
@@ -571,59 +605,57 @@ class Digests:
     async def _collect(
         self, run: Run, item: Digest, attempt: _Try, now: datetime.datetime
     ) -> bool:
-        """Offer the deals of the page and the feed; False when the digest is not active."""
-        page: list[Deal] = []
+        """Offer the deals of the group feed and the feed; False when the digest is inactive."""
         refusal: SourceUnavailable | UnknownGroup | None = None
-        asked = attempt.asks_page(item, now)
+        asked = attempt.asks_group(item, now)
         if asked:
             # set first: an unexpected error must not repeat the request either
-            attempt.page_after = now + RETRY_AFTER
+            attempt.group_after = now + RETRY_AFTER
             try:
-                page = await self.source.group(item.slug, for_digest=True)
+                await self.source.group(item.slug, for_digest=True, ask_blocked=True)
             except (SourceUnavailable, UnknownGroup) as exc:
                 refusal = exc
 
+        start = item.feed_start(run.planned, run.covered)
+        group = await self.source.kept_group(item.slug, start)
         feed: list[Deal] = []
-        covered = attempt.feed_done or item.words is None or await self._feed_covers(run.planned)
-        offers_feed = item.words is not None and not attempt.feed_done
-        if offers_feed:
-            feed = await self._feed_deals(
-                item.words, item.feed_start(run.planned, run.covered)
-            )
+        if item.words is not None:
+            feed = await self.source.kept_deals(_now() - start)
+        feed_covers = (
+            attempt.feed_done or item.words is None or await self._feed_covers(run.planned)
+        )
 
         if not await item.is_active(self.db):
             return False
-        choice = choose(page, feed, item.words, item.filters)
-        await self.outbox.offer(
-            item.recipient, choice.deals, listed={deal.thread_id for deal in page}
-        )
-        await self.outbox.dismiss(
-            item.recipient, [deal for deal in page if deal.expired], "expired on Pepper"
-        )
+        choice = choose(group, feed, item.words, item.filters)
+        await self.outbox.offer(item.recipient, choice.deals)
         if asked:
-            self._judge_page(item, attempt, refusal, covered)
-        attempt.feed_done = covered or (asked and refusal is None)
+            self._judge_group(item, attempt, refusal, feed_covers)
+        attempt.feed_done = feed_covers or (asked and refusal is None)
         attempt.reason = None
-        await self._save(run, item, attempt, covered=offers_feed and covered)
+        await self._save(
+            run, item, attempt,
+            covered=feed_covers and attempt.group_done and attempt.note is None,
+        )
         self._report_refused(item, run.planned, choice.refused)
         return True
 
-    def _judge_page(
+    def _judge_group(
         self,
         item: Digest,
         attempt: _Try,
         refusal: SourceUnavailable | UnknownGroup | None,
         covered: bool,
     ) -> None:
-        attempt.page_done = True
+        attempt.group_done = True
         note: str | None = None
         if isinstance(refusal, UnknownGroup):
-            logger.warning("digest group %s has no page: %s", item.slug, refusal)
+            logger.warning("digest group %s has no feed: %s", item.slug, refusal)
         elif refusal is not None:
-            note = page_note(refusal, feed=item.words is not None)
+            note = group_note(refusal, feed=item.words is not None)
             down = refusal.problem == "down"
-            # with nothing from the feed yet, a blocked page may be back before it
-            attempt.page_done = not down and (covered or refusal.problem != "blocked")
+            # with nothing from the feed yet, a blocked group feed may be back before it
+            attempt.group_done = not down and (covered or refusal.problem != "blocked")
             if note != attempt.note:
                 level = logging.WARNING if down else logging.ERROR
                 logger.log(level, "Scrape failed for %s: %s", item.slug, refusal)
@@ -664,7 +696,7 @@ class Digests:
         limit = AgeLimit(
             posted_before=attempt.planned - item.stale_after,
             offered_before=attempt.planned,
-            hold=not attempt.page_done,
+            hold=not attempt.group_done,
         )
         outcome = await self.outbox.flush(
             item.recipient,

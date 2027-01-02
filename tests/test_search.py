@@ -33,9 +33,13 @@ def answers(sim: Sim, mark: int) -> list[str]:
     return result
 
 
-def refused_since(sim: Sim) -> str:
-    refused = [request for request in sim.site.requests if request.status == 403]
-    assert refused, "no Pepper request was refused with 403"
+def refused_since(sim: Sim, path: str) -> str:
+    refused = [
+        request
+        for request in sim.site.requests
+        if request.status == 403 and request.path_qs == path
+    ]
+    assert refused, f"no Pepper request to {path} was refused with 403"
     return refused[0].at.astimezone(WARSAW).strftime("%Y-%m-%d %H:%M")
 
 
@@ -150,28 +154,64 @@ def test_search_makes_no_site_request(sim: Sim) -> None:
         )
 
 
-def test_blocked_pages_answer_exactly(sim: Sim) -> None:
+def test_blocked_front_page_answer_exactly(sim: Sim) -> None:
     sim.boot(f"{DAY} 12:00")
     sim.run_until(f"{DAY} 12:01")
     sim.site.fail(403, "/", exclude="/rss")
     mark = len(sim.discord.messages)
     sim.say(MEMBER, "p hot")
-    since = refused_since(sim)
+    since = refused_since(sim, "/")
     english = (
-        f"⚠️ Group pages blocked since {since}: the bot cannot read them. "
+        f"⚠️ Front page blocked since {since}. "
         "`p <words>` still searches the news feed."
     )
     polish = (
-        f"⚠️ Strony Peppera są zablokowane od {since}: "
-        "bot nie może ich odczytać. `/pepper` nadal szuka w kanale RSS."
+        f"⚠️ Strona główna Peppera jest zablokowana od {since}. "
+        "`/pepper` nadal szuka w kanale RSS."
     )
     assert answers(sim, mark) == [english], (
         f"p hot answered {answers(sim, mark)!r}, expected {[english]!r}"
     )
+    cases: list[tuple[str, str, str]] = [
+        ("text", "p hot", english),
+        ("slash", "pepperhot", polish),
+    ]
+    for kind, command, expected in cases:
+        request_mark = len(sim.site.requests)
+        message_mark = len(sim.discord.messages)
+        if kind == "text":
+            sim.say(MEMBER, command)
+        else:
+            sim.slash(MEMBER, command)
+        asked = sim.site.requests[request_mark:]
+        assert not asked, (
+            f"{command!r} asked while blocked: {[(r.path_qs, r.status) for r in asked]}"
+        )
+        assert answers(sim, message_mark) == [expected], (
+            f"{command!r} answered {answers(sim, message_mark)!r}, expected {[expected]!r}"
+        )
+
+
+def test_blocked_group_feeds_answer_exactly(sim: Sim) -> None:
+    sim.boot(f"{DAY} 12:00")
+    sim.run_until(f"{DAY} 12:01")
+    sim.site.fail(403, "/rss/grupa")
+    mark = len(sim.discord.messages)
+    sim.say(MEMBER, "p group:x")
+    since = refused_since(sim, "/rss/grupa/x")
+    english = (
+        f"⚠️ Group feeds blocked since {since}. "
+        "`p <words>` still searches the news feed."
+    )
+    polish = (
+        f"⚠️ Kanały grup Peppera są zablokowane od {since}. "
+        "`/pepper` nadal szuka w kanale RSS."
+    )
+    assert answers(sim, mark) == [english], (
+        f"p group:x answered {answers(sim, mark)!r}, expected {[english]!r}"
+    )
     cases: list[tuple[str, str, str | None, str]] = [
-        ("text", "p hot", None, english),
         ("text", "p group:x", None, english),
-        ("slash", "pepperhot", None, polish),
         ("slash", "pepper_group", "x", polish),
     ]
     for kind, command, group, expected in cases:
@@ -192,7 +232,7 @@ def test_blocked_pages_answer_exactly(sim: Sim) -> None:
         )
 
 
-def test_unreadable_pages_answer_exactly(sim: Sim) -> None:
+def test_unreadable_front_page_answer_exactly(sim: Sim) -> None:
     sim.boot(f"{DAY} 12:00")
     sim.run_until(f"{DAY} 12:01")
     new_layout = group_page().replace("ThreadMainListItemNormalizer", "ThreadCardNext")
@@ -202,12 +242,12 @@ def test_unreadable_pages_answer_exactly(sim: Sim) -> None:
     [page] = [request for request in sim.site.requests if request.path_qs == "/"]
     since = page.at.astimezone(WARSAW).strftime("%Y-%m-%d %H:%M")
     english = (
-        f"⚠️ Group pages unreadable since {since}: the bot cannot read them. "
+        f"⚠️ Front page unreadable since {since}. "
         "`p <words>` still searches the news feed."
     )
     polish = (
-        f"⚠️ Strony Peppera są nieczytelne od {since}: "
-        "bot nie może ich odczytać. `/pepper` nadal szuka w kanale RSS."
+        f"⚠️ Strona główna Peppera jest nieczytelna od {since}. "
+        "`/pepper` nadal szuka w kanale RSS."
     )
     assert answers(sim, mark) == [english], (
         f"p hot answered {answers(sim, mark)!r}, expected {[english]!r}"
@@ -219,14 +259,13 @@ def test_unreadable_pages_answer_exactly(sim: Sim) -> None:
     )
 
 
-def test_group_shows_a_cold_old_deal(sim: Sim) -> None:
+def test_group_shows_an_old_deal(sim: Sim) -> None:
     sim.boot(f"{DAY} 12:00")
     sim.run_until(f"{DAY} 12:01")
     deal = Deal(
         1400001,
         "Chłodny kubek",
         published="2027-01-17 12:00",
-        temperature=-5,
         price=None,
         groups=(SLUG,),
     )
@@ -235,7 +274,7 @@ def test_group_shows_a_cold_old_deal(sim: Sim) -> None:
     sim.say(MEMBER, f"p group:{SLUG}")
     shown = [message for message in replies(sim, mark) if message.shows(deal)]
     assert shown, (
-        f"cold old deal {deal.id} missing from replies: {texts(sim, mark)}"
+        f"old deal {deal.id} missing from replies: {texts(sim, mark)}"
     )
 
 
@@ -308,16 +347,16 @@ def test_long_link_is_shown_short(sim: Sim) -> None:
     assert not sim.discord.refused, f"Discord refused the message: {sim.discord.refused}"
 
 
-def test_a_page_that_fails_during_an_old_block_is_asked_once(sim: Sim) -> None:
+def test_front_page_failing_during_an_old_block_is_asked_once(sim: Sim) -> None:
     sim.env["FLIGHT_CHANNEL_ID"] = "9999"
     sim.boot(f"{DAY} 12:00")
     sim.run_until(f"{DAY} 12:01")
     sim.site.fail(403, "/", exclude="/rss")
-    sim.site.fail(404, "/grupa/bilety-lotnicze")
+    sim.site.fail(404, "/rss/grupa/bilety-lotnicze")
     sim.say(MEMBER, "p hot")
     pages = sim.call(lambda bot: bot.source.status()).pages
     assert pages.next_attempt is not None, f"blocked pages have no next_attempt: {pages}"
-    sim.run_until(pages.next_attempt + datetime.timedelta(hours=24, minutes=1))
+    sim.run_until(pages.next_attempt + datetime.timedelta(minutes=1))
     sim.site.heal()
     sim.site.fail(500, "/", exclude="/rss")
     mark_requests = len(sim.site.requests)
@@ -331,7 +370,7 @@ def test_a_page_that_fails_during_an_old_block_is_asked_once(sim: Sim) -> None:
     assert all("blocked since" in answer for answer in answers), f"the bot said {answers}"
 
 
-def test_command_asks_blocked_pages_only_after_a_day_overdue(sim: Sim) -> None:
+def test_command_asks_a_refused_source_when_its_next_attempt_is_due(sim: Sim) -> None:
     sim.env["FLIGHT_CHANNEL_ID"] = "9999"
     sim.boot(f"{DAY} 12:00")
     sim.run_until(f"{DAY} 12:01")
@@ -343,50 +382,58 @@ def test_command_asks_blocked_pages_only_after_a_day_overdue(sim: Sim) -> None:
         groups=(SLUG,),
     )
     sim.site.add(deal)
-    sim.site.fail(403, "/", exclude="/rss")
-    sim.site.fail(404, "/grupa/bilety-lotnicze")
-    sim.say(MEMBER, "p hot")
-    pages = sim.call(lambda bot: bot.source.status()).pages
-    assert pages.state == "blocked", f"pages status after p hot is {pages}"
-    assert pages.next_attempt is not None, f"blocked pages have no next_attempt: {pages}"
-    target = pages.next_attempt
-    sim.run_until(target + datetime.timedelta(hours=23))
-    mark_requests = len(sim.site.requests)
-    sim.say(MEMBER, "p hot")
-    asked = sim.site.requests[mark_requests:]
-    assert not asked, (
-        "p hot asked 23 hours after the next attempt: "
-        f"{[(r.path_qs, r.status) for r in asked]}"
-    )
-    sim.run_until(target + datetime.timedelta(hours=24, minutes=1))
+    sim.site.fail(403, "/rss/grupa")
+    sim.site.fail(404, "/rss/grupa/bilety-lotnicze")
+    sim.say(MEMBER, f"p group:{SLUG}")
+    groups = sim.call(lambda bot: bot.source.status()).groups
+    assert groups.state == "blocked", f"groups status after p group is {groups}"
+    assert groups.next_attempt is not None, f"blocked groups have no next_attempt: {groups}"
+    target = groups.next_attempt
+    sim.run_until(target - datetime.timedelta(minutes=1))
     mark_requests = len(sim.site.requests)
     sim.say(MEMBER, f"p group:{SLUG}")
-    asked = [r for r in sim.site.requests[mark_requests:] if r.path_qs == f"/grupa/{SLUG}"]
+    asked = [
+        r for r in sim.site.requests[mark_requests:] if r.path_qs == f"/rss/grupa/{SLUG}"
+    ]
+    assert not asked, (
+        "p group asked a minute before the next attempt: "
+        f"{[(r.path_qs, r.status) for r in asked]}"
+    )
+    sim.run_until(target + datetime.timedelta(minutes=1))
+    mark_requests = len(sim.site.requests)
+    sim.say(MEMBER, f"p group:{SLUG}")
+    asked = [
+        r for r in sim.site.requests[mark_requests:] if r.path_qs == f"/rss/grupa/{SLUG}"
+    ]
     assert len(asked) == 1, (
-        f"p group asked {len(asked)} times when overdue: "
+        f"p group asked {len(asked)} times when due: "
         f"{[(r.path_qs, r.status) for r in sim.site.requests[mark_requests:]]}"
     )
     mark_requests = len(sim.site.requests)
     sim.say(MEMBER, f"p group:{SLUG}")
-    asked = sim.site.requests[mark_requests:]
+    asked = [
+        r for r in sim.site.requests[mark_requests:] if r.path_qs == f"/rss/grupa/{SLUG}"
+    ]
     assert not asked, (
         "a second command asked right after: "
         f"{[(r.path_qs, r.status) for r in asked]}"
     )
-    pages = sim.call(lambda bot: bot.source.status()).pages
-    assert pages.next_attempt is not None, f"blocked pages lost next_attempt: {pages}"
-    later = pages.next_attempt + datetime.timedelta(hours=24, minutes=1)
+    groups = sim.call(lambda bot: bot.source.status()).groups
+    assert groups.next_attempt is not None, f"blocked groups lost next_attempt: {groups}"
+    later = groups.next_attempt + datetime.timedelta(minutes=1)
     sim.site.heal()
     sim.run_until(later)
     mark_requests = len(sim.site.requests)
     mark_messages = len(sim.discord.messages)
     sim.say(MEMBER, f"p group:{SLUG}")
-    asked = [r for r in sim.site.requests[mark_requests:] if r.path_qs == f"/grupa/{SLUG}"]
+    asked = [
+        r for r in sim.site.requests[mark_requests:] if r.path_qs == f"/rss/grupa/{SLUG}"
+    ]
     assert len(asked) == 1, (
-        f"p group asked {len(asked)} times after the pages answered: "
+        f"p group asked {len(asked)} times after the groups answered: "
         f"{[(r.path_qs, r.status) for r in sim.site.requests[mark_requests:]]}"
     )
     assert any(message.shows(deal) for message in replies(sim, mark_messages)), (
-        "after the pages answered the group command showed no deal: "
+        "after the groups answered the group command showed no deal: "
         f"{texts(sim, mark_messages)}"
     )

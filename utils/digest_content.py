@@ -10,7 +10,7 @@ import discord
 from .category_manager import format_schedule, get_category_emoji
 from .config import Config
 from .deal import Deal
-from .embeds import short_link, temperature_icon
+from .embeds import short_link
 from .phrases import rejection
 from .pricing import price_label
 from .source import SourceUnavailable
@@ -48,21 +48,19 @@ def refusal(filters: Filters, deal: Deal) -> str | None:
     return rejection(filters.max_price, deal.price, deal.title, holder="the digest")
 
 
-def _rank(deal: Deal) -> tuple[bool, float, float]:
-    return deal.temperature is None, -(deal.temperature or 0.0), -deal.posted_at.timestamp()
-
-
 def choose(
-    page: Sequence[Deal], feed: Sequence[Deal], words: DigestWords | None, filters: Filters
+    group: Sequence[Deal], feed: Sequence[Deal], words: DigestWords | None, filters: Filters
 ) -> Choice:
     candidates: dict[int, Deal] = {}
     if words is not None:
         candidates.update((deal.thread_id, deal) for deal in feed if words.matches(deal))
-    # the page knows more: temperature and whether the deal has expired
-    candidates.update((deal.thread_id, deal) for deal in page)
+    candidates.update((deal.thread_id, deal) for deal in group)
     choice = Choice([], [])
-    for deal in sorted(candidates.values(), key=_rank):
-        why = "expired" if deal.expired else refusal(filters, deal)
+    ordered = sorted(
+        candidates.values(), key=lambda deal: (deal.posted_at, deal.thread_id), reverse=True
+    )
+    for deal in ordered:
+        why = refusal(filters, deal)
         if why is None:
             choice.deals.append(deal)
         else:
@@ -75,21 +73,22 @@ def since_text(exc: SourceUnavailable) -> str:
 
 
 def outage(exc: SourceUnavailable) -> str:
-    return f"Group pages {exc.problem} since {since_text(exc)}"
+    source = exc.source[:1].upper() + exc.source[1:]
+    return f"{source} {exc.problem} since {since_text(exc)}"
 
 
-def page_note(exc: SourceUnavailable, *, feed: bool = True) -> str:
+def group_note(exc: SourceUnavailable, *, feed: bool = True) -> str:
     if exc.problem == "down":
         rest = "their deals follow when they answer."
     elif not feed:
         rest = "new deals of this group cannot be read."
     else:
-        rest = "new deals come from the news feed, without temperature."
+        rest = "new deals come from the main feed, by words."
     return f"⚠️ {outage(exc)}: {rest}"
 
 
 def noted_outage(note: str) -> str:
-    """The outage() inside a page_note()."""
+    """The outage() inside a group_note()."""
     return note.removeprefix("⚠️ ").partition(": ")[0]
 
 
@@ -98,15 +97,8 @@ def _title(category: dict[str, Any]) -> str:
     return f"{get_category_emoji(slug)} {category.get('name') or slug}"
 
 
-def _any_temperature(deals: list[Deal]) -> bool:
-    return any(deal.temperature is not None for deal in deals)
-
-
 def _summary(deals: list[Deal]) -> str:
-    text = f"Found **{len(deals)}** new {'deal' if len(deals) == 1 else 'deals'}."
-    if _any_temperature(deals):
-        text += " Hottest:"
-    return text
+    return f"Found **{len(deals)}** new {'deal' if len(deals) == 1 else 'deals'}."
 
 
 def _add_deal(embed: discord.Embed, number: int, deal: Deal, *, shop: str, view: str) -> None:
@@ -114,9 +106,6 @@ def _add_deal(embed: discord.Embed, number: int, deal: Deal, *, shop: str, view:
     if len(title) > _TITLE_CUT:
         title = title[:_TITLE_CUT] + "…"
     parts = [f"💰 **{price_label(deal.price)}**"]
-    if deal.temperature is not None:
-        temp = int(deal.temperature)
-        parts.append(f"{temperature_icon(temp)} {temp}°")
     if deal.merchant:
         parts.append(f"{shop} {deal.merchant[:_MERCHANT_CUT]}")
     embed.add_field(
@@ -149,8 +138,6 @@ def digest_embed(
 def flight_embed(deals: list[Deal], note: str | None, hour: int | None) -> discord.Embed:
     today = datetime.datetime.now(Config.TIMEZONE).date()
     summary = f"Znaleziono **{len(deals)}** okazji."
-    if _any_temperature(deals):
-        summary += " Najlepsze:"
     footer = "Pepper.pl Bot"
     if hour is not None:
         footer += f" • Aktualizacja codzienna o {hour:02d}:00"
@@ -162,12 +149,12 @@ def flight_embed(deals: list[Deal], note: str | None, hour: int | None) -> disco
 
 
 def nothing_embed(category: dict[str, Any], note: str) -> discord.Embed:
-    """For a digest without words whose page_note() says why it is empty."""
+    """For a digest without words whose group_note() says why it is empty."""
     return discord.Embed(
         title=_title(category),
         description=(
-            f"⚠️ {noted_outage(note)}: this digest reads only the group page, so it has "
-            "nothing to show. Give it words to fill it from the news feed: "
+            f"⚠️ {noted_outage(note)}: this digest reads only the group's feed, so it has "
+            "nothing to show. Give it words to fill it from the main feed: "
             f"`p cat words:{category['slug']} a, b`."
         ),
         color=Config.COLOR_PRIMARY,

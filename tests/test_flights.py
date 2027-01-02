@@ -295,7 +295,7 @@ def test_failed_morning_is_made_up_same_day(sim: Sim, case: str) -> None:
     ],
 )
 def test_cooler_flight_deal_is_delivered(sim: Sim, hot_count: int) -> None:
-    """F7: a flight deal below the hottest twenty of the page is still delivered."""
+    """F7: a flight deal among more than twenty group deals is still delivered."""
     boot_sim(sim)
     hot = [
         flight_deal(

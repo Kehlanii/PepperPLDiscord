@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -37,7 +37,7 @@ _RECIPIENT_CODES = frozenset(
 _RETRY_DELAY = 1.0
 _HISTORY_DENIED = "the bot may not read message history"
 _UNREADABLE_DEAL = "unreadable stored deal"
-_HELD = "older deals wait for the group page"
+_HELD = "older deals wait for the group feed"
 _QUERY_CHUNK = 500
 _REQUIRED_FIELDS = frozenset({"thread_id", "title", "link", "posted_at", "description"})
 _OPTIONAL_FIELDS = tuple(f.name for f in fields(Deal) if f.name not in _REQUIRED_FIELDS)
@@ -284,10 +284,7 @@ class Outbox:
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._failures: dict[str, int] = {}
 
-    async def offer(
-        self, recipient: Recipient, deals: Sequence[Deal], *, listed: Collection[int] = ()
-    ) -> None:
-        """Listed deals may be ones that expired before."""
+    async def offer(self, recipient: Recipient, deals: Sequence[Deal]) -> None:
         if not deals:
             return
         now = time.time()
@@ -302,47 +299,11 @@ class Outbox:
                 [(now, recipient.key, deal.thread_id) for deal in deals],
             )
             await conn.executemany(
-                "UPDATE deliveries SET state = 'waiting', deal = ?, offered_at = ?, "
-                "nonce = NULL, attempt_at = NULL, finished_at = NULL, reason = NULL "
-                "WHERE recipient = ? AND thread_id = ? AND state = 'expired'",
-                [
-                    (_encode(deal), now, recipient.key, deal.thread_id)
-                    for deal in deals
-                    if deal.thread_id in listed
-                ],
-            )
-            await conn.executemany(
                 "INSERT INTO deliveries (recipient, thread_id, state, deal, offered_at) "
                 "VALUES (?, ?, 'waiting', ?, ?) "
                 "ON CONFLICT(recipient, thread_id) DO NOTHING",
                 records,
             )
-
-    async def dismiss(self, recipient: Recipient, deals: Sequence[Deal], reason: str) -> None:
-        """Remember deals that must not be sent; offer() revives them only when listed."""
-        if not deals:
-            return
-        now = time.time()
-        dropped: list[int] = []
-        # a running flush may be about to claim them
-        async with self._locks[recipient.key], self.db.transaction() as conn:
-            for deal in deals:
-                cur = await conn.execute(
-                    "UPDATE deliveries SET state = 'expired', finished_at = ?, reason = ? "
-                    "WHERE recipient = ? AND thread_id = ? AND state = 'waiting'",
-                    (now, reason, recipient.key, deal.thread_id),
-                )
-                if cur.rowcount:
-                    dropped.append(deal.thread_id)
-                await conn.execute(
-                    "INSERT INTO deliveries "
-                    "(recipient, thread_id, state, deal, offered_at, finished_at, reason) "
-                    "VALUES (?, ?, 'expired', ?, ?, ?, ?) "
-                    "ON CONFLICT(recipient, thread_id) DO NOTHING",
-                    (recipient.key, deal.thread_id, _encode(deal), now, now, reason),
-                )
-        for thread_id in dropped:
-            logger.info("deal %d dropped for %s: %s", thread_id, recipient.key, reason)
 
     async def flush(
         self,

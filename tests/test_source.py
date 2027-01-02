@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,21 +28,24 @@ def boot(sim: Sim, when: str) -> None:
     sim.boot(when)
 
 
+FEED_PATH = "/rss/wszystkie"
+
+
 def feed_requests(sim: Sim, since: str | datetime.datetime | None = None) -> list[Request]:
     cutoff = as_local(since) if since is not None else None
     return [
         request
         for request in sim.site.requests
-        if request.path_qs.startswith("/rss") and (cutoff is None or request.at >= cutoff)
+        if request.path_qs == FEED_PATH and (cutoff is None or request.at >= cutoff)
     ]
 
 
-def page_requests(sim: Sim, since: str | datetime.datetime | None = None) -> list[Request]:
+def group_requests(sim: Sim, since: str | datetime.datetime | None = None) -> list[Request]:
     cutoff = as_local(since) if since is not None else None
     return [
         request
         for request in sim.site.requests
-        if request.path_qs.startswith("/grupa") and (cutoff is None or request.at >= cutoff)
+        if request.path_qs.startswith("/rss/grupa") and (cutoff is None or request.at >= cutoff)
     ]
 
 
@@ -70,11 +74,18 @@ def drop_feed_field(field: str, guids: set[str]) -> Callable[[dict[str, Any]], d
     return drop
 
 
-def drop_thread_field(field: str, drop_ids: set[str]) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    def drop(thread: dict[str, Any]) -> dict[str, Any]:
-        if thread.get("threadId") in drop_ids:
-            thread.pop(field, None)
-        return thread
+FEED_DROPS: dict[str, dict[str, Any]] = {
+    "pubDate": {"pubDate": None},
+    "title": {"title": None},
+    "threadId": {"guid": None, "link": None},
+}
+
+
+def drop_item_fields(field: str, guids: set[str]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def drop(item: dict[str, Any]) -> dict[str, Any]:
+        if item.get("guid") in guids:
+            item.update(FEED_DROPS[field])
+        return item
 
     return drop
 
@@ -130,7 +141,7 @@ def run_a_day(sim: Sim) -> list[Request]:
 
 def test_saved_feed_is_read(sim: Sim) -> None:
     feed_text = FEED_XML.read_text("utf-8")
-    sim.site.replace(feed_text, "/rss", content_type="text/xml; charset=utf-8")
+    sim.site.replace(feed_text, FEED_PATH, content_type="text/xml; charset=utf-8")
     boot(sim, "2026-12-25 20:30")
     watch(sim, "telewizor < 2300", user=2)
     watch(sim, "baseus", user=2)
@@ -223,7 +234,7 @@ def test_scheduled_work_never_asks_search(sim: Sim) -> None:
 
 def test_feed_is_polled_every_fifteen_minutes(sim: Sim) -> None:
     requests = run_a_day(sim)
-    feed = [request for request in requests if request.path_qs.startswith("/rss")]
+    feed = [request for request in requests if request.path_qs == FEED_PATH]
     paths = sorted({request.path_qs for request in feed})
     assert paths == ["/rss/wszystkie"], f"feed request paths {paths}, expected only /rss/wszystkie"
     assert 94 <= len(feed) <= 98, f"{len(feed)} feed requests in the day, expected 94 to 98"
@@ -235,20 +246,18 @@ def test_feed_is_polled_every_fifteen_minutes(sim: Sim) -> None:
     ), f"feed gaps ranged from {minutes(shortest)} to {minutes(longest)} min, expected 14 to 16 min"
 
 
-def test_each_digest_asks_its_page_once_a_day(sim: Sim) -> None:
+def test_each_digest_asks_only_its_own_group_feed(sim: Sim) -> None:
     requests = run_a_day(sim)
-    pages = [request for request in requests if request.path_qs.startswith("/grupa")]
+    groups = [request for request in requests if request.path_qs.startswith("/rss/grupa")]
     counts: dict[str, int] = {}
-    for request in pages:
+    for request in groups:
         path = request.path_qs.split("?", 1)[0]
         counts[path] = counts.get(path, 0) + 1
-    expected = {f"/grupa/{SLUG}": 1, "/grupa/monitory": 1}
-    assert counts, "no group page requests during the day"
-    assert all(count == 1 for count in counts.values()), (
-        f"group page requests during the day: {counts}, expected every path once"
-    )
-    assert expected.items() <= counts.items(), (
-        f"group page requests during the day: {counts}, expected at least {expected}"
+    planned = (SLUG, "monitory", "bilety-lotnicze")
+    expected = {f"/rss/grupa/{slug}": 8 for slug in planned}
+    assert counts, "no group feed requests during the day"
+    assert counts == expected, (
+        f"group feed requests during the day: {counts}, expected exactly {expected}"
     )
 
 
@@ -278,9 +287,9 @@ def test_blocked_feed_is_asked_once_an_hour(sim: Sim, case: str) -> None:
     sim.run_until(f"{DAY} 10:05")
     outage = sim.now
     if case == "bot_check":
-        sim.site.replace(BOT_CHECK_HTML, "/rss")
+        sim.site.replace(BOT_CHECK_HTML, FEED_PATH)
     else:
-        sim.site.fail(int(case), "/rss")
+        sim.site.fail(int(case), FEED_PATH)
     sim.run_until(f"{NEXT_DAY} 08:05")
     feed = feed_requests(sim, since=outage)
     assert len(feed) == 22, f"{len(feed)} feed requests during the outage: {stamps(feed)}"
@@ -295,7 +304,7 @@ def test_refusal_just_over_an_hour_costs_no_deal_of_the_feed(sim: Sim) -> None:
     boot(sim, f"{DAY} 10:00")
     watch(sim, "ryzen")
     sim.run_until(f"{DAY} 10:05")
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, FEED_PATH)
     target = Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 10:30")
     sim.site.add(target)
     sim.run_until(f"{DAY} 11:20")
@@ -317,7 +326,7 @@ def test_retry_after_is_respected(sim: Sim, retry_after: int, low_minutes: int) 
     boot(sim, f"{DAY} 10:00")
     sim.run_until(f"{DAY} 10:05")
     outage = sim.now
-    sim.site.fail(429, "/rss", retry_after=retry_after)
+    sim.site.fail(429, FEED_PATH, retry_after=retry_after)
     sim.run_until(f"{DAY} 13:05")
     feed = feed_requests(sim, since=outage)
     assert len(feed) >= 2, (
@@ -344,9 +353,9 @@ def test_feed_error_waits_for_the_next_poll(sim: Sim, case: str) -> None:
     sim.run_until(f"{DAY} 10:05")
     outage = sim.now
     if case == "timeout":
-        sim.site.timeout("/rss")
+        sim.site.timeout(FEED_PATH)
     else:
-        sim.site.fail(int(case), "/rss")
+        sim.site.fail(int(case), FEED_PATH)
     sim.run_until(f"{DAY} 10:50")
     feed = feed_requests(sim, since=outage)
     assert len(feed) == 3, f"{len(feed)} feed requests during the outage: {stamps(feed)}"
@@ -359,7 +368,7 @@ def test_feed_error_waits_for_the_next_poll(sim: Sim, case: str) -> None:
 def test_restart_does_not_ask_a_blocked_feed_again(sim: Sim) -> None:
     boot(sim, f"{DAY} 10:00")
     sim.run_until(f"{DAY} 10:05")
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, FEED_PATH)
     sim.run_until(f"{DAY} 12:00")
     sim.kill()
     sim.boot(f"{DAY} 12:01")
@@ -373,76 +382,40 @@ def test_restart_does_not_ask_a_blocked_feed_again(sim: Sim) -> None:
     )
 
 
-def test_blocked_group_pages_are_asked_ever_more_rarely(sim: Sim) -> None:
-    group_setup(sim, list(range(9, 24)) + list(range(0, 5)))
-    sim.run_until(f"{DAY} 09:10")
-    outage = sim.now
-    sim.site.fail(403, "/grupa")
-    sim.run_until(f"{NEXT_DAY} 23:00")
-    pages = page_requests(sim, since=outage)
-    assert len(pages) == 4, f"{len(pages)} page requests since 09:10: {stamps(pages)}"
-    deltas = gaps(pages)
-    bounds = [
-        (
-            datetime.timedelta(hours=1) - datetime.timedelta(seconds=2),
-            datetime.timedelta(hours=2, minutes=10),
-        ),
-        (datetime.timedelta(hours=6), datetime.timedelta(hours=7, minutes=10)),
-        (datetime.timedelta(hours=24), datetime.timedelta(hours=25, minutes=10)),
-    ]
-    for index in range(3):
-        low, high = bounds[index]
-        assert low <= deltas[index] <= high, (
-            f"gap {index + 1} between blocked page requests was "
-            f"{minutes(deltas[index])} min: {stamps(pages)}"
-        )
-
-
-def test_longer_retry_after_wins_for_group_pages(sim: Sim) -> None:
+def test_longer_retry_after_wins_for_group_feeds(sim: Sim) -> None:
     group_setup(sim, list(range(9, 15)))
     sim.run_until(f"{DAY} 09:10")
     outage = sim.now
-    sim.site.fail(429, "/grupa", retry_after=9000)
+    sim.site.fail(429, "/rss/grupa", retry_after=9000)
     sim.run_until(f"{DAY} 14:50")
-    pages = page_requests(sim, since=outage)
-    assert len(pages) >= 2, (
-        f"{len(pages)} page requests since 09:10 after a 429 with retry_after 9000: {stamps(pages)}"
+    asked = group_requests(sim, since=outage)
+    assert len(asked) >= 2, (
+        f"{len(asked)} group requests since 09:10 after a 429 with retry_after 9000: "
+        f"{stamps(asked)}"
     )
-    first = gaps(pages)[0]
+    first = gaps(asked)[0]
     low = datetime.timedelta(hours=2, minutes=29)
     high = datetime.timedelta(hours=3, minutes=10)
     assert low <= first <= high, (
         f"first gap after a 429 with retry_after 9000 was {minutes(first)} min, "
-        f"expected 149 to 190 min: {stamps(pages)}"
+        f"expected 149 to 190 min: {stamps(asked)}"
     )
 
 
-def test_server_error_on_group_pages_is_not_a_block(sim: Sim) -> None:
+def test_server_error_on_group_feeds_is_not_a_block(sim: Sim) -> None:
     group_setup(sim, list(range(9, 15)))
     sim.run_until(f"{DAY} 09:10")
     outage = sim.now
-    sim.site.fail(503, "/grupa")
+    sim.site.fail(503, "/rss/grupa")
     sim.run_until(f"{DAY} 14:50")
-    pages = page_requests(sim, since=outage)
-    requested = {request.path_qs.split("?", 1)[0] for request in pages}
-    expected = {f"/grupa/grupa-{hour:02d}" for hour in range(9, 15)}
+    asked = group_requests(sim, since=outage)
+    requested = {request.path_qs.split("?", 1)[0] for request in asked}
+    expected = {f"/rss/grupa/grupa-{hour:02d}" for hour in range(9, 15)}
     missing = sorted(expected - requested)
     assert not missing, (
-        f"group pages never requested since 09:10 after 503 errors: {missing}; "
+        f"group feeds never requested since 09:10 after 503 errors: {missing}; "
         f"requested {sorted(requested)}"
     )
-
-
-def test_blocked_group_page_is_asked_only_for_a_digest(sim: Sim) -> None:
-    boot(sim, f"{DAY} 08:30")
-    sim.site.add(Deal(1400001, "Procesor Ryzen 7", published="2027-01-11 10:00", groups=(SLUG,)))
-    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    sim.run_until(f"{DAY} 08:50")
-    outage = sim.now
-    sim.site.fail(403, "/grupa")
-    sim.run_until(f"{DAY} 23:00")
-    pages = page_requests(sim, since=outage)
-    assert len(pages) == 1, f"{len(pages)} page requests since 08:50: {stamps(pages)}"
 
 
 @pytest.mark.parametrize(
@@ -464,9 +437,9 @@ def test_feed_without_a_required_field_is_an_error(sim: Sim, field: str) -> None
         sim.site.feed_filters.append(drop_feed_field(field, guids))
     elif field == "no_items":
         head = FEED_XML.read_text("utf-8").split("<item>", 1)[0] + "</channel></rss>"
-        sim.site.replace(head, "/rss", content_type="text/xml; charset=utf-8")
+        sim.site.replace(head, FEED_PATH, content_type="text/xml; charset=utf-8")
     else:
-        sim.site.replace("<rss><channel>", "/rss", content_type="text/xml; charset=utf-8")
+        sim.site.replace("<rss><channel>", FEED_PATH, content_type="text/xml; charset=utf-8")
     sim.run_until(f"{DAY} 10:20")
     errors = sim.logged("ERROR", since=outage)
     assert errors, f"feed case {field} left {len(errors)} ERROR records since 10:05"
@@ -515,36 +488,12 @@ def test_one_bad_feed_item_is_skipped_and_logged(sim: Sim, field: str) -> None:
 @pytest.mark.parametrize(
     "field",
     [
-        pytest.param("temperature", id="temperature"),
-        pytest.param("publishedAt", id="publishedAt"),
+        pytest.param("pubDate", id="pubDate"),
         pytest.param("title", id="title"),
         pytest.param("threadId", id="threadId"),
     ],
 )
-def test_page_without_a_required_field_is_an_error(sim: Sim, field: str) -> None:
-    boot(sim, f"{DAY} 08:00")
-    sim.site.add(
-        Deal(1400100, "Lot do Rzymu", published=f"{DAY} 07:00", groups=("bilety-lotnicze",)),
-        *group_deals(5),
-    )
-    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    drop_ids = {str(1400001 + index) for index in range(3)}
-    sim.site.thread_filters.append(drop_thread_field(field, drop_ids))
-    sim.run_until(f"{DAY} 09:10")
-    errors = sim.logged("ERROR")
-    assert errors, f"3 of 5 threads missing {field!r} left {len(errors)} ERROR records"
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        pytest.param("temperature", id="temperature"),
-        pytest.param("publishedAt", id="publishedAt"),
-        pytest.param("title", id="title"),
-        pytest.param("threadId", id="threadId"),
-    ],
-)
-def test_one_bad_thread_is_skipped_and_logged(sim: Sim, field: str) -> None:
+def test_group_feed_without_a_required_field_is_an_error(sim: Sim, field: str) -> None:
     boot(sim, f"{DAY} 08:00")
     deals = group_deals(5)
     sim.site.add(
@@ -552,22 +501,46 @@ def test_one_bad_thread_is_skipped_and_logged(sim: Sim, field: str) -> None:
         *deals,
     )
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    sim.site.thread_filters.append(drop_thread_field(field, {str(deals[0].id)}))
+    sim.site.feed_filters.append(
+        drop_item_fields(field, {deal.url for deal in deals[:3]})
+    )
+    sim.run_until(f"{DAY} 09:10")
+    errors = sim.logged("ERROR")
+    assert errors, f"3 of 5 group feed items missing {field!r} left {len(errors)} ERROR records"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        pytest.param("pubDate", id="pubDate"),
+        pytest.param("title", id="title"),
+        pytest.param("threadId", id="threadId"),
+    ],
+)
+def test_one_bad_group_feed_item_is_skipped_and_logged(sim: Sim, field: str) -> None:
+    boot(sim, f"{DAY} 08:00")
+    deals = group_deals(5)
+    sim.site.add(
+        Deal(1400100, "Lot do Rzymu", published=f"{DAY} 07:00", groups=("bilety-lotnicze",)),
+        *deals,
+    )
+    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+    sim.site.feed_filters.append(drop_item_fields(field, {deals[0].url}))
     sim.run_until(f"{DAY} 09:10")
     good = deals[1:]
     counts = {deal.id: len(sim.discord.delivered(deal, channel=CHANNEL)) for deal in good}
     expected = {deal.id: 1 for deal in good}
-    assert counts == expected, f"deliveries for the four good threads {counts}, expected {expected}"
+    assert counts == expected, f"deliveries for the four good deals {counts}, expected {expected}"
     bad_got = sim.discord.delivered(deals[0], channel=CHANNEL)
     assert not bad_got, (
-        f"bad thread {deals[0].id} missing {field!r} delivered {len(bad_got)} times to channel "
+        f"bad deal {deals[0].id} missing {field!r} delivered {len(bad_got)} times to channel "
         f"{CHANNEL}, expected 0"
     )
     warnings = sim.logged("WARNING", since=f"{DAY} 09:00")
     errors = sim.logged("ERROR", since=f"{DAY} 09:00")
-    assert warnings, f"no WARNING record after one bad thread missing {field!r}"
+    assert warnings, f"no WARNING record after one bad deal missing {field!r}"
     assert not errors, (
-        f"{len(errors)} ERROR records after one bad thread missing {field!r}, expected none"
+        f"{len(errors)} ERROR records after one bad deal missing {field!r}, expected none"
     )
 
 
@@ -578,13 +551,19 @@ def test_one_bad_thread_is_skipped_and_logged(sim: Sim, field: str) -> None:
         pytest.param("p group:podzespoly-komputerowe", id="group"),
     ],
 )
-def test_blocked_page_commands_do_not_ask_again(sim: Sim, command: str) -> None:
+def test_blocked_source_commands_do_not_ask_again(sim: Sim, command: str) -> None:
     boot(sim, f"{DAY} 08:00")
     sim.site.add(Deal(1400001, "Procesor Ryzen 7", published=f"{DAY} 07:00", groups=(SLUG,)))
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     sim.run_until(f"{DAY} 08:50")
-    sim.site.fail(403, exclude="/rss")
-    sim.run_until(f"{DAY} 09:10")
+    if command == "p hot":
+        sim.site.fail(403, "/", exclude="/rss")
+        source = sys.modules["utils.source"]
+        with pytest.raises(source.SourceUnavailable):
+            sim.call(lambda bot: bot.source.front_page())
+    else:
+        sim.site.fail(403, "/rss/grupa")
+        sim.run_until(f"{DAY} 09:10")
     mark_requests = len(sim.site.requests)
     mark_messages = len(sim.discord.messages)
     sim.say(3, command)
@@ -592,10 +571,10 @@ def test_blocked_page_commands_do_not_ask_again(sim: Sim, command: str) -> None:
     offending = [
         request
         for request in new_requests
-        if request.path_qs.split("?", 1)[0] == "/" or request.path_qs.startswith("/grupa")
+        if request.path_qs.split("?", 1)[0] == "/" or request.path_qs.startswith("/rss/grupa")
     ]
     assert not offending, (
-        f"{len(offending)} page or '/' requests after {command!r}: "
+        f"{len(offending)} front page or group feed requests after {command!r}: "
         f"{[(request.path_qs, request.status) for request in offending]}"
     )
     replies = [

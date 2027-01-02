@@ -17,6 +17,9 @@ DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
 DAY_THREE = "2027-01-14"
 MONITORS = "monitory"
+FEED_PATH = "/rss/wszystkie"
+GROUP_PATH = "/rss/grupa"
+FLIGHT_GROUP = f"{GROUP_PATH}/bilety-lotnicze"
 BOT_CHECK_HTML = (
     "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
     "<body><p>Checking your browser</p></body></html>"
@@ -48,19 +51,20 @@ def boot(sim: Sim, when: str) -> None:
 
 def break_feed(sim: Sim, case: str) -> None:
     if case == "bot_check":
-        sim.site.replace(BOT_CHECK_HTML, "/rss")
+        sim.site.replace(BOT_CHECK_HTML, FEED_PATH)
     else:
-        sim.site.fail(int(case), "/rss")
+        sim.site.fail(int(case), FEED_PATH)
+
+
+def unreadable_group_feeds(sim: Sim, *, exclude: str | None = None) -> None:
+    sim.site.replace(
+        "<rss><channel>", GROUP_PATH, exclude=exclude, content_type="text/xml; charset=utf-8"
+    )
 
 
 def drop_title(item: dict[str, Any]) -> dict[str, Any]:
     item.pop("title", None)
     return item
-
-
-def drop_temperature(thread: dict[str, Any]) -> dict[str, Any]:
-    thread.pop("temperature", None)
-    return thread
 
 
 def check_notice_texts(sim: Sim, source: str, state: str) -> None:
@@ -118,7 +122,7 @@ def test_owner_is_told_once_about_a_blocked_feed(sim: Sim, case: str) -> None:
 def test_short_refusal_is_not_worth_a_message(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, FEED_PATH)
     sim.run_until(f"{DAY_ONE} 10:40")
     sim.site.heal()
     sim.run_until(f"{DAY_ONE} 13:00")
@@ -152,9 +156,9 @@ def test_owner_is_told_after_three_hours_of_errors(sim: Sim, case: str) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
     if case == "timeout":
-        sim.site.timeout("/rss")
+        sim.site.timeout(FEED_PATH)
     else:
-        sim.site.fail(int(case), "/rss")
+        sim.site.fail(int(case), FEED_PATH)
     counts: list[int] = []
     sim.run_until(f"{DAY_ONE} 12:50")
     counts.append(len(notices(sim)))
@@ -171,7 +175,7 @@ def test_owner_is_told_after_three_hours_of_errors(sim: Sim, case: str) -> None:
     check_notice_texts(sim, "feed", "down")
 
 
-def test_owner_is_told_about_blocked_group_pages(sim: Sim) -> None:
+def test_owner_is_told_about_blocked_group_feeds(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 08:30")
     sim.site.add(
         Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 07:00", groups=(SLUG,)),
@@ -186,7 +190,7 @@ def test_owner_is_told_about_blocked_group_pages(sim: Sim) -> None:
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     add_schedule(sim, f"monitory daily 10:30 <#{CHANNEL}> {words_option('monitor')}")
     sim.run_until(f"{DAY_ONE} 08:50")
-    sim.site.fail(403, "/grupa")
+    sim.site.fail(403, GROUP_PATH)
     counts: list[int] = []
     sim.run_until(f"{DAY_ONE} 10:20")
     counts.append(len(notices(sim)))
@@ -200,12 +204,13 @@ def test_owner_is_told_about_blocked_group_pages(sim: Sim) -> None:
     expected = [0, 1, 1, 2]
     assert counts == expected, (
         f"owner notices at {DAY_ONE} 10:20 and 10:40, at {DAY_TWO} 07:50 and at 09:10 after the "
-        f"pages healed were {counts}, expected {expected}; notices arrived at {notice_times(sim)}"
+        f"group feeds healed were {counts}, expected {expected}; notices arrived at "
+        f"{notice_times(sim)}"
     )
-    check_notice_texts(sim, "group pages", "blocked")
+    check_notice_texts(sim, "group feeds", "blocked")
 
 
-def test_owner_is_told_about_unreadable_group_pages(sim: Sim) -> None:
+def test_owner_is_told_about_unreadable_group_feeds(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 08:30")
     sim.site.add(
         Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 07:00", groups=(SLUG,)),
@@ -220,28 +225,28 @@ def test_owner_is_told_about_unreadable_group_pages(sim: Sim) -> None:
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     add_schedule(sim, f"monitory daily 10:30 <#{CHANNEL}> {words_option('monitor')}")
     sim.run_until(f"{DAY_ONE} 08:50")
-    sim.site.thread_filters.append(drop_temperature)
+    unreadable_group_feeds(sim)
     counts: list[int] = []
     sim.run_until(f"{DAY_ONE} 10:40")
     counts.append(len(notices(sim)))
     sim.run_until(f"{DAY_TWO} 07:50")
     counts.append(len(notices(sim)))
-    sim.site.thread_filters.clear()
+    sim.site.heal()
     sim.run_until(f"{DAY_TWO} 09:10")
     counts.append(len(notices(sim)))
     expected = [1, 1, 2]
     assert counts == expected, (
-        f"owner notices at {DAY_ONE} 10:40, at {DAY_TWO} 07:50 and at 09:10 after the pages "
-        f"were readable again were {counts}, expected {expected}; notices arrived at "
+        f"owner notices at {DAY_ONE} 10:40, at {DAY_TWO} 07:50 and at 09:10 after the group "
+        f"feeds were readable again were {counts}, expected {expected}; notices arrived at "
         f"{notice_times(sim)}"
     )
-    check_notice_texts(sim, "group pages", "unreadable")
+    check_notice_texts(sim, "group feeds", "unreadable")
 
 
 def test_unreachable_owner_is_logged(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, FEED_PATH)
     sim.discord.fail("send", 403, 50007, "Cannot send messages to this user", user=OWNER_USER_ID)
     sim.run_until(f"{DAY_ONE} 11:35")
     assert "send" in sim.discord.fault_hits, (
@@ -261,7 +266,7 @@ def test_unreachable_owner_is_logged(sim: Sim) -> None:
 def test_refused_start_is_tried_again_after_six_hours(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, FEED_PATH)
     refuse_owner(sim)
     sim.run_until(f"{DAY_ONE} 11:40")
     first = sim.discord.fault_hits.count("send")
@@ -302,7 +307,7 @@ def test_a_second_kind_of_problem_gives_one_more_start_and_one_end(sim: Sim) -> 
         f"notices arrived at {notice_times(sim)}"
     )
     sim.site.feed_filters.clear()
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, FEED_PATH)
     sim.run_until(f"{DAY_ONE} 12:10")
     both = notice_titles(sim)
     expected = [
@@ -409,40 +414,42 @@ def test_a_team_application_tells_the_team_owner(sim: Sim) -> None:
     assert not owner, f"the application owner got {owner}, expected nothing"
 
 
-def test_one_503_on_a_group_page_alone_is_not_worth_a_message(sim: Sim) -> None:
+def test_one_503_on_a_group_feed_alone_is_not_worth_a_message(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 08:30")
     sim.site.add(
         Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 07:00", groups=(SLUG,))
     )
     sim.run_until(f"{DAY_ONE} 08:50")
-    sim.site.fail(503, "/grupa")
+    sim.site.fail(503, GROUP_PATH, exclude=FLIGHT_GROUP)
     mark = len(sim.site.requests)
     sim.say(2, f"p group:{SLUG}")
     asked = [
         request
         for request in sim.site.requests[mark:]
-        if request.path_qs.startswith(f"/grupa/{SLUG}")
+        if request.path_qs == f"{GROUP_PATH}/{SLUG}"
     ]
     require(
         len(asked) == 1 and asked[0].status == 503,
-        f"group page requests after the command: {[(r.path_qs, r.status) for r in asked]}",
+        f"group feed requests after the command: {[(r.path_qs, r.status) for r in asked]}",
     )
     sim.run_until(f"{DAY_ONE} 13:00")
     requests = [
-        request for request in sim.site.requests[mark:] if request.path_qs.startswith("/grupa")
+        request
+        for request in sim.site.requests[mark:]
+        if request.path_qs == f"{GROUP_PATH}/{SLUG}"
     ]
     assert len(requests) == 1, (
-        f"group page requests in the four hours after the 503:"
+        f"group feed requests for {SLUG} in the four hours after the 503:"
         f" {[(r.path_qs, r.status) for r in requests]}, expected the one from the command"
     )
     got = len(notices(sim))
-    assert got == 0, f"{got} owner notices after one 503 on a group page: {notice_times(sim)}"
+    assert got == 0, f"{got} owner notices after one 503 on a group feed: {notice_times(sim)}"
 
 
 def test_feed_blocked_and_recovered_titles_are_exact(sim: Sim) -> None:
     boot(sim, f"{DAY_ONE} 10:00")
     sim.run_until(f"{DAY_ONE} 10:05")
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, FEED_PATH)
     sim.run_until(f"{DAY_ONE} 11:40")
     start = notices(sim)
     assert len(start) == 1, (
@@ -463,7 +470,7 @@ def test_feed_blocked_and_recovered_titles_are_exact(sim: Sim) -> None:
     expected_start = (
         "Pepper refuses the bot. It asks again rarely and does not try to get around it."
         "\n\nThe bot finds no new deals until this ends: no alerts, and digests only from"
-        " the group pages.\n\nYou get one more message when it is over."
+        " the group feeds.\n\nYou get one more message when it is over."
     )
     assert description == expected_start, (
         f"the start notice described {description!r}, expected {expected_start!r}"
@@ -483,14 +490,14 @@ def test_repeated_unreadable_group_commands_tell_the_owner_nothing(sim: Sim) -> 
     sim.site.add(
         Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 09:00", groups=(SLUG,))
     )
-    sim.site.thread_filters.append(drop_temperature)
+    unreadable_group_feeds(sim, exclude=FLIGHT_GROUP)
     for _ in range(3):
         sim.say(2, f"p group:{SLUG}")
         sim.run_for(minutes=6)
     sim.run_for(minutes=2)
     got = notices(sim)
     assert not got, (
-        f"owner got {len(got)} notices after three commands on one unreadable page:"
+        f"owner got {len(got)} notices after three commands on one unreadable group feed:"
         f" {notice_times(sim)}"
     )
 
@@ -500,10 +507,10 @@ def test_adding_a_digest_for_an_unreadable_group_tells_the_owner_nothing(sim: Si
     sim.site.add(
         Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 09:00", groups=(MONITORS,))
     )
-    sim.site.thread_filters.append(drop_temperature)
+    unreadable_group_feeds(sim, exclude=FLIGHT_GROUP)
     for _ in range(3):
         sim.say(2, f"p cat add:{MONITORS} daily 23:00 <#{CHANNEL}>", admin=True)
-    asked = [r for r in sim.site.requests if r.path_qs == f"/grupa/{MONITORS}"]
+    asked = [r for r in sim.site.requests if r.path_qs == f"{GROUP_PATH}/{MONITORS}"]
     assert len(asked) == 1, f"three tries to add one group made {len(asked)} requests"
     sim.run_for(minutes=2)
     assert not notices(sim), f"owner notices: {notice_titles(sim)}"
@@ -516,7 +523,7 @@ def test_two_unreadable_groups_by_command_tell_the_owner_once(sim: Sim) -> None:
         Deal(1400001, "Procesor Ryzen 7", published=f"{DAY_ONE} 09:00", groups=(SLUG,)),
         Deal(1400002, "Monitor Dell", published=f"{DAY_ONE} 09:00", groups=(MONITORS,)),
     )
-    sim.site.thread_filters.append(drop_temperature)
+    unreadable_group_feeds(sim, exclude=FLIGHT_GROUP)
     sim.say(2, f"p group:{SLUG}")
     sim.say(2, f"p group:{MONITORS}")
     sim.run_for(minutes=2)
@@ -526,7 +533,7 @@ def test_two_unreadable_groups_by_command_tell_the_owner_once(sim: Sim) -> None:
         f" {notice_titles(sim)}"
     )
     text = got[0].text.lower()
-    assert "group pages" in text, f"the owner notice said {got[0].text!r}"
+    assert "group feeds" in text, f"the owner notice said {got[0].text!r}"
     assert "unreadable" in text, f"the owner notice said {got[0].text!r}"
 
 

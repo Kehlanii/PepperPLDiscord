@@ -345,6 +345,10 @@ def own_feed_titles(text: str) -> list[str]:
     return [title for title in titles if not title.startswith("Kubek numer")]
 
 
+def feed_guids(text: str) -> list[str]:
+    return [item.findtext("guid") or "" for item in parse_feed(text).findall("./channel/item")]
+
+
 def test_site_order_and_visibility(sim: Sim) -> None:
     sim.boot()
     group = [
@@ -359,19 +363,24 @@ def test_site_order_and_visibility(sim: Sim) -> None:
     sim.site.add(*group, future)
     hottest_first = [str(deal.id) for deal in reversed(group)]
 
-    status, text = fetch(sim, "/grupa/podzespoly-komputerowe")
+    status, text = fetch(sim, "/")
     assert status == 200
     first_page = page_deals(text)
     assert [deal["threadId"] for deal in first_page] == hottest_first[:30]
     assert str(future.id) not in hottest_first[:30]
 
-    status, text = fetch(sim, "/grupa/podzespoly-komputerowe", {"page": "2"})
+    status, text = fetch(sim, "/", {"page": "2"})
     assert status == 200
     second_page = page_deals(text)
     assert [deal["threadId"] for deal in second_page] == hottest_first[30:]
     assert len(second_page) == 5
 
-    status, _ = fetch(sim, "/grupa/nie-istnieje")
+    status, text = fetch(sim, "/rss/grupa/podzespoly-komputerowe")
+    assert status == 200
+    newest_first = [deal.url for deal in reversed(group)]
+    assert feed_guids(text) == newest_first[:30]
+
+    status, _ = fetch(sim, "/rss/grupa/nie-istnieje")
     assert status == 404
 
     oldest = Deal(
@@ -413,23 +422,22 @@ def test_site_order_and_visibility(sim: Sim) -> None:
     assert items[0].findtext("guid") == newest.url
 
     sim.run_until("2027-01-05 09:31")
-    status, text = fetch(sim, "/grupa/podzespoly-komputerowe")
+    status, text = fetch(sim, "/rss/grupa/podzespoly-komputerowe")
     assert status == 200
-    later = page_deals(text)
+    later = feed_guids(text)
     assert len(later) == 30
-    assert later[0]["threadId"] == str(future.id)
+    assert later[0] == future.url
 
 
-def test_group_page_visibility_during_repeated_hour(sim: Sim) -> None:
+def test_group_feed_visibility_during_repeated_hour(sim: Sim) -> None:
     sim.boot("2027-10-31 01:30")
     sim.run_until("2027-10-31 02:29", fold=1)
 
     deal = Deal(id=3000, title="Okazja w powtorzonej godzinie", published="2027-10-31 02:45")
     sim.site.add(deal)
-    status, text = fetch(sim, "/grupa/podzespoly-komputerowe")
+    status, text = fetch(sim, "/rss/grupa/podzespoly-komputerowe")
     assert status == 200
-    found = page_deals(text)
-    assert [entry["threadId"] for entry in found] == [str(deal.id)]
+    assert feed_guids(text) == [deal.url]
 
 
 def test_watch_delivers_once(sim: Sim) -> None:
@@ -729,17 +737,17 @@ def test_feed_from_delays_only_the_feed(sim: Sim) -> None:
     status, text = fetch(sim, "/rss/wszystkie")
     assert status == 200
     assert own_feed_titles(text) == [newer.title]
-    status, html_text = fetch(sim, "/grupa/podzespoly-komputerowe")
+    status, group_text = fetch(sim, "/rss/grupa/podzespoly-komputerowe")
     assert status == 200
-    assert {deal["threadId"] for deal in page_deals(html_text)} == {str(older.id), str(newer.id)}
+    assert set(feed_guids(group_text)) == {older.url, newer.url}
 
     sim.run_until("2027-01-05 09:01")
     status, text = fetch(sim, "/rss/wszystkie")
     assert status == 200
     assert own_feed_titles(text) == [newer.title, older.title]
-    status, html_text = fetch(sim, "/grupa/podzespoly-komputerowe")
+    status, group_text = fetch(sim, "/rss/grupa/podzespoly-komputerowe")
     assert status == 200
-    assert {deal["threadId"] for deal in page_deals(html_text)} == {str(older.id), str(newer.id)}
+    assert set(feed_guids(group_text)) == {older.url, newer.url}
 
 
 def test_feed_lists_newest_thirty_by_posting_time(sim: Sim) -> None:
@@ -808,21 +816,32 @@ def test_thread_filters_and_patch_do_not_change_feed(sim: Sim) -> None:
     assert merchant.get("price") == "99,99zł"
 
 
-def test_pages_and_feed_fail_independently(sim: Sim) -> None:
+def test_sources_fail_independently(sim: Sim) -> None:
     sim.boot()
     sim.site.add(Deal(id=7601, title="Okazja testowa"))
 
     sim.site.fail(403, exclude="/rss")
     assert fetch(sim, "/")[0] == 403
-    assert fetch(sim, "/grupa/podzespoly-komputerowe")[0] == 403
     assert fetch(sim, "/search", {"q": "okazja"})[0] == 403
     assert fetch(sim, "/rss/wszystkie")[0] == 200
+    assert fetch(sim, "/rss/grupa/podzespoly-komputerowe")[0] == 200
 
     sim.site.heal()
     sim.site.fail(403, "/rss")
     assert fetch(sim, "/rss/nowe")[0] == 403
     assert fetch(sim, "/rss/wszystkie")[0] == 403
-    assert fetch(sim, "/grupa/podzespoly-komputerowe")[0] == 200
+    assert fetch(sim, "/rss/grupa/podzespoly-komputerowe")[0] == 403
+    assert fetch(sim, "/")[0] == 200
+
+    sim.site.heal()
+    sim.site.fail(403, "/rss/wszystkie")
+    assert fetch(sim, "/rss/wszystkie")[0] == 403
+    assert fetch(sim, "/rss/grupa/podzespoly-komputerowe")[0] == 200
+
+    sim.site.heal()
+    sim.site.fail(403, "/rss/grupa")
+    assert fetch(sim, "/rss/grupa/podzespoly-komputerowe")[0] == 403
+    assert fetch(sim, "/rss/wszystkie")[0] == 200
 
 
 def test_retry_after_header(sim: Sim) -> None:

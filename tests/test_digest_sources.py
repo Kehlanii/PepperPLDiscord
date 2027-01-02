@@ -5,14 +5,14 @@ import re
 
 import pytest
 from support.clock import WARSAW, local
-from support.pepper import Deal, group_page
+from support.pepper import Deal
 from support.sim import Sim, require
 from support.steps import add_schedule, newcomers, says_blocked_since, words_option
 
 SLUG = "podzespoly-komputerowe"
 MONITORS = "monitory"
+FLIGHTS = "bilety-lotnicze"
 CHANNEL = 1001
-OTHER_CHANNEL = 1002
 FLIGHT_CHANNEL = 1002
 DAY_ONE = "2027-01-12"
 DAY_TWO = "2027-01-13"
@@ -66,7 +66,7 @@ def test_weekly_words_reach_back_over_the_week_and_a_restart(sim: Sim) -> None:
     sim.site.add(deal)
     sim.run_until("2027-01-14 10:40")
     sim.site.add(*newcomers(30, "2027-01-14 11:00"))
-    sim.site.fail(403, "/grupa")
+    sim.site.fail(403, "/rss/grupa")
     sim.run_until("2027-01-14 12:00")
     sim.kill()
     sim.boot("2027-01-14 12:01")
@@ -117,12 +117,12 @@ def test_blocked_digest_is_filled_by_its_own_words(sim: Sim) -> None:
     ]
     sim.site.add(*deals)
     sim.run_until(f"{DAY_ONE} 08:50")
-    sim.site.fail(403, "/grupa")
+    sim.site.fail(403, "/rss/grupa")
     sim.run_until(f"{DAY_ONE} 09:10")
     got = counts_in(sim, deals)
     expected = {1400101: 1, 1400102: 1, 1400103: 0, 1400104: 0}
     assert got == expected, (
-        f"deliveries to channel {CHANNEL} by 09:10 with group pages blocked were {got}, "
+        f"deliveries to channel {CHANNEL} by 09:10 with group feeds blocked were {got}, "
         f"expected {expected}; digest messages at {digest_times(sim)}"
     )
     text = "\n".join(message.text for message in sim.discord.sent(channel=CHANNEL))
@@ -141,19 +141,14 @@ def test_blocked_digest_is_filled_by_its_own_words(sim: Sim) -> None:
 )
 def test_blocked_digest_uses_the_starting_words(sim: Sim, path: str) -> None:
     if path == "category":
-        boot(sim)
-        add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
+        boot(sim, groups=(FLIGHTS,))
+        add_schedule(sim, f"{FLIGHTS} daily 09:00 <#{CHANNEL}>")
         deals = [
-            Deal(
-                1400101,
-                "Procesor Ryzen 7",
-                published=f"{DAY_ONE} 08:20",
-                groups=(),
-                category="Elektronika",
-            )
+            Deal(1400101, "Lot do Rzymu", category="Podróże", groups=()),
+            Deal(1400102, "Lotniczy fotel do symulatora", category="Gaming", groups=()),
         ]
         channel = CHANNEL
-        expected = {1400101: 1}
+        expected = {1400101: 1, 1400102: 0}
         blocked_at = f"{DAY_ONE} 08:50"
         until = f"{DAY_ONE} 09:10"
     else:
@@ -168,17 +163,17 @@ def test_blocked_digest_uses_the_starting_words(sim: Sim, path: str) -> None:
         until = f"{DAY_ONE} 10:30"
     sim.site.add(*deals)
     sim.run_until(blocked_at)
-    sim.site.fail(403, "/grupa")
+    sim.site.fail(403, "/rss/grupa")
     sim.run_until(until)
     got = counts_in(sim, deals, channel)
     assert got == expected, (
         f"digest deliveries in channel {channel} on the {path} path by {until} with group "
-        f"pages blocked were {got}, expected {expected}; messages at "
+        f"feeds blocked were {got}, expected {expected}; messages at "
         f"{digest_times(sim, channel)}"
     )
 
 
-def test_words_add_deals_while_the_page_works(sim: Sim) -> None:
+def test_words_add_deals_while_the_group_feed_works(sim: Sim) -> None:
     boot(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {words_option('zasilacz')}")
     feed_only = Deal(
@@ -188,7 +183,7 @@ def test_words_add_deals_while_the_page_works(sim: Sim) -> None:
         groups=(),
         category="Elektronika",
     )
-    page_only = Deal(
+    group_only = Deal(
         1400102,
         "Monitor Dell",
         published=f"{DAY_ONE} 08:20",
@@ -196,9 +191,9 @@ def test_words_add_deals_while_the_page_works(sim: Sim) -> None:
         feed_from="2027-02-01 00:00",
     )
     both = Deal(1400103, "Zasilacz 600W", published=f"{DAY_ONE} 08:20", groups=(SLUG,))
-    sim.site.add(feed_only, page_only, both)
+    sim.site.add(feed_only, group_only, both)
     sim.run_until(f"{DAY_ONE} 09:10")
-    got = counts_in(sim, [feed_only, page_only, both])
+    got = counts_in(sim, [feed_only, group_only, both])
     expected = {1400101: 1, 1400102: 1, 1400103: 1}
     assert got == expected, (
         f"deliveries to channel {CHANNEL} by 09:10 were {got}, expected {expected}; "
@@ -214,17 +209,17 @@ def test_words_add_deals_while_the_page_works(sim: Sim) -> None:
     )
 
 
-def test_digest_goes_out_from_the_page_when_the_feed_is_blocked(sim: Sim) -> None:
+def test_digest_goes_out_from_the_group_feed_when_the_feed_is_blocked(sim: Sim) -> None:
     boot(sim)
     add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
     target = Deal(1400101, "Monitor Dell", published=f"{DAY_ONE} 08:20", groups=(SLUG,))
     sim.site.add(target)
     sim.run_until(f"{DAY_ONE} 08:50")
-    sim.site.fail(403, "/rss")
+    sim.site.fail(403, "/rss/wszystkie")
     sim.run_until(f"{DAY_ONE} 09:10")
     got = sim.discord.delivered(target, channel=CHANNEL)
     assert len(got) == 1, (
-        f"page deal {target.id} delivered {len(got)} times to channel {CHANNEL} by 09:10 with "
+        f"group deal {target.id} delivered {len(got)} times to channel {CHANNEL} by 09:10 with "
         f"the feed blocked; digest messages at {digest_times(sim)}"
     )
 
@@ -232,12 +227,12 @@ def test_digest_goes_out_from_the_page_when_the_feed_is_blocked(sim: Sim) -> Non
 @pytest.mark.parametrize(
     ("path", "blocked"),
     [
-        pytest.param("category", False, id="pages_work"),
-        pytest.param("category", True, id="pages_blocked"),
-        pytest.param("flight", True, id="flight_pages_blocked"),
+        pytest.param("category", False, id="feeds_work"),
+        pytest.param("category", True, id="feeds_blocked"),
+        pytest.param("flight", True, id="flight_feeds_blocked"),
     ],
 )
-def test_digest_says_that_the_pages_are_blocked(sim: Sim, path: str, blocked: bool) -> None:
+def test_digest_says_that_the_group_feeds_are_blocked(sim: Sim, path: str, blocked: bool) -> None:
     if path == "category":
         boot(sim)
         add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> {words_option('zasilacz')}")
@@ -260,12 +255,12 @@ def test_digest_says_that_the_pages_are_blocked(sim: Sim, path: str, blocked: bo
     sim.site.add(target)
     if blocked:
         sim.run_until(blocked_at)
-        sim.site.fail(403, "/grupa")
+        sim.site.fail(403, "/rss/grupa")
     sim.run_until(until)
     state = "blocked" if blocked else "working"
     messages = sim.discord.sent(channel=channel)
     assert messages, (
-        f"{len(messages)} messages in channel {channel} by {until} with pages {state}, "
+        f"{len(messages)} messages in channel {channel} by {until} with feeds {state}, "
         "expected at least 1"
     )
     text = "\n".join(message.text for message in messages)
@@ -277,45 +272,8 @@ def test_digest_says_that_the_pages_are_blocked(sim: Sim, path: str, blocked: bo
     else:
         said = "blocked since" in text.lower()
     assert said == blocked, (
-        f"digest text says 'blocked since': {said} with pages {state}, expected {blocked}; "
+        f"digest text says 'blocked since': {said} with feeds {state}, expected {blocked}; "
         f"messages at {digest_times(sim, channel)}; texts {text!r}"
-    )
-
-
-def test_minimum_temperature_needs_a_known_temperature(sim: Sim) -> None:
-    boot(sim, groups=(SLUG, MONITORS), flight_channel=CHANNEL)
-    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}> min:100 {words_option('zasilacz')}")
-    add_schedule(sim, f"{MONITORS} daily 09:00 <#{OTHER_CHANNEL}> {words_option('zasilacz')}")
-    target = Deal(
-        1400101,
-        "Zasilacz 750W",
-        temperature=150,
-        published=f"{DAY_ONE} 08:20",
-        groups=(SLUG,),
-    )
-    sim.site.add(target)
-    sim.run_until(f"{DAY_ONE} 08:50")
-    sim.site.fail(403, "/grupa")
-    sim.run_until(f"{DAY_ONE} 09:10")
-    first = {
-        CHANNEL: len(sim.discord.delivered(target, channel=CHANNEL)),
-        OTHER_CHANNEL: len(sim.discord.delivered(target, channel=OTHER_CHANNEL)),
-    }
-    assert first == {CHANNEL: 0, OTHER_CHANNEL: 1}, (
-        f"deal {target.id} delivered {first} on the blocked day, expected "
-        f"{{{CHANNEL}: 0, {OTHER_CHANNEL}: 1}}; messages at {digest_times(sim, CHANNEL)} and "
-        f"{digest_times(sim, OTHER_CHANNEL)}"
-    )
-    sim.site.heal()
-    sim.run_until(f"{DAY_TWO} 09:10")
-    second = {
-        CHANNEL: len(sim.discord.delivered(target, channel=CHANNEL)),
-        OTHER_CHANNEL: len(sim.discord.delivered(target, channel=OTHER_CHANNEL)),
-    }
-    assert second == {CHANNEL: 1, OTHER_CHANNEL: 1}, (
-        f"deal {target.id} delivered {second} on the next day, expected "
-        f"{{{CHANNEL}: 1, {OTHER_CHANNEL}: 1}}; messages at {digest_times(sim, CHANNEL)} and "
-        f"{digest_times(sim, OTHER_CHANNEL)}"
     )
 
 
@@ -340,20 +298,6 @@ def test_digest_price_cap_and_unpriced_deals(sim: Sim) -> None:
     expected = {1400101: 1, 1400102: 0, 1400103: 0, 1400104: 1}
     assert got == expected, (
         f"deliveries to channel {CHANNEL} by 09:10 under a 100 zł cap were {got}, expected "
-        f"{expected}; digest messages at {digest_times(sim)}"
-    )
-
-
-def test_saved_group_page_is_read(sim: Sim) -> None:
-    boot(sim)
-    add_schedule(sim, f"{SLUG} daily 09:00 <#{CHANNEL}>")
-    sim.site.replace(group_page(), f"/grupa/{SLUG}")
-    sim.run_until(f"{DAY_ONE} 09:10")
-    deal_ids = [1410864, 1418504, 1405019, 1404472]
-    got = {deal_id: len(sim.discord.delivered(deal_id, channel=CHANNEL)) for deal_id in deal_ids}
-    expected = dict.fromkeys(deal_ids, 1)
-    assert got == expected, (
-        f"saved group page deals delivered {got} times to channel {CHANNEL}, expected "
         f"{expected}; digest messages at {digest_times(sim)}"
     )
 

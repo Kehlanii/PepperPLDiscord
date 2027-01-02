@@ -35,7 +35,7 @@ class Config:
     )
     BASE_URL = "https://www.pepper.pl"
     FEED_URL = f"{BASE_URL}/rss/wszystkie"
-    GROUP_URL_TEMPLATE = f"{BASE_URL}/grupa/{{}}"
+    GROUP_URL_TEMPLATE = f"{BASE_URL}/rss/grupa/{{}}"
     TIMEZONE = ZoneInfo("Europe/Warsaw")
 
     FLIGHT_CHANNEL_ID = _flight_setting("FLIGHT_CHANNEL_ID", "", 1)

@@ -1,6 +1,6 @@
 # PepperPL Discord Bot
 
-Discord bot that reads deals from Pepper.pl's public RSS feed. Group pages are an extra, used when Pepper serves them. Alerts come as private messages; digests go to channels. Built with `discord.py`, `selectolax` parses the feed and pages.
+Discord bot that reads deals from Pepper.pl's public RSS feeds: the main one and one per group. Alerts come as private messages; digests go to channels. Built with `discord.py`, `selectolax` parses the front page.
 
 ## Requirements
 
@@ -41,11 +41,11 @@ FLIGHT_SCHEDULE_HOUR=8
 |---------|-------------|
 | `/pepper <query>` | Search the deals the bot has kept from the feed in the last 14 days: no request to Pepper, newest first, at most 20, temperature unknown |
 | `/pepperhot` | Top deals from Pepper's front page |
-| `/pepper_group <slug>` | Top deals from a group page (e.g. `elektronika`, `gry`) |
+| `/pepper_group <slug>` | Newest deals of a group (e.g. `elektronika`, `gry`) |
 | `/pepperclean [limit]` | Delete the bot's messages among the last N of the channel (default 20, admin only) |
 | `/flynow` | Send a preview of the flight digest to the current channel (admin only) |
 
-`/pepperhot`, `p hot`, `/pepper_group` and `p group:` read Pepper's pages. For these commands a page is read at most once in 5 minutes. While Pepper refuses them or the bot cannot read them, the answer says so and since when.
+`/pepperhot` and `p hot` read Pepper's front page, `/pepper_group` and `p group:` the group's feed. For these commands each is read at most once in 5 minutes. While Pepper refuses one or the bot cannot read it, the answer says so and since when.
 
 #### PepperWatch (alert system)
 
@@ -59,14 +59,14 @@ FLIGHT_SCHEDULE_HOUR=8
 
 | Command | What it does |
 |---------|-------------|
-| `/category add <slug> <freq> <time> <channel> [day] [date] [min_temp] [max_price] [words]` | Add a scheduled digest (admin only) |
+| `/category add <slug> <freq> <time> <channel> [day] [date] [max_price] [words]` | Add a scheduled digest (admin only) |
 | `/category list` | Show all categories |
-| `/category words <slug> <words>` | Change the words used for the feed (admin only) |
+| `/category words <slug> <words>` | Change the words used for the main feed (admin only) |
 | `/category remove <slug>` | Remove a category (admin only) |
 | `/category trigger <slug>` | Send a preview of the digest to its channel; the scheduled one still comes (admin only) |
 | `/category pause <slug>` | Pause a category (admin only) |
 | `/category resume <slug>` | Resume a paused category (admin only) |
-| `/category preview <slug>` | Preview deals from the group page before adding a category |
+| `/category preview <slug>` | Preview a group's newest deals before adding a category |
 
 ### Text Commands (prefix: `p `)
 
@@ -76,8 +76,8 @@ All text commands use the `p ` prefix (with a space).
 |---------|-------------|
 | `p <query>` | Search the deals the bot has kept from the feed in the last 14 days: no request to Pepper, newest first, at most 20, temperature unknown |
 | `p hot` | Top deals from Pepper's front page |
-| `p group:<slug>` | Top deals from a group page |
-| `p preview:<slug>` | Preview deals from the group page |
+| `p group:<slug>` | Newest deals of a group |
+| `p preview:<slug>` | Preview a group's newest deals |
 | `p watch:<query>` | Watch a phrase, get a private message when a deal matches |
 | `p watch:<query> < 500` | Watch with a price limit |
 | `p unwatch:<query>` | Stop watching a phrase |
@@ -85,7 +85,7 @@ All text commands use the `p ` prefix (with a space).
 | `p fly` | Send a preview of the flight digest to the flight channel (admin only, from that channel's server) |
 | `p clean [N]` | Delete the bot's messages among the last N of the channel (default 20, admin only) |
 | `p cat list` | List categories (admin only) |
-| `p cat add:<slug> <freq> <time> <#channel> [day] [date] [min:N] [max:N] [words:a, b]` | Add a digest (admin only) |
+| `p cat add:<slug> <freq> <time> <#channel> [day] [date] [max:N] [words:a, b]` | Add a digest (admin only) |
 | `p cat words:<slug> a, b, -c` | Change the words used for the feed (admin only) |
 | `p cat rm:<slug>` | Remove a category (admin only) |
 | `p cat pause:<slug>` | Pause a category (admin only) |
@@ -98,8 +98,8 @@ All text commands use the `p ` prefix (with a space).
 # Daily at 9:00 to #deals channel
 p cat add:elektronika daily 09:00 #deals
 
-# Weekly on Monday at 18:00 with min temperature 100°
-p cat add:gry weekly 18:00 #gaming monday min:100
+# Weekly on Monday at 18:00
+p cat add:gry weekly 18:00 #gaming monday
 
 # Monthly on the 1st at 10:00 with max price 500 PLN
 p cat add:lego monthly 10:00 #lego 1 max:500
@@ -131,20 +131,17 @@ Digests run in Polish time (Europe/Warsaw), summer and winter. They can be daily
 
 The flight digest is one of them: daily, at `FLIGHT_SCHEDULE_HOUR` in `FLIGHT_CHANNEL_ID` from `.env`.
 
-A digest with words reads the group page and the feed. A digest without words reads only the group page. A temperature limit refuses deals from the feed, because the feed gives no temperature. A price limit works like an alert's, but 0 means no limit. Words filter the feed; deals from the group page are taken as they are.
+A digest reads its group's feed (also every 3 hours between its runs, because a busy group's feed holds only half a day) and takes those deals as they are. With words it also takes the deals of the main feed that match. The feeds give no temperature, so a minimum temperature is refused. A price limit works like an alert's, but 0 means no limit.
 
-Words are given as `words:a, b, -c`. Every entry is matched like a phrase (every word begins a title word, case and Polish letters do not matter, at most 100 characters). An entry with `-` excludes deals whose title matches it. There must be at least one entry to look for. The whole list has at most 1000 characters. `podzespoly-komputerowe` and `bilety-lotnicze` have starting lists; `p cat words:<slug> ...` and `/category words` change the words.
-
-- `podzespoly-komputerowe`: procesor, ryzen, core ultra, kart graficzn, geforce, rtx, radeon, płyt główn, pamię ram, ddr4, ddr5, ssd, nvme, dysk hdd, zasilacz, obudow, chłodzeni, wentylator pwm, wentylator arctic; excludes laptop, notebook, macbook, thinkpad
-- `bilety-lotnicze`: lot, wylot, ryanair, wizz, samolot, bagaż rejestrowan; only the Podróże category
+Words are given as `words:a, b, -c`. Every entry is matched like a phrase (every word begins a title word, case and Polish letters do not matter, at most 100 characters). An entry with `-` excludes deals of the main feed whose title matches it. There must be at least one entry to look for. The whole list has at most 1000 characters. `bilety-lotnicze` has a starting list: lot, wylot, ryanair, wizz, samolot, bagaż rejestrowan; only the Podróże category. `p cat words:<slug> ...` and `/category words` change the words.
 
 ## When Pepper refuses the bot
 
-When Pepper refuses requests, the bot asks again rarely: the feed once an hour; group pages after 1 and 6 hours, then once a day. It does not get around the block.
+When Pepper refuses requests, the bot asks again rarely: the feeds once an hour; the front page, only when somebody asks for it, after 1 and 6 hours, then once a day. It does not get around the block.
 
-The owner of the Discord application gets one private message when a refusal starts and one when it is over. Start titles: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` or `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; the state can also be `unreadable` or `down`. End titles: `✅ Pepper: feed works again` or `✅ Pepper: group pages work again`. The bot writes after it is sure it is not a short glitch: two refused or unreadable answers in a row (the same unreadable group page asked for again by a command counts once), or three hours without an answer.
+The owner of the Discord application gets one private message when a refusal starts and one when it is over. Start titles: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` or `⚠️ Pepper: group feeds blocked since YYYY-MM-DD HH:MM`; the state can also be `unreadable` or `down`. End titles: `✅ Pepper: feed works again` or `✅ Pepper: group feeds work again`. The bot writes after it is sure it is not a short glitch: two refused or unreadable answers in a row (the same unreadable group feed asked for again by a command counts once), or three hours without an answer.
 
-Digests with words go on from the feed; their embed says `⚠️ Group pages blocked since YYYY-MM-DD HH:MM: new deals come from the news feed, without temperature.` It says `unreadable` instead of `blocked` when Pepper answers but the bot cannot read the page. A digest without words has nothing to show and says so.
+While group feeds are refused, digests send the deals read before. With words they also go on from the main feed, and their embed says `⚠️ Group feeds blocked since YYYY-MM-DD HH:MM: new deals come from the main feed, by words.` It says `unreadable` instead of `blocked` when Pepper answers but the bot cannot read the answer. A digest without words and without kept deals has nothing to show and says so.
 
 ## Project Structure
 
@@ -162,7 +159,7 @@ Digests with words go on from the feed; their embed says `⚠️ Group pages blo
 │   ├── config.py           # Constants and env vars
 │   ├── db.py               # SQLite (aiosqlite, WAL mode)
 │   ├── migrations.py       # Runs migrations/, version in PRAGMA user_version, backup before rewrites
-│   ├── source.py           # RSS feed and group pages: polite requests, blocked state
+│   ├── source.py           # RSS feeds and front page: polite requests, blocked state
 │   ├── source_parsers.py   # Feed and page parsers (selectolax)
 │   ├── deal.py             # Deal
 │   ├── alerts.py           # Alert commands, which phrases a deal fits
@@ -222,7 +219,7 @@ The hook runs `ruff check .`, `mypy` and `pytest -q -W error -n 6`.
 
 # PepperPL Discord Bot (PL)
 
-Bot Discord, który czyta okazje z publicznego kanału RSS Pepper.pl. Strony grup są dodatkiem, używanym, gdy Pepper je udostępnia. Alerty przychodzą w wiadomości prywatnej, podsumowania trafiają na kanały. Zbudowany z `discord.py`, `selectolax` parsuje kanał i strony.
+Bot Discord, który czyta okazje z publicznych kanałów RSS Pepper.pl: głównego i osobnego dla każdej grupy. Alerty przychodzą w wiadomości prywatnej, podsumowania trafiają na kanały. Zbudowany z `discord.py`, `selectolax` parsuje stronę główną.
 
 ## Wymagania
 
@@ -263,11 +260,11 @@ FLIGHT_SCHEDULE_HOUR=8
 |---------|------|
 | `/pepper <zapytanie>` | Szuka okazji zachowanych przez bota z kanału RSS z ostatnich 14 dni: bez zapytania do Peppera, najnowsze najpierw, najwyżej 20, temperatura nieznana |
 | `/pepperhot` | Najgorętsze okazje ze strony głównej Peppera |
-| `/pepper_group <slug>` | Okazje ze strony grupy (np. `elektronika`, `gry`) |
+| `/pepper_group <slug>` | Najnowsze okazje z grupy (np. `elektronika`, `gry`) |
 | `/pepperclean [limit]` | Usuń wiadomości bota spośród ostatnich N na kanale (domyślnie 20, tylko admin) |
 | `/flynow` | Wyślij podgląd podsumowania lotów na bieżący kanał (tylko admin) |
 
-`/pepperhot`, `p hot`, `/pepper_group` i `p group:` czytają strony Peppera. Dla tych komend strona jest czytana najwyżej raz na 5 minut. Gdy Pepper odmawia albo bot nie może ich odczytać, odpowiedź mówi o tym i podaje od kiedy.
+`/pepperhot` i `p hot` czytają stronę główną Peppera, `/pepper_group` i `p group:` kanał grupy. Dla tych komend każde z nich jest czytane najwyżej raz na 5 minut. Gdy Pepper odmawia albo bot nie może czegoś odczytać, odpowiedź mówi o tym i podaje od kiedy.
 
 #### PepperWatch (system alertów)
 
@@ -281,14 +278,14 @@ FLIGHT_SCHEDULE_HOUR=8
 
 | Komenda | Opis |
 |---------|------|
-| `/category add <slug> <częstotliwość> <czas> <kanał> [dzień] [data] [min_temp] [max_price] [words]` | Dodaj zaplanowane podsumowanie (tylko admin) |
+| `/category add <slug> <częstotliwość> <czas> <kanał> [dzień] [data] [max_price] [words]` | Dodaj zaplanowane podsumowanie (tylko admin) |
 | `/category list` | Pokaż wszystkie kategorie |
 | `/category words <slug> <słowa>` | Zmień słowa używane dla kanału RSS (tylko admin) |
 | `/category remove <slug>` | Usuń kategorię (tylko admin) |
 | `/category trigger <slug>` | Wyślij podgląd podsumowania na jego kanał; zaplanowane i tak przyjdzie (tylko admin) |
 | `/category pause <slug>` | Wstrzymaj kategorię (tylko admin) |
 | `/category resume <slug>` | Wznów kategorię (tylko admin) |
-| `/category preview <slug>` | Podgląd okazji ze strony grupy przed dodaniem kategorii |
+| `/category preview <slug>` | Podgląd najnowszych okazji grupy przed dodaniem kategorii |
 
 ### Komendy Tekstowe (prefix: `p `)
 
@@ -298,8 +295,8 @@ Wszystkie komendy tekstowe używają prefixu `p ` (ze spacją).
 |---------|------|
 | `p <zapytanie>` | Szuka okazji zachowanych przez bota z kanału RSS z ostatnich 14 dni: bez zapytania do Peppera, najnowsze najpierw, najwyżej 20, temperatura nieznana |
 | `p hot` | Najgorętsze okazje ze strony głównej Peppera |
-| `p group:<slug>` | Okazje ze strony grupy |
-| `p preview:<slug>` | Podgląd okazji ze strony grupy |
+| `p group:<slug>` | Najnowsze okazje z grupy |
+| `p preview:<slug>` | Podgląd najnowszych okazji grupy |
 | `p watch:<fraza>` | Obserwuj frazę, dostaniesz wiadomość prywatną, gdy pojawi się pasująca okazja |
 | `p watch:<fraza> < 500` | Obserwuj z limitem ceny |
 | `p unwatch:<fraza>` | Przestań obserwować frazę |
@@ -307,7 +304,7 @@ Wszystkie komendy tekstowe używają prefixu `p ` (ze spacją).
 | `p fly` | Wyślij podgląd podsumowania lotów na kanał lotów (tylko admin, z serwera tego kanału) |
 | `p clean [N]` | Usuń wiadomości bota spośród ostatnich N na kanale (domyślnie 20, tylko admin) |
 | `p cat list` | Lista kategorii (tylko admin) |
-| `p cat add:<slug> <freq> <czas> <#kanał> [dzień] [data] [min:N] [max:N] [words:a, b]` | Dodaj podsumowanie (tylko admin) |
+| `p cat add:<slug> <freq> <czas> <#kanał> [dzień] [data] [max:N] [words:a, b]` | Dodaj podsumowanie (tylko admin) |
 | `p cat words:<slug> a, b, -c` | Zmień słowa używane dla kanału RSS (tylko admin) |
 | `p cat rm:<slug>` | Usuń kategorię (tylko admin) |
 | `p cat pause:<slug>` | Wstrzymaj kategorię (tylko admin) |
@@ -320,8 +317,8 @@ Wszystkie komendy tekstowe używają prefixu `p ` (ze spacją).
 # Codziennie o 9:00 na kanał #deals
 p cat add:elektronika daily 09:00 #deals
 
-# Co tydzień w poniedziałek o 18:00, min temperatura 100°
-p cat add:gry weekly 18:00 #gaming monday min:100
+# Co tydzień w poniedziałek o 18:00
+p cat add:gry weekly 18:00 #gaming monday
 
 # Co miesiąc 1. dnia o 10:00, max cena 500 zł
 p cat add:lego monthly 10:00 #lego 1 max:500
@@ -353,20 +350,17 @@ Podsumowania działają w czasie polskim (Europe/Warsaw), zimą i latem. Mogą b
 
 Podsumowanie lotów jest jednym z nich: codziennie, o `FLIGHT_SCHEDULE_HOUR` na `FLIGHT_CHANNEL_ID` z `.env`.
 
-Podsumowanie ze słowami czyta stronę grupy i kanał RSS. Podsumowanie bez słów czyta tylko stronę grupy. Limit temperatury odrzuca okazje z kanału RSS, bo kanał nie podaje temperatury. Limit ceny działa jak w alercie, ale 0 oznacza brak limitu. Słowa filtrują kanał RSS; okazje ze strony grupy są brane bez zmian.
+Podsumowanie czyta kanał swojej grupy (także co 3 godziny między przebiegami, bo kanał ruchliwej grupy mieści tylko pół dnia) i bierze te okazje bez zmian. Ze słowami bierze też pasujące okazje z kanału głównego. Kanały nie podają temperatury, więc minimalna temperatura jest odrzucana. Limit ceny działa jak w alercie, ale 0 oznacza brak limitu.
 
-Słowa podaje się jako `words:a, b, -c`. Każdy wpis pasuje jak fraza (każde słowo zaczyna słowo tytułu, wielkość liter i polskie znaki nie mają znaczenia, najwyżej 100 znaków). Wpis z `-` wyklucza okazje, których tytuł do niego pasuje. Musi być co najmniej jeden wpis do szukania. Cała lista ma najwyżej 1000 znaków. `podzespoly-komputerowe` i `bilety-lotnicze` mają listy początkowe; `p cat words:<slug> ...` i `/category words` zmieniają słowa.
-
-- `podzespoly-komputerowe`: procesor, ryzen, core ultra, kart graficzn, geforce, rtx, radeon, płyt główn, pamię ram, ddr4, ddr5, ssd, nvme, dysk hdd, zasilacz, obudow, chłodzeni, wentylator pwm, wentylator arctic; wyklucza laptop, notebook, macbook, thinkpad
-- `bilety-lotnicze`: lot, wylot, ryanair, wizz, samolot, bagaż rejestrowan; tylko kategoria Podróże
+Słowa podaje się jako `words:a, b, -c`. Każdy wpis pasuje jak fraza (każde słowo zaczyna słowo tytułu, wielkość liter i polskie znaki nie mają znaczenia, najwyżej 100 znaków). Wpis z `-` wyklucza okazje z kanału głównego, których tytuł do niego pasuje. Musi być co najmniej jeden wpis do szukania. Cała lista ma najwyżej 1000 znaków. `bilety-lotnicze` ma listę początkową: lot, wylot, ryanair, wizz, samolot, bagaż rejestrowan; tylko kategoria Podróże. `p cat words:<slug> ...` i `/category words` zmieniają słowa.
 
 ## Gdy Pepper odmawia botowi
 
-Gdy Pepper odrzuca zapytania, bot pyta ponownie rzadko: kanał RSS co godzinę; strony grup po 1 i 6 godzinach, potem raz na dobę. Nie próbuje obejść blokady.
+Gdy Pepper odrzuca zapytania, bot pyta ponownie rzadko: kanały RSS co godzinę; stronę główną, tylko gdy ktoś o nią prosi, po 1 i 6 godzinach, potem raz na dobę. Nie próbuje obejść blokady.
 
-Właściciel aplikacji Discord dostaje jedną wiadomość prywatną, gdy odmowa się zaczyna, i jedną, gdy się kończy. Tytuły początkowe: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` lub `⚠️ Pepper: group pages blocked since YYYY-MM-DD HH:MM`; stan może być też `unreadable` lub `down`. Tytuły końcowe: `✅ Pepper: feed works again` lub `✅ Pepper: group pages work again`. Bot pisze, gdy ma pewność, że to nie krótka awaria: dwie odmowy lub nieczytelne odpowiedzi z rzędu (ta sama nieczytelna strona grupy, o którą znów pyta komenda, liczy się raz) albo trzy godziny bez odpowiedzi.
+Właściciel aplikacji Discord dostaje jedną wiadomość prywatną, gdy odmowa się zaczyna, i jedną, gdy się kończy. Tytuły początkowe: `⚠️ Pepper: feed blocked since YYYY-MM-DD HH:MM` lub `⚠️ Pepper: group feeds blocked since YYYY-MM-DD HH:MM`; stan może być też `unreadable` lub `down`. Tytuły końcowe: `✅ Pepper: feed works again` lub `✅ Pepper: group feeds work again`. Bot pisze, gdy ma pewność, że to nie krótka awaria: dwie odmowy lub nieczytelne odpowiedzi z rzędu (ten sam nieczytelny kanał grupy, o który znów pyta komenda, liczy się raz) albo trzy godziny bez odpowiedzi.
 
-Podsumowania ze słowami idą dalej z kanału RSS; ich embed mówi `⚠️ Group pages blocked since YYYY-MM-DD HH:MM: new deals come from the news feed, without temperature.` Zamiast `blocked` jest tam `unreadable`, gdy Pepper odpowiada, ale bot nie może odczytać strony. Podsumowanie bez słów nie ma nic do pokazania i mówi o tym.
+Gdy kanały grup są niedostępne, podsumowania wysyłają okazje odczytane wcześniej. Ze słowami idą też dalej z kanału głównego, a ich embed mówi `⚠️ Group feeds blocked since YYYY-MM-DD HH:MM: new deals come from the main feed, by words.` Zamiast `blocked` jest tam `unreadable`, gdy Pepper odpowiada, ale bot nie może odczytać odpowiedzi. Podsumowanie bez słów i bez zachowanych okazji nie ma nic do pokazania i mówi o tym.
 
 ## Struktura Projektu
 
@@ -384,8 +378,8 @@ Podsumowania ze słowami idą dalej z kanału RSS; ich embed mówi `⚠️ Group
 │   ├── config.py           # Stałe i zmienne środowiskowe
 │   ├── db.py               # SQLite (aiosqlite, tryb WAL)
 │   ├── migrations.py       # Uruchamia migrations/, wersja w PRAGMA user_version, kopia przed przepisaniem danych
-│   ├── source.py           # Kanał RSS i strony grup: uprzejme zapytania, stan blokady
-│   ├── source_parsers.py   # Parsery kanału i stron (selectolax)
+│   ├── source.py           # Kanały RSS i strona główna: uprzejme zapytania, stan blokady
+│   ├── source_parsers.py   # Parsery kanałów i strony głównej (selectolax)
 │   ├── deal.py             # Deal
 │   ├── alerts.py           # Komendy alertów, które frazy pasują do okazji
 │   ├── phrases.py          # Dopasowanie fraz i limity ceny

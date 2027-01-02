@@ -25,6 +25,16 @@ logger = logging.getLogger("PepperBot.Search")
 
 SEARCH_AGE = datetime.timedelta(days=14)
 SEARCH_LIMIT = 20
+_PL_SOURCES = {
+    "group feeds": (
+        "Kanały grup Peppera",
+        {"down": "nie odpowiadają", "blocked": "są zablokowane", "unreadable": "są nieczytelne"},
+    ),
+    "front page": (
+        "Strona główna Peppera",
+        {"down": "nie odpowiada", "blocked": "jest zablokowana", "unreadable": "jest nieczytelna"},
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -96,9 +106,9 @@ class SearchCog(commands.Cog):
         if shown:
             if slug is not None:
                 text = (
-                    f"**📂 Top {len(shown)} okazji z grupy: {slug}**"
+                    f"**📂 {len(shown)} najnowszych okazji z grupy: {slug}**"
                     if polish else
-                    f"**📂 Top {len(shown)} deals from: {slug}**"
+                    f"**📂 Newest {len(shown)} deals from: {slug}**"
                 )
             else:
                 text = (
@@ -123,20 +133,21 @@ class SearchCog(commands.Cog):
 
     def _unavailable(self, exc: SourceUnavailable, polish: bool) -> Answer:
         since = since_text(exc)
+        if not polish:
+            if exc.problem == "down":
+                text = f"⚠️ {outage(exc)}: no answer. Try again later."
+            else:
+                text = (
+                    f"⚠️ {outage(exc)}. `p <words>` still searches the news feed."
+                )
+            return Answer(text, [])
+        name, verbs = _PL_SOURCES[exc.source]
         if exc.problem == "down":
-            text = (
-                f"⚠️ Strony Peppera nie odpowiadają od {since}. Spróbuj później."
-                if polish else
-                f"⚠️ {outage(exc)}: no answer. Try again later."
-            )
+            text = f"⚠️ {name} {verbs[exc.problem]} od {since}. Spróbuj później."
         else:
-            state = "zablokowane" if exc.problem == "blocked" else "nieczytelne"
             text = (
-                f"⚠️ Strony Peppera są {state} od "
-                f"{since}: bot nie może ich odczytać. `/pepper` nadal szuka w kanale RSS."
-                if polish else
-                f"⚠️ {outage(exc)}: the bot cannot read them. "
-                "`p <words>` still searches the news feed."
+                f"⚠️ {name} {verbs[exc.problem]} od {since}."
+                " `/pepper` nadal szuka w kanale RSS."
             )
         return Answer(text, [])
 
